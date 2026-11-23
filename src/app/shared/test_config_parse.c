@@ -258,6 +258,9 @@ main( int     argc,
   FD_TEST(  ulong_config_is_valid( config, &config->firedancer.development.genesis.max_file_size_mib, 4055UL ) );
   FD_TEST( !ulong_config_is_valid( config, &config->firedancer.development.genesis.max_file_size_mib, 4056UL ) );
 
+  FD_TEST(  ulong_config_is_valid( config, &config->development.accdb.partition_size_gib, 1UL ) );
+  FD_TEST( !ulong_config_is_valid( config, &config->development.accdb.partition_size_gib, 0UL ) );
+
   FD_TEST(  failover_is_valid( config, 1, 0, "0.0.0.0",   8010, "vote.json" ) );
   FD_TEST(  failover_is_valid( config, 1, 0, "10.0.0.1",  8010, "vote.json" ) );
   FD_TEST( !failover_is_valid( config, 1, 0, "0.0.0.0",   0,    "vote.json" ) );
