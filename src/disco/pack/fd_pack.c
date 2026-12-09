@@ -593,6 +593,7 @@ struct fd_pack_private {
   fd_pack_limits_t lim[1];
 
   ulong      pending_txn_cnt; /* Summed across all treaps */
+  ulong      bundle_evicted_cnt; /* See fd_pack_bundle_evicted_cnt */
   ulong      microblock_cnt; /* How many microblocks have we
                                 generated in this block? */
   ulong      data_bytes_consumed; /* How much data is in this block so
@@ -670,6 +671,7 @@ struct fd_pack_private {
      respective values for a discussion of what each state means and the
      transitions between them. */
   int   initializer_bundle_state;
+  _Bool initializer_bundle_yucacl; /* Mode of the sole pending IB */
 
   /* relative_bundle_idx: the number of bundles that have been inserted
      since the last time pending_bundles was empty.  See the long
@@ -804,9 +806,18 @@ struct fd_pack_private {
      bundle meta, it's located at bundle_meta[j] for j in
      [i*bundle_meta_sz, (i+1)*bundle_meta_sz). */
   void * bundle_meta;
+  ulong bundle_hint_generation; /* Upper 31 bundle hint bits */
+  ulong reject_txn_idx; /* See fd_pack_insert_bundle_reject_txn_idx */
+  int   yucacl_owned;    /* See fd_pack_set_yucacl_owned */
+  ulong kept_bundle_idx; /* The next ordinal of a kept bundle (fd_pack_yucacl.c) */
+  ulong yucacl_be_bundle[ FD_METRICS_ENUM_YUCACL_BLOCK_ENGINE_BUNDLE_CNT ];
+  int   yucacl_dnf;         /* See fd_pack_yucacl_does_not_fit */
+  ulong yucacl_dnf_txn_idx;
+  int   yucacl_conflict;    /* See fd_pack_yucacl_head_conflicts */
 };
 
 typedef struct fd_pack_private fd_pack_t;
+static inline void fd_pack_invalidate_bundle_hint( fd_pack_t * pack ) { pack->bundle_hint_generation += 1UL<<33; }
 
 FD_STATIC_ASSERT( offsetof(fd_pack_t, pending_txn_cnt)==FD_PACK_PENDING_TXN_CNT_OFF, txn_cnt_off );
 
@@ -917,6 +928,7 @@ fd_pack_new( void                   * mem,
   pack->bank_tile_cnt               = bank_tile_cnt;
   pack->lim[0]                      = *limits;
   pack->pending_txn_cnt             = 0UL;
+  pack->bundle_evicted_cnt          = 0UL;
   pack->microblock_cnt              = 0UL;
   pack->data_bytes_consumed         = 0UL;
   pack->alloc_consumed              = 0UL;
@@ -928,6 +940,13 @@ fd_pack_new( void                   * mem,
   pack->cumulative_rebated_cus      = 0UL;
   pack->initializer_bundle_state    = FD_PACK_IB_STATE_NOT_INITIALIZED;
   pack->relative_bundle_idx         = 1UL;
+  pack->bundle_hint_generation      = 0UL;
+  pack->initializer_bundle_yucacl   = 0;
+  pack->yucacl_owned                = 0;
+  pack->kept_bundle_idx             = FD_PACK_KEPT_BUNDLE_IDX0;
+  memset( pack->yucacl_be_bundle, 0, sizeof(pack->yucacl_be_bundle) );
+  pack->yucacl_dnf                  = FD_PACK_YUCACL_DNF_NONE;
+  pack->yucacl_conflict             = 0;
 
   acct_blocklist_new( pack->acct_blocklist );
   int ins_failed = acct_blocklist_cnt>FD_PACK_ACCT_BLOCKLIST_MAX;
@@ -1365,6 +1384,9 @@ delete_worst( fd_pack_t * pack,
     __builtin_prefetch( TXN( n->txn ),         0, 3 );
   }
 
+  /* A forced delete (FLT_MAX) can pick a bundle: their scores are finite */
+  if( FD_UNLIKELY( (worst->root & FD_ORD_TXN_ROOT_TAG_MASK)==FD_ORD_TXN_ROOT_PENDING_BUNDLE ) ) pack->bundle_evicted_cnt++;
+
   return delete_transaction( pack, worst, 1, 1 );
 }
 
@@ -1567,6 +1589,7 @@ fd_pack_insert_txn_fini( fd_pack_t  * pack,
                          fd_txn_e_t * txne,
                          ulong        expires_at,
                          ulong      * delete_cnt ) {
+  fd_pack_invalidate_bundle_hint( pack );
   *delete_cnt = 0UL;
 
   fd_pack_ord_txn_t * ord = (fd_pack_ord_txn_t *)txne;
@@ -1738,6 +1761,8 @@ pre_rotation_bundle_remove( fd_pack_t                     * pack,
   }
 }
 
+#include "fd_pack_yucacl.c"
+
 int
 fd_pack_insert_bundle_fini( fd_pack_t          * pack,
                             fd_txn_e_t * const * bundle,
@@ -1747,11 +1772,15 @@ fd_pack_insert_bundle_fini( fd_pack_t          * pack,
                             void         const * bundle_meta,
                             ulong              * delete_cnt ) {
 
+  fd_pack_invalidate_bundle_hint( pack );
   int err = 0;
   *delete_cnt = 0UL;
+  pack->reject_txn_idx = ULONG_MAX;
 
+  int is_yucacl = fd_pack_yucacl_insert_bundle_prepare( pack, bundle, txn_cnt, initializer_bundle, &expires_at, delete_cnt );
   ulong pending_b_txn_cnt = treap_ele_cnt( pack->pending_bundles );
   int is_pre_rotation     = (bundle[ 0 ]->txnp->scheduler_arrival_time_nanos>=pack->rotation_end_ns) & (!initializer_bundle);
+  is_pre_rotation        &= !is_yucacl & !pack->yucacl_owned; /* fd_pack_yucacl.h */
     /* We want to prevent bundles from consuming the whole treap, but in
        general, we assume bundles are lucrative.  We'll set the policy
        on capping bundles at half of the pack depth.  We assume that the
@@ -1803,6 +1832,7 @@ fd_pack_insert_bundle_fini( fd_pack_t          * pack,
 
   for( ulong i=0UL; (i<txn_cnt) && !err; i++ ) {
     fd_pack_ord_txn_t * ord = (fd_pack_ord_txn_t *)bundle[ i ];
+    pack->reject_txn_idx = i;
 
     fd_txn_t const * txn     = TXN(bundle[ i ]->txnp);
     uchar    const * payload = bundle[ i ]->txnp->payload;
@@ -1813,6 +1843,7 @@ fd_pack_insert_bundle_fini( fd_pack_t          * pack,
     int est_result = fd_pack_estimate_rewards_and_compute( bundle[ i ], ord, pack->lim );
     if( FD_UNLIKELY( est_result==0 ) ) { err = FD_PACK_INSERT_REJECT_ESTIMATION_FAIL;  break; }
     int nonce_result = fd_pack_validate_durable_nonce( ord->txn_e );
+    if( FD_UNLIKELY( is_yucacl ) ) nonce_result = 1; /* the execution bank checks a Yuca batch's nonces (fd_pack_yucacl.c) */
     if( FD_UNLIKELY( !nonce_result ) ) { err = FD_PACK_INSERT_REJECT_INVALID_NONCE;    break; }
     /* The expires_at field is interpreted differently for nonce vs.
        non-nonce transactions, but bundles are required to have the same
@@ -1867,6 +1898,7 @@ fd_pack_insert_bundle_fini( fd_pack_t          * pack,
     fd_pack_insert_bundle_cancel( pack, bundle, txn_cnt );
     return err;
   }
+  pack->reject_txn_idx = ULONG_MAX;
 
   if( FD_UNLIKELY( initializer_bundle && pending_b_txn_cnt>0UL ) ) {
     treap_rev_iter_t _cur=treap_rev_iter_init( pack->pending_bundles, pack->pool );
@@ -2031,16 +2063,8 @@ fd_pack_insert_bundle_fini( fd_pack_t          * pack,
 #define BUNDLE_L_PRIME 37896771UL
 #define BUNDLE_N       313721UL
 
-  if( FD_UNLIKELY( pack->relative_bundle_idx>BUNDLE_N ) ) {
-    FD_LOG_WARNING(( "Too many bundles inserted without allowing pending bundles to go empty. "
-                     "Ordering of bundles may be incorrect." ));
-    pack->relative_bundle_idx = 1UL;
-  }
-  ulong bundle_idx = fd_ulong_if( initializer_bundle, 0UL, pack->relative_bundle_idx );
+  ulong bundle_idx = fd_pack_yucacl_next_bundle_idx( pack, initializer_bundle, is_yucacl );
   insert_bundle_impl( pack, bundle_idx, txn_cnt, (fd_pack_ord_txn_t * *)bundle, expires_at );
-  /* if IB this is max( 1, x ), which is x.  Otherwise, this is max(x,
-     x+1) which is x++ */
-  pack->relative_bundle_idx = fd_ulong_max( bundle_idx+1UL, pack->relative_bundle_idx );
 
   return (0) | (replaces<<1) | ((!!nonce_txn_cnt)<<2);
 }
@@ -2160,6 +2184,7 @@ fd_pack_peek_bundle_meta( fd_pack_t const * pack ) {
 
 void
 fd_pack_set_initializer_bundles_ready( fd_pack_t * pack ) {
+  fd_pack_invalidate_bundle_hint( pack );
   pack->initializer_bundle_state = FD_PACK_IB_STATE_READY;
 }
 
@@ -2640,28 +2665,25 @@ fd_pack_microblock_complete( fd_pack_t * pack,
 #define TRY_BUNDLE_HAS_CONFLICTS       (-1)
 #define TRY_BUNDLE_DOES_NOT_FIT        (-2)
 #define TRY_BUNDLE_SUCCESS(n)          ( n) /* schedule bundle with n transactions */
+/* The caller validates bundle_hint and YUCA_READY, and passes BUNDLE or YUCA_SINGLE */
 static inline int
 fd_pack_try_schedule_bundle( fd_pack_t  * pack,
                              ulong        bank_tile,
+                             int          schedule_flags,
+                             ulong        bundle_hint,
                              fd_txn_e_t * out ) {
   int state = pack->initializer_bundle_state;
-  if( FD_UNLIKELY( (state==FD_PACK_IB_STATE_PENDING) | (state==FD_PACK_IB_STATE_FAILED ) ) ) return TRY_BUNDLE_NO_READY_BUNDLES;
+  int yuca_only = !!(schedule_flags & FD_PACK_SCHEDULE_YUCA_ONLY);
+  /* Yuca-only scheduling keeps the initializer best-effort: only
+     a Pending initializer holds its batches */
+  if( FD_UNLIKELY( (state==FD_PACK_IB_STATE_PENDING) | ((state==FD_PACK_IB_STATE_FAILED) & !yuca_only) ) ) return TRY_BUNDLE_NO_READY_BUNDLES;
 
   fd_pack_ord_txn_t * pool    = pack->pool;
-  treap_t           * bundles = pack->pending_bundles;
 
-  int require_ib;
-  if( FD_UNLIKELY( state==FD_PACK_IB_STATE_NOT_INITIALIZED ) ) { require_ib = 1; }
-  if( FD_LIKELY  ( state==FD_PACK_IB_STATE_READY           ) ) { require_ib = 0; }
+  int require_ib = (state==FD_PACK_IB_STATE_NOT_INITIALIZED) & !yuca_only;
 
-  treap_rev_iter_t _cur  = treap_rev_iter_init( bundles, pool );
+  treap_rev_iter_t _cur  = fd_pack_yucacl_first_bundle( pack, schedule_flags, bundle_hint );
   ulong bundle_idx = ULONG_MAX;
-
-  /* Skip any that we've marked as won't fit in this block */
-  while( FD_UNLIKELY( !treap_rev_iter_done( _cur ) && treap_rev_iter_ele( _cur, pool )->skip==pack->compressed_slot_number ) ) {
-    _cur = treap_rev_iter_next( _cur, pool );
-    pack->sched_results[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_WRITE_COST_DEFERRED_IDX ]++;
-  }
 
   /* If there are no normal bundles to run, then fall back to the
      pre-rotation treap. This is because fresh bundles usually don't
@@ -2670,7 +2692,7 @@ fd_pack_try_schedule_bundle( fd_pack_t  * pack,
   int                             is_pre_rotation     = 0;
   fd_pack_pre_rotation_bundle_t * pre_rotation_bundle = NULL;
   if( FD_UNLIKELY( treap_rev_iter_done( _cur ) ) ) {
-    if( FD_UNLIKELY( require_ib ) ) return TRY_BUNDLE_NO_READY_BUNDLES;
+    if( FD_UNLIKELY( require_ib | yuca_only ) ) return TRY_BUNDLE_NO_READY_BUNDLES;
     is_pre_rotation = 1;
     ulong best = pre_rotation_best_bundle_idx( pack );
     if( FD_UNLIKELY( best==ULONG_MAX ) ) return TRY_BUNDLE_NO_READY_BUNDLES;
@@ -2684,6 +2706,7 @@ fd_pack_try_schedule_bundle( fd_pack_t  * pack,
   fd_pack_ord_txn_t * txn0 = treap_rev_iter_ele( _txn0, pool );
   int is_ib = !!(txn0->txn->flags & FD_TXN_P_FLAGS_INITIALIZER_BUNDLE);
   bundle_idx = RC_TO_REL_BUNDLE_IDX( txn0->rewards, txn0->compute_est );
+  if( FD_UNLIKELY( !fd_pack_yucacl_bundle_eligible( pack, schedule_flags, _txn0, is_ib, bundle_idx ) ) ) return TRY_BUNDLE_NO_READY_BUNDLES;
 
   if( FD_UNLIKELY( require_ib & !is_ib ) ) return TRY_BUNDLE_NO_READY_BUNDLES;
 
@@ -2723,9 +2746,10 @@ fd_pack_try_schedule_bundle( fd_pack_t  * pack,
     fd_pack_ord_txn_t * cur = treap_rev_iter_ele( _cur, pool );
     ulong this_bundle_idx = RC_TO_REL_BUNDLE_IDX( cur->rewards, cur->compute_est );
     if( FD_UNLIKELY( this_bundle_idx!=bundle_idx ) ) break;
+    FD_TEST( txn_cnt<FD_PACK_MAX_TXN_PER_BUNDLE );
 
     if( FD_UNLIKELY( cur->compute_est>cu_limit ) ) {
-      doesnt_fit = 1;
+      doesnt_fit = FD_PACK_YUCACL_DNF_CU;
       pack->sched_results[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_CU_LIMIT_IDX ]++;
       break;
     }
@@ -2733,21 +2757,21 @@ fd_pack_try_schedule_bundle( fd_pack_t  * pack,
 
     /* Each transaction in a bundle turns into a microblock */
     if( FD_UNLIKELY( microblock_limit==0UL ) ) {
-      doesnt_fit = 1;
+      doesnt_fit = FD_PACK_YUCACL_DNF_MICROBLOCK;
       FD_MCNT_INC( PACK, BLOCK_MICROBLOCK_LIMIT_REACHED, 1UL );
       break;
     }
     microblock_limit--;
 
     if( FD_UNLIKELY( cur->txn->payload_sz+MICROBLOCK_DATA_OVERHEAD>byte_limit ) ) {
-      doesnt_fit = 1;
+      doesnt_fit = FD_PACK_YUCACL_DNF_BYTES;
       pack->sched_results[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_BYTE_LIMIT_IDX ]++;
       break;
     }
     byte_limit -= cur->txn->payload_sz + MICROBLOCK_DATA_OVERHEAD;
 
     if( FD_UNLIKELY( cur->txn->pack_alloc>alloc_limit ) ) {
-      doesnt_fit = 1;
+      doesnt_fit = FD_PACK_YUCACL_DNF_ALLOC;
       pack->sched_results[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_ALLOC_LIMIT_IDX ]++;
       break;
     }
@@ -2780,7 +2804,7 @@ fd_pack_try_schedule_bundle( fd_pack_t  * pack,
       ulong current_cost                  = wcost_map_ele_query_const( pack->writer_costs,   &acct, null_wcost, pack->writers )->total_cost;
       ulong carried_cost                  = (ulong)in_bundle_temp->carried_cost;
       if( FD_UNLIKELY( current_cost + carried_cost + cur->compute_est > pack->lim->max_write_cost_per_acct ) ) {
-        doesnt_fit = 1;
+        doesnt_fit = FD_PACK_YUCACL_DNF_WRITE_COST;
         pack->sched_results[ FD_METRICS_ENUM_PACK_TXN_SCHEDULE_RESULT_V_WRITE_COST_IDX ]++;
         break;
       }
@@ -2844,7 +2868,7 @@ fd_pack_try_schedule_bundle( fd_pack_t  * pack,
     }
     FD_TEST( acct_uses_key_cnt( pack->bundle_temp_map )==0UL );
 
-    if( FD_UNLIKELY( retval==TRY_BUNDLE_DOES_NOT_FIT ) ) {
+    if( FD_UNLIKELY( retval==TRY_BUNDLE_DOES_NOT_FIT && fd_pack_yucacl_may_defer( pack, schedule_flags, txn0, is_ib, doesnt_fit, txn_cnt ) ) ) {
       /* Decrement the skip count for the bundle we just tried. */
 
       for( _cur=_txn0; !treap_rev_iter_done( _cur ); _cur=treap_rev_iter_next( _cur, pool ) ) {
@@ -2895,6 +2919,7 @@ fd_pack_try_schedule_bundle( fd_pack_t  * pack,
     out_txnp->source_tpu                      = cur->txn->source_tpu;
     out_txnp->source_ipv4                     = cur->txn->source_ipv4;
     out_txnp->flags                           = cur->txn->flags;
+    if( FD_UNLIKELY( out_txnp->source_tpu==FD_TXN_M_TPU_SOURCE_YUCA ) ) fd_pack_yucacl_copy_out( out, cur->txn_e );
     /* Copy the ALT accounts from the source fd_txn_e_t */
     ulong alt_acct_cnt = (ulong)txn->addr_table_adtl_cnt;
     if( FD_UNLIKELY( alt_acct_cnt ) ) pack_memcpy_out( out->alt_accts, cur->txn_e->alt_accts, alt_acct_cnt*sizeof(fd_acct_addr_t) );
@@ -2959,27 +2984,32 @@ fd_pack_try_schedule_bundle( fd_pack_t  * pack,
   if( FD_UNLIKELY( is_ib ) ) {
     pack->initializer_bundle_state = FD_PACK_IB_STATE_PENDING;
   }
+  fd_pack_yucacl_bundle_scheduled( pack, bundle_idx );
   pack_memcpy_fini();
   return retval;
 }
 
 
-ulong
-fd_pack_schedule_next_microblock( fd_pack_t *  pack,
-                                  ulong        total_cus,
-                                  ulong        bank_tile,
-                                  int          schedule_flags,
-                                  fd_txn_e_t * out ) {
+static inline __attribute__((always_inline)) ulong
+fd_pack_schedule_next_microblock_impl_bundle_hint( fd_pack_t *  pack,
+                                                   ulong        total_cus,
+                                                   ulong        bank_tile,
+                                                   int          schedule_flags,
+                                                   ulong        bundle_hint,
+                                                   fd_txn_e_t * out ) {
+  fd_pack_yucacl_take_bundle_hint( pack, &bundle_hint, &schedule_flags );
 
   /* TODO: Decide if these are exactly how we want to handle limits */
   total_cus = fd_ulong_min( total_cus, pack->lim->max_cost_per_block - pack->cumulative_block_cost );
 
   if( FD_UNLIKELY( (pack->microblock_cnt>=pack->lim->max_microblocks_per_block) ) ) {
     FD_MCNT_INC( PACK, BLOCK_MICROBLOCK_LIMIT_REACHED, 1UL );
+    fd_pack_yucacl_no_room( pack, schedule_flags, bundle_hint, FD_PACK_YUCACL_DNF_MICROBLOCK );
     return 0UL;
   }
   if( FD_UNLIKELY( pack->data_bytes_consumed+MICROBLOCK_DATA_OVERHEAD+FD_TXN_MIN_SERIALIZED_SZ>pack->lim->max_data_bytes_per_block) ) {
     FD_MCNT_INC( PACK, BLOCK_BYTE_LIMIT_REACHED, 1UL );
+    fd_pack_yucacl_no_room( pack, schedule_flags, bundle_hint, FD_PACK_YUCACL_DNF_BYTES );
     return 0UL;
   }
 
@@ -3002,10 +3032,10 @@ fd_pack_schedule_next_microblock( fd_pack_t *  pack,
 
   sched_return_t status = {0};
 
-  if( FD_UNLIKELY( schedule_flags & FD_PACK_SCHEDULE_BUNDLE ) ) {
-    int bundle_result = fd_pack_try_schedule_bundle( pack, bank_tile, out );
+  if( FD_UNLIKELY( schedule_flags & (FD_PACK_SCHEDULE_BUNDLE | FD_PACK_SCHEDULE_YUCA_SINGLE) ) ) {
+    int bundle_result = fd_pack_try_schedule_bundle( pack, bank_tile, schedule_flags, bundle_hint, out );
     if( FD_UNLIKELY( bundle_result>0                         ) ) return (ulong)bundle_result;
-    if( FD_UNLIKELY( bundle_result==TRY_BUNDLE_HAS_CONFLICTS ) ) return 0UL;
+    if( FD_UNLIKELY( bundle_result==TRY_BUNDLE_HAS_CONFLICTS ) ) { pack->yucacl_conflict = 1; return 0UL; }
     /* in the NO_READY_BUNDLES or DOES_NOT_FIT case, we schedule like
        normal. */
     /* We have the early returns here because try_schedule_bundle does
@@ -3113,6 +3143,7 @@ fd_pack_get_pending_smallest( fd_pack_t * pack, fd_pack_smallest_t * opt_pending
 void
 fd_pack_rebate_cus( fd_pack_t              * pack,
                     fd_pack_rebate_t const * rebate ) {
+  fd_pack_invalidate_bundle_hint( pack );
   if( FD_UNLIKELY( (rebate->ib_result!=0) & (pack->initializer_bundle_state==FD_PACK_IB_STATE_PENDING ) ) ) {
     pack->initializer_bundle_state = fd_int_if( rebate->ib_result==1, FD_PACK_IB_STATE_READY, FD_PACK_IB_STATE_FAILED );
   }
@@ -3152,6 +3183,7 @@ fd_pack_rebate_cus( fd_pack_t              * pack,
 ulong
 fd_pack_expire_before( fd_pack_t * pack,
                        ulong       expire_before ) {
+  fd_pack_invalidate_bundle_hint( pack );
   expire_before = fd_ulong_max( expire_before, pack->expire_before );
   ulong deleted_cnt = 0UL;
   fd_pack_expq_t * prq = pack->expiration_q;
@@ -3173,6 +3205,7 @@ fd_pack_expire_before( fd_pack_t * pack,
 
 void
 fd_pack_end_block( fd_pack_t * pack ) {
+  fd_pack_invalidate_bundle_hint( pack );
   /* rounded division */
   ulong pct_cus_per_block = (pack->cumulative_block_cost*100UL + (pack->lim->max_cost_per_block>>1))/pack->lim->max_cost_per_block;
   fd_histf_sample( pack->pct_cus_per_block,       pct_cus_per_block                                          );
@@ -3252,6 +3285,7 @@ release_tree( treap_t           * treap,
 
 void
 fd_pack_clear_all( fd_pack_t * pack ) {
+  fd_pack_invalidate_bundle_hint( pack );
   pack->pending_txn_cnt        = 0UL;
   pack->microblock_cnt         = 0UL;
   pack->cumulative_block_cost  = 0UL;
@@ -3363,22 +3397,22 @@ delete_transaction( fd_pack_t         * pack,
         !treap_fwd_iter_done( _cur ); _cur=treap_fwd_iter_next( _cur, pool ) ) {
       fd_pack_ord_txn_t * cur = treap_fwd_iter_ele( _cur, pool );
       if( FD_LIKELY( bundle_idx==RC_TO_REL_BUNDLE_IDX( cur->rewards, cur->compute_est ) ) ) {
+        FD_TEST( cnt<FD_PACK_MAX_TXN_PER_BUNDLE-1UL );
         bundle_ptrs[ cnt++ ] = cur;
       } else {
         break;
       }
-      FD_TEST( cnt<FD_PACK_MAX_TXN_PER_BUNDLE );
     }
 
     for( treap_rev_iter_t _cur=treap_rev_iter_next( (treap_rev_iter_t)treap_idx_fast( containing, pool ), pool );
         !treap_rev_iter_done( _cur ); _cur=treap_rev_iter_next( _cur, pool ) ) {
       fd_pack_ord_txn_t * cur = treap_rev_iter_ele( _cur, pool );
       if( FD_LIKELY( bundle_idx==RC_TO_REL_BUNDLE_IDX( cur->rewards, cur->compute_est ) ) ) {
+        FD_TEST( cnt<FD_PACK_MAX_TXN_PER_BUNDLE-1UL );
         bundle_ptrs[ cnt++ ] = cur;
       } else {
         break;
       }
-      FD_TEST( cnt<FD_PACK_MAX_TXN_PER_BUNDLE );
     }
 
     /* Delete them each, setting delete_full_bundle to 0 to avoid
@@ -3457,21 +3491,17 @@ delete_transaction( fd_pack_t         * pack,
 ulong
 fd_pack_delete_transaction( fd_pack_t              * pack,
                             fd_ed25519_sig_t const * sig0 ) {
+  fd_pack_invalidate_bundle_hint( pack );
   ulong cnt = 0;
-  ulong next = ULONG_MAX;
+  ulong idx;
 
   /* sig2txn reads only the signature offset and signature bytes. */
   fd_txn_e_t query_e;
   TXN(query_e.txnp)->signature_off = 0U;
   fd_memcpy( query_e.txnp[0].payload, sig0, FD_TXN_SIGNATURE_SZ );
-  for( ulong idx = sig2txn_idx_query_const( pack->signature_map, &query_e, ULONG_MAX, pack->pool );
-      idx!=ULONG_MAX; idx=next ) {
-    /* Iterating while deleting, not just this element, but perhaps the
-       whole bundle, feels a bit dangerous, but is actually fine because
-       a bundle can't contain two transactions with the same signature.
-       That means we know next is not part of the same bundle as idx,
-       which means that deleting idx will not delete next. */
-    next = sig2txn_idx_next_const( idx, ULONG_MAX, pack->pool );
+  while( (idx=sig2txn_idx_query_const( pack->signature_map, &query_e, ULONG_MAX, pack->pool ))!=ULONG_MAX ) {
+    /* Deleting idx may delete its whole bundle, including the next
+       match, so re-query after each deletion. */
     cnt += delete_transaction( pack, pack->pool+idx, 1, 1 );
   }
 
@@ -3679,7 +3709,8 @@ fd_pack_verify( fd_pack_t * pack,
     /* Although pack allows multiple transactions with the same
        signature in sig2txn (MAP_MULTI==1), the noncemap checks prevent
        multiple nonce transactions with the same signature. */
-    VERIFY_TEST( ord==sig2txn_ele_query_const( pack->signature_map, &ord->_txn_e, NULL, pool ), "noncemap and sig2txn desynced" );
+    fd_pack_ord_txn_t const * q = sig2txn_ele_query_const( pack->signature_map, &ord->_txn_e, NULL, pool );
+    while( q!=ord ) { VERIFY_TEST( q, "noncemap and sig2txn desynced" ); q = sig2txn_ele_next_const( q, NULL, pool ); } /* a Yuca batch may hold a copy */
   }
   VERIFY_TEST( txn_cnt>=noncemap_key_cnt, "phantom txns in noncemap" );
   VERIFY_TEST( !noncemap_verify( pack->noncemap, trp_pool_max( pool ), pool ), "noncemap corrupt" );

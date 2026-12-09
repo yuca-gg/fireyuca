@@ -63,6 +63,8 @@ class Tile(Enum):
     MOTOR = 110
     SOLCAP = 111
 
+    YUCACL = 200 # yucacl
+
 class MetricType(Enum):
     COUNTER = 0
     GAUGE = 1

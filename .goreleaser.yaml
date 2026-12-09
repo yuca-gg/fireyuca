@@ -1,0 +1,70 @@
+# yaml-language-server: $schema=https://goreleaser.com/static/schema.json
+#
+# The release build of a product tag (v26.11.3+fireyuca.N).  goreleaser
+# cannot build Make, so the build runs in before.hooks, the builds entry
+# is skipped and the binaries are attached by path.  Three binaries,
+# each the full Firedancer validator with the yucacl tile: one for
+# Zen 5 (linux_clang_zen5, AVX-512), one for Zen 4 (linux_clang_zen4,
+# AVX-512 without Zen 5's additions) and one for any x86-64 CPU with
+# AVX2 (linux_clang_x86_64, -march=haswell).
+#
+# clang 21 (apt.llvm.org, /usr/lib/llvm-21/bin first on PATH, so the
+# machine file's CC=clang LD=clang name it).  No gcc fits zen5 here:
+# linux_gcc_zen5 needs GCC 15+, 15.2.0 up to the 2026-04-22 branch has
+# wrong-code PR 123002 (native.mk refuses it), and the gcc-16 packages
+# are trunk snapshots.  Built on Ubuntu 24.04, the binary needs glibc
+# 2.39: it runs on 24.04 and 26.04.  The build starts from a clean
+# checkout.  No deps.sh: Firedancer builds from the tree alone.
+# contrib/release-build.sh builds
+# each binary with nothing of the build host in it.
+version: 2
+project_name: fireyuca
+
+env:
+  - PATH=/usr/lib/llvm-21/bin:{{ .Env.PATH }}
+  - CC=clang
+  - CXX=clang++
+
+# The build runs the tools it builds (fd_gzip_pack, fd_zstd_pack) to
+# compress the GUI's assets into src/disco/gui/dist_cmp; built for zen5
+# or zen4 they die with SIGILL on a machine that lacks those
+# instructions.  A native build makes those files first, so the release
+# builds find them up to date and run nothing.
+before:
+  hooks:
+    - ./contrib/make-j BUILDDIR=host MACHINE=native build/host/obj/disco/gui/generated/http_import_dist.o
+    - ./contrib/release-build.sh release-zen5 linux_clang_zen5 {{ .Tag }}
+    - ./contrib/release-build.sh release-zen4 linux_clang_zen4 {{ .Tag }}
+    - ./contrib/release-build.sh release-x86_64 linux_clang_x86_64 {{ .Tag }}
+
+# A skipped build still loads its builder's toolchain; the default (go)
+# runs `go list -m`, which needs go installed.  rust loads nothing.
+builds:
+  - builder: rust
+    skip: true
+
+checksum:
+  extra_files:
+    - glob: build/release-zen5/bin/firedancer
+      name_template: firedancer-linux-amd64-zen5
+    - glob: build/release-zen4/bin/firedancer
+      name_template: firedancer-linux-amd64-zen4
+    - glob: build/release-x86_64/bin/firedancer
+      name_template: firedancer-linux-amd64
+
+release:
+  make_latest: false
+  header: |
+    Built from fireyuca {{ .Tag }} ({{ .ShortCommit }}), clang 21: `firedancer-linux-amd64-zen5`
+    (linux_clang_zen5, AMD Zen 5 only), `firedancer-linux-amd64-zen4` (linux_clang_zen4, AMD Zen 4 and Zen 5) and
+    `firedancer-linux-amd64` (linux_clang_x86_64, any x86-64 CPU with AVX2).
+  extra_files:
+    - glob: build/release-zen5/bin/firedancer
+      name_template: firedancer-linux-amd64-zen5
+    - glob: build/release-zen4/bin/firedancer
+      name_template: firedancer-linux-amd64-zen4
+    - glob: build/release-x86_64/bin/firedancer
+      name_template: firedancer-linux-amd64
+
+changelog:
+  disable: true

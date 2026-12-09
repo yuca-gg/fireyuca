@@ -489,6 +489,234 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="TxnBufferFullDropped" summary="Transactions dropped because the pending transaction buffer was full" />
 </tile>
 
+<enum name="YucaclDisconnect" lint-allow="enum">
+    <int value="0" name="ConnectFail" label="The TCP connect failed" />
+    <int value="1" name="Io" label="The connection broke (a socket or HTTP/2 error, or the builder closed it)" />
+    <int value="2" name="Silence" label="No BuilderHeartBeat for 6 s, since the connect or the last one" />
+    <int value="3" name="Timeout" label="A GetAuthChallenge or GetBuilderConfig call got no answer in 5 s" />
+    <int value="4" name="AuthFail" label="The builder gave no usable challenge, or refused the proof" />
+    <int value="5" name="StreamEnd" label="The builder ended the scheduler stream of a live session" />
+    <int value="6" name="Keyswitch" label="The validator identity is switching (set-identity): the session under the old one ends" />
+    <int value="7" name="Control" label="set-yucacl disabled the client, or gave the builder a new address" />
+    <int value="8" name="ResultDropped" label="A result owed to the builder was dropped while its scheduler stream was open: the builder learns it lost the session" />
+    <int value="9" name="ResultGap" label="An answer the leader decided before a COMMITTED never reached the tile: the builder learns it lost the session" />
+</enum>
+
+<enum name="YucaclStepTrigger" lint-allow="enum">
+    <int value="0" name="Waker" label="The waker tile saw a socket ready (efficient mode)" />
+    <int value="1" name="Poll" label="The tile's own poll of its sockets saw one ready (performance mode)" />
+    <int value="2" name="Due" label="A deadline, something to send, or more left to do" />
+</enum>
+
+<enum name="YucaclResultGap" lint-allow="enum">
+    <int value="0" name="CaughtUp" label="Every other result link had nothing left to read" />
+    <int value="1" name="TimedOut" label="The COMMITTED waited 1 ms" />
+</enum>
+
+<enum name="YucaclLeaderState">
+    <int value="0" name="Sent" label="Sent to the builder as a LeaderState" />
+    <int value="1" name="Replaced" label="Replaced by a newer one from pack before it was sent" />
+    <int value="2" name="NotLeader" label="Dropped: it names no slot" />
+    <int value="3" name="Expired" label="Dropped: its slot ended more than 10 ms ago" />
+    <int value="4" name="NoStream" label="Not sent: the session its slot belongs to has no scheduler stream now (kept, tried again)" />
+    <int value="5" name="Blocked" label="Not sent: the gRPC client could not take it now (kept, tried again)" />
+    <int value="6" name="NotOwned" label="Not sent: its slot is no builder's (pack opened it with the block its own or of an older ownership generation, or a builder became active, switched or went away during it)" />
+</enum>
+
+<enum name="YucaclOutcome" lint-allow="enum abbrev">
+    <int value="0" name="Ok" label="Succeeded" />
+    <int value="1" name="Fail" label="Failed" />
+</enum>
+
+<enum name="YucaclSession" lint-allow="enum">
+    <int value="0" name="Primary" label="The session with the first of [tiles.yucacl] builders" />
+    <int value="1" name="Secondary" label="The session with the second of [tiles.yucacl] builders" />
+</enum>
+
+<enum name="YucaclBundleStream" lint-allow="enum">
+    <int value="0" name="Stream0" label="ForwardBundles stream 0" />
+    <int value="1" name="Stream1" label="ForwardBundles stream 1" />
+    <int value="2" name="Stream2" label="ForwardBundles stream 2" />
+    <int value="3" name="Stream3" label="ForwardBundles stream 3" />
+</enum>
+
+<enum name="YucaclBundleDrop" lint-allow="enum">
+    <int value="0" name="NoSession" label="No session with a builder was active" />
+    <int value="1" name="QueueFull" label="Evicted by a newer bundle from the full forward queue" />
+    <int value="2" name="Malformed" label="No transactions, too many, an empty or oversized one, or it does not encode" />
+</enum>
+
+<enum name="YucaclRole" lint-allow="enum">
+    <int value="0" name="Down" label="Not healthy (not live, or no config yet on this connection)" />
+    <int value="1" name="Active" label="Healthy and the builder the leader builds with" />
+    <int value="2" name="Standby" label="Healthy, its last heartbeat says standby" />
+    <int value="3" name="Idle" label="Healthy and says it builds, but the primary, also building, is active" />
+</enum>
+
+<enum name="YucaclBatchRx" lint-allow="enum">
+    <int value="0" name="Published" label="Handed to verify, on to pack" />
+    <int value="1" name="NotActive" label="Refused: its builder is not the active one (answered OUTSIDE_LEADER_SLOT)" />
+    <int value="2" name="Stale" label="Refused: its slot is before the leader state's (answered OUTSIDE_LEADER_SLOT)" />
+    <int value="3" name="Malformed" label="Refused: a packet did not decode, or the batch is over 5 packets or mixes revert_on_error (answered with a deserialization error)" />
+    <int value="4" name="Empty" label="Refused: no packet (answered EMPTY)" />
+    <int value="5" name="Vote" deprecated="true" label="Deprecated, always 0: upstream v26.11 has no simple vote classification" />
+    <int value="6" name="NotAtomic" label="Refused: more than one packet without revert_on_error (answered INCONSISTENT_BUNDLE)" />
+    <int value="7" name="NoRoom" label="Refused: no room left to queue it for verify (answered CONTAINER_FULL)" />
+    <int value="8" name="Retired" label="Queued for verify, dropped unanswered: its builder stopped being the active one first" />
+    <int value="9" name="NotOwned" label="Refused: for the leader slot under way, which is not its builder's (answered CONTAINER_FULL)" />
+</enum>
+
+<enum name="YucaclResult">
+    <int value="0" name="Committed" label="Committed" />
+    <int value="1" name="TransactionError" label="Not committed: a transaction failed" />
+    <int value="2" name="SchedulingError" label="Not committed: not scheduled (outside the slot, no room, the slot ended before it landed)" />
+    <int value="3" name="Deserialization" label="Not committed: refused before execution" />
+    <int value="4" name="Generic" label="Not committed: no more specific reason" />
+</enum>
+
+<enum name="YucaclResultDrop" lint-allow="enum">
+    <int value="0" name="Stale" label="Its session's connection closed, or its builder changed (set-identity), since the batch came" />
+    <int value="1" name="QueueFull" label="The session's queue of results held 2048 already" />
+    <int value="2" name="SessionClosed" label="Queued when its session's connection closed, for any reason: a result only answers batches of its own connection" />
+</enum>
+
+<enum name="YucaclTransition" lint-allow="enum">
+    <int value="0" name="Up" label="Became so" />
+    <int value="1" name="Down" label="Stopped being so" />
+</enum>
+
+<enum name="YucaclSlotIngress" lint-allow="enum">
+    <int value="0" name="NoIngress" label="No batch of the builders came for the leader slot" />
+    <int value="1" name="FirstBeforeEnd" label="The first batch for the slot came at or before its end" />
+    <int value="2" name="FirstAfterEnd" label="The first batch for the slot came after its end" />
+    <int value="3" name="UnknownSlotEnd" label="Batches came for a slot no leader state named (its end unknown)" />
+</enum>
+
+<enum name="YucaclSlotEnd" lint-allow="enum">
+    <int value="0" name="BeforeEnd" label="At or before the end of the slot it is for" />
+    <int value="1" name="AfterEnd" label="After the end of the slot it is for" />
+    <int value="2" name="Unknown" label="No leader state had named its slot yet (its end unknown)" />
+</enum>
+
+<enum name="YucaclHealthySlot" lint-allow="enum">
+    <int value="0" name="FreshWork" label="A batch for the slot came at or before its end" />
+    <int value="1" name="NoFreshWork" label="No batch for the slot came by its end" lint-allow="enum" />
+</enum>
+
+<enum name="YucaclCurrentIngress" lint-allow="enum">
+    <int value="0" name="NoIngress" label="No batch for the current leader slot yet (or not leader)" />
+    <int value="1" name="SlotEndUnknown" label="A batch came for the current leader slot, whose end is unknown" />
+    <int value="2" name="BeforeEnd" label="The first batch for the current leader slot came at or before its end" />
+    <int value="3" name="AfterEnd" label="The first batch for the current leader slot came after its end" />
+</enum>
+
+<tile name="yucacl" telemetry="false">
+    <gauge name="Enabled" summary="1 while the client runs, 0 while set-yucacl --disable holds it off (no session, the block and the TPU this validator's own)" lint-allow="kind vocab" />
+    <gauge name="State" enum="YucaclSession" summary="State of each session: 0 disconnected (backing off), 1 connecting (TCP and HTTP/2), 2 authenticating, 3 live (the builder accepted the proof), 4 healthy (live, and its config came on this connection)" lint-allow="collision" />
+    <gauge name="Role" enum="YucaclSession" summary="Role of each session, a YucaclRole value: 0 down, 1 active, 2 standby, 3 idle" lint-allow="vocab summary" />
+    <counter name="ActiveSwitch" summary="Times the active session became the other one" lint-allow="kind" />
+    <counter name="BothActive" summary="Times both builders started saying they build at once; the primary is the active one" lint-allow="action kind" />
+    <counter name="Connect" enum="YucaclSession" summary="TCP connections established to each builder" lint-allow="action kind summary" />
+    <counter name="Disconnect" enum="YucaclSession" summary="Connections to each builder closed" lint-allow="action kind summary" />
+    <counter name="DisconnectReason" enum="YucaclDisconnect" summary="Connections to either builder closed, by why" lint-allow="action kind" />
+    <counter name="Auth" enum="YucaclOutcome" summary="Authentications, by outcome" lint-allow="action kind" />
+    <counter name="HeartbeatTx" enum="YucaclOutcome" summary="ValidatorHeartBeat messages: Ok written to the scheduler stream, Fail not taken by it (the next one 5 s later)" lint-allow="summary" />
+    <counter name="HeartbeatRx" summary="BuilderHeartBeat messages decoded, from either builder" lint-allow="summary" />
+    <histogram name="HeartbeatArrivalDeltaPrimaryNanos" min="10000" max="100000000" lint-allow="histogram summary">
+        <summary>The primary builder's BuilderHeartBeat time_sent_microseconds to its arrival, in nanoseconds; includes the clock offset between the builder and this validator, for trends only</summary>
+    </histogram>
+    <histogram name="HeartbeatArrivalDeltaSecondaryNanos" min="10000" max="100000000" lint-allow="histogram summary">
+        <summary>As HeartbeatArrivalDeltaPrimaryNanos, for the secondary builder</summary>
+    </histogram>
+    <counter name="PongTx" enum="YucaclOutcome" summary="Pong messages answering the builders' Pings: Ok written to the scheduler stream, Fail not taken by it (dropped)" lint-allow="summary" />
+    <histogram name="PongDelayNanos" min="1" max="100000000" lint-allow="summary">
+        <summary>A Ping's arrival to its Pong written to the scheduler stream, in nanoseconds: local turnaround, not the network's</summary>
+    </histogram>
+    <counter name="PingAcked" enum="YucaclSession" summary="HTTP/2 PINGs each builder acknowledged (one in flight per connection, sent every [2.5,5) s, for the RTT only)" lint-allow="summary" />
+    <gauge name="RttSampleNanos" enum="YucaclSession" summary="The last HTTP/2 PING round trip of each builder's connection, in nanoseconds (0 before the first)" lint-allow="summary" />
+    <gauge name="RttSmoothedNanos" enum="YucaclSession" summary="The smoothed HTTP/2 PING round trip of each builder's connection (RFC 9002), in nanoseconds" lint-allow="summary" />
+    <gauge name="RttDeviationNanos" enum="YucaclSession" summary="The smoothed deviation of the HTTP/2 PING round trip of each builder's connection (RFC 9002 rttvar), in nanoseconds" lint-allow="summary" />
+    <gauge name="RttValid" enum="YucaclSession" summary="1 once a PING round trip of the builder's current connection was measured, else 0 (the Rtt gauges are then stale or 0)" lint-allow="vocab" />
+    <gauge name="TcpMinRttNanos" enum="YucaclSession" summary="The kernel's minimum round trip of each builder's TCP connection (TCP_INFO tcpi_min_rtt), in nanoseconds, read every housekeeping, 0 while disconnected" lint-allow="summary" />
+    <gauge name="TcpRttNanos" enum="YucaclSession" summary="The kernel's smoothed round trip of each builder's TCP connection (TCP_INFO tcpi_rtt), in nanoseconds, 0 while disconnected" lint-allow="summary" />
+    <gauge name="TcpRetransmitCount" enum="YucaclSession" summary="Segments the kernel retransmitted on each builder's current TCP connection (TCP_INFO tcpi_total_retrans), 0 while disconnected" lint-allow="summary" />
+    <gauge name="TcpCwndCount" enum="YucaclSession" summary="The congestion window of each builder's TCP connection (TCP_INFO tcpi_snd_cwnd), in segments, 0 while disconnected" lint-allow="summary" />
+    <gauge name="Healthy" summary="1 while a session is active (healthy, its builder not a standby): the leader builds with a builder; else 0" lint-allow="vocab" />
+    <counter name="HealthyTransition" enum="YucaclTransition" summary="Times a session became active with none active before (Up), and the last active session went away with none to take over (Down)" lint-allow="action kind summary" />
+    <counter name="StreamTransition" enum="YucaclTransition" summary="Scheduler streams that went live (the builder accepted the proof, Up) and live ones that closed (Down), on either session" lint-allow="action kind summary" />
+    <counter name="ConfigPoll" enum="YucaclOutcome" summary="GetBuilderConfig calls answered, by outcome" lint-allow="action kind summary" />
+    <gauge name="ConfigAgeNanos" enum="YucaclSession" summary="Time since each builder's last config arrived, in nanoseconds (0 before the first)" lint-allow="summary" />
+    <counter name="MsgMalformed" summary="Messages from the builders that did not decode, dropped" />
+    <counter name="LeaderState" enum="YucaclLeaderState" summary="Leader states from pack, by what became of them or of an attempt to send one to the active builder" lint-allow="action kind" />
+    <gauge name="LeaderStateSlot" summary="The slot of the leader state from pack the tile keeps (the latest, kept past its slot until a send finds it expired), 0 if none" lint-allow="summary" />
+    <gauge name="LeaderStateSlotEndNanos" summary="The slot end of the leader state from pack the tile keeps, wallclock nanoseconds, 0 if none" lint-allow="summary" />
+    <histogram name="LeaderStateDelayNanos" min="1000" max="100000000" source="ticks" lint-allow="summary">
+        <summary>Pack publishing a leader slot's first leader state to the tile writing it to the active builder's scheduler stream (its socket write follows in the same step), for the slots a builder owns</summary>
+    </histogram>
+    <gauge name="TpuAdvert" summary="The TPU gossip advertises: 0 this validator's own, 1 a builder's, not yet taken by gossip, 2 a builder's, taken by gossip" lint-allow="vocab summary" />
+    <gauge name="TpuGraceNanos" summary="Time gossip has kept the last active builder's TPU with no session active, in nanoseconds; 0 while one is active or the advert is this validator's own (at 5 s it goes back to its own)" lint-allow="summary" />
+    <counter name="TpuGraceExpired" summary="Times gossip went back to this validator's own TPU, 5 s after the last active session went away with none active since" />
+    <gauge name="ShredReceivers" summary="The active builder's shred receivers the shred tiles send this validator's shreds to, 0 while no session is active" lint-allow="plural vocab summary" />
+    <counter name="BundleStreamOpened" enum="YucaclBundleStream" summary="ForwardBundles streams opened, on either session, by stream ([tiles.yucacl] bundle_streams per session)" lint-allow="summary" />
+    <counter name="BundleStreamEnded" enum="YucaclBundleStream" summary="ForwardBundles streams a builder ended, or that failed, while its session went on; each opens again 1 s later" lint-allow="summary" />
+    <counter name="BundleSent" enum="YucaclBundleStream" summary="Jito bundles written to the active builder, by the ForwardBundles stream that carried them" lint-allow="summary" />
+    <counter name="BundleStreamFull" enum="YucaclBundleStream" summary="Bundles a ForwardBundles stream of the active builder could not take because its own HTTP/2 send window was too small (the builder is not reading it); counted once per bundle and stream, the bundle tries the next stream" lint-allow="action kind summary" />
+    <counter name="BundleDropped" enum="YucaclBundleDrop" summary="Jito bundles from the bundle tile not forwarded, by why" />
+    <gauge name="BundleStreamActive" enum="YucaclBundleStream" summary="1 while the active session's ForwardBundles stream is open, else 0 (all 0 with no session active)" lint-allow="occupancy vocab summary" />
+    <counter name="BatchRx" enum="YucaclBatchRx" summary="AtomicTxnBatch from the builders, by what became of it" lint-allow="summary" />
+    <counter name="BatchMessageRx" summary="MultipleAtomicTxnBatch messages from the builders, malformed ones included" lint-allow="summary" />
+    <counter name="TxnPublished" summary="Transactions of the builders' batches handed to verify" />
+    <counter name="AtomicBatchPublished" summary="Batches with revert_on_error (atomic) handed to verify" />
+    <gauge name="TxnPending" summary="Transactions of the builders' batches queued for verify" />
+    <counter name="SlotIngress" enum="YucaclSlotIngress" summary="Leader slots and slots batches came for, by when the first batch handed on for verify came, counted 1 s after the slot ended" lint-allow="action kind" />
+    <counter name="SlotIngressTxn" enum="YucaclSlotEnd" summary="Transactions of the batches queued for verify, by when they came against the end of the slot they are for" lint-allow="action kind" />
+    <counter name="HealthyLeaderSlot" enum="YucaclHealthySlot" summary="Leader slots a builder owned to their end, by whether a batch for the slot came by its end" lint-allow="action kind" />
+    <histogram name="SlotLastIngressLeadNanos" min="10000" max="1000000000" lint-allow="histogram summary">
+        <summary>The last batch for a leader slot whose message arrived by the slot's end, to the slot's end, for the slots a builder owned to their end with such a batch</summary>
+    </histogram>
+    <gauge name="CurrentSlotIngress" enum="YucaclCurrentIngress" summary="One-hot: when the first batch for the current leader slot came, against its end" lint-allow="vocab" />
+    <counter name="ResultSent" enum="YucaclResult" summary="Batch results sent to the builders, by kind" />
+    <counter name="ResultDropped" enum="YucaclResultDrop" summary="Batch results dropped before they were sent, by why" />
+    <counter name="ResultBackpressured" summary="Result frags left in their link because their session's queue of results was full, each counted once" lint-allow="summary" />
+    <counter name="ResultReordered" summary="COMMITTED results held in their link until the tile read every answer the leader decided before them, each counted once" lint-allow="summary" />
+    <counter name="ResultSkipped" summary="Answer numbers passed over because their answer never reached the tile" lint-allow="summary" />
+    <counter name="ResultGapDetected" enum="YucaclResultGap" summary="COMMITTED results released with an earlier answer missing, by how the gap was found" lint-allow="summary" />
+    <histogram name="PackResultLagNanos" min="1000" max="1000000000" lint-allow="histogram">
+        <summary>Pack publishing a result to the tile reading it</summary>
+    </histogram>
+    <histogram name="ExecleResultLagNanos" min="1000" max="1000000000" lint-allow="histogram">
+        <summary>Execle publishing a result to the tile reading it</summary>
+    </histogram>
+    <histogram name="MotorResultLagNanos" min="1000" max="1000000000" lint-allow="histogram">
+        <summary>Motor publishing a result to the tile reading it</summary>
+    </histogram>
+    <histogram name="ResultQueuePeakPerSlot" min="1" max="2048">
+        <summary>Most results a session's queue held during one leader slot</summary>
+    </histogram>
+    <counter name="ResultMessage" enum="YucaclOutcome" summary="MultipleAtomicTxnBatchResult messages: Ok sent, Fail not sent because the stream could not take it whole now (kept, tried again)" lint-allow="action kind summary" />
+    <histogram name="ResultQueueDelayNanos" min="100" max="10000000" lint-allow="histogram">
+        <summary>A result read from its link to its results message written to the scheduler stream: the wait for the rest of its burst, then for the stream</summary>
+    </histogram>
+    <counter name="Stepped" enum="YucaclStepTrigger" summary="Steps of the builders' sessions, by what started it: a poll step drives only the sessions whose socket is ready" />
+    <gauge name="ResultQueued" enum="YucaclSession" summary="Batch results waiting to be sent to each builder" lint-allow="kind vocab" />
+    <gauge name="BlockOwned" summary="1 while the block is the active builder's (pack schedules only its batches, from the next leader slot it opens), else 0" lint-allow="kind vocab" />
+    <gauge name="BundleTile" summary="1 with the bundle tile: no builder takes the block before the Block Engine reports a block builder, and the builder's slots get a tip crank. 0 without: the builder takes the block at once and builds from its TPU only, with no tip crank and no Block Engine bundles" lint-allow="kind vocab" />
+    <gauge name="BlockBuilderReported" summary="1 once the Block Engine reported a block builder, which the tip crank names, else 0: with the bundle tile, no builder takes the block before (always 0 without it)" lint-allow="kind vocab" />
+    <counter name="Takeover" summary="Times a builder took the block from pack (pack packs for it from the next leader slot it opens)" lint-allow="action kind" />
+    <counter name="Release" summary="Times the block went back to pack: the active builder went away, turned standby or was replaced" lint-allow="action kind" />
+    <counter name="GrpcBytesTx" summary="Bytes written to either builder's connection (every HTTP/2 frame)" />
+    <counter name="GrpcBytesRx" summary="Bytes read from either builder's connection (every HTTP/2 frame)" />
+    <counter name="GrpcChunkRx" summary="Pieces of gRPC messages read from HTTP/2 DATA frames, from either builder (a DATA frame is one piece per message it carries part of)" />
+    <counter name="GrpcRequestSent" summary="gRPC calls opened to either builder (unary calls and streams)" />
+    <gauge name="GrpcStreamActive" summary="HTTP/2 streams open to either builder" lint-allow="occupancy vocab" />
+    <histogram name="RxWakeDelayNanos" min="1000" max="100000000" lint-allow="summary">
+        <summary>The kernel receive timestamp of the newest data a read of a builder's socket took, to the start of the step that read it: the wakeup and the wait in the socket</summary>
+    </histogram>
+    <histogram name="BatchKernelRxDelayNanos" min="1000" max="100000000" lint-allow="summary">
+        <summary>The kernel receive timestamp of the read that completed a MultipleAtomicTxnBatch message, to the tile handling the message</summary>
+    </histogram>
+</tile>
+
 <enum name="VerifyResult">
     <int value="0" name="Success" label="Transaction verified successfully" />
     <int value="1" name="BundlePeerFailed" label="Another transaction in the bundle failed" />
@@ -650,6 +878,79 @@ deliberate exception with lint-allow="<rule id>")
     <int value="3" name="SlotEnd" label="An auction ended because the leader slot ended" />
 </enum>
 
+<enum name="YucaclBatchStage" lint-allow="enum">
+    <int value="0" name="Received" label="A batch of the builder started arriving" />
+    <int value="1" name="Accepted" label="Inserted into pack, pending" />
+    <int value="2" name="Scheduled" label="Scheduled to an execle tile" />
+    <int value="3" name="Landed" label="Every transaction executed and landed" />
+    <int value="4" name="Unlanded" label="Executed, and some transaction failed" />
+    <int value="5" name="KeptPastSlotEnd" label="Pending when a leader slot ended, kept for the later slot it is for, at most a leader window ahead (once per slot end it waits through)" />
+</enum>
+
+<enum name="YucaclPackDrop" lint-allow="enum">
+    <int value="0" name="OutsideSlot" label="Its slot was over when it arrived (answered OUTSIDE_LEADER_SLOT)" />
+    <int value="1" name="InsertRefused" label="Pack refused to insert it (answered with the reason)" />
+    <int value="2" name="Duplicate" label="Its first signature leads a batch pack already holds or scheduled (answered CONTAINER_FULL)" />
+    <int value="3" name="NoRoom" label="Pack tracks too many batches (answered CONTAINER_FULL)" />
+    <int value="4" name="PreprocessFailed" label="A transaction failed verify, dedup or resolv (answered SANITIZE_ERROR)" />
+    <int value="5" name="Abandoned" label="A new batch started before it was whole (answered SANITIZE_ERROR)" />
+    <int value="6" name="EvictedByPack" label="Pack evicted it, pending, to make room (answered CONTAINER_FULL)" />
+    <int value="7" name="Unscheduled" label="Pending when its slot ended (answered OUTSIDE_LEADER_SLOT)" />
+    <int value="8" name="Handback" label="Pending when its builder gave the block back (dropped unanswered)" />
+    <int value="9" name="AlreadyProcessed" label="Pending when one of its transactions executed elsewhere (answered ALREADY_PROCESSED)" />
+    <int value="10" name="Retired" label="Arrived after its builder gave the block back (dropped unanswered)" />
+    <int value="11" name="DoesNotFit" label="At the head, it did not fit the block with nothing in flight to make room (answered with the cost error)" />
+</enum>
+
+<enum name="YucaclLocalDrop" lint-allow="enum">
+    <int value="0" name="Transaction" label="A transaction of the validator's own TPU" />
+</enum>
+
+<enum name="YucaclBlockEngineBundle" lint-allow="enum">
+    <int value="0" name="Kept" label="Taken while the builder builds the block, held unscheduled behind its batches" />
+    <int value="1" name="ScheduledAfterHandback" label="A kept one scheduled once the block was back with pack" />
+    <int value="2" name="DeletedAtTakeover" label="Pending when the builder took the block, deleted" />
+    <int value="3" name="EvictedForBatch" label="A kept one deleted to make room for a batch under pack's bundle cap" />
+</enum>
+
+<enum name="YucaclCrankBuilder" lint-allow="enum">
+    <int value="0" name="BlockEngine" label="The block builder the block engine last reported" />
+    <int value="1" name="BlockEngineStale" label="The block engine's last report, past its validity (as the bundle client keeps using it)" />
+    <int value="2" name="Unavailable" label="No report: no crank, the batch waits (the yucacl tile gives no builder the block before a report)" />
+</enum>
+
+<enum name="YucaclFirstEvent" lint-allow="enum">
+    <int value="0" name="None" label="None during the leader slot" />
+    <int value="1" name="BeforeEnd" label="The first one came before the slot end" />
+    <int value="2" name="AfterEnd" label="The first one came at or after the slot end, before pack closed the slot" />
+</enum>
+
+<enum name="YucaclHeadBlocked" lint-allow="enum">
+    <int value="0" name="NothingInFlight" label="Answered with nothing in flight: once the execles were done, without CU rebates, or at once at the block's microblock limit, which nothing gives back" />
+    <int value="1" name="GraceExpired" label="Answered once the execles were idle for the rebate grace and no rebate they owed made room" />
+    <int value="2" name="FitInGrace" label="A rebate the execles owed made room during the rebate grace: it ran" />
+</enum>
+
+<enum name="YucaclBatchWait" lint-allow="enum">
+    <int value="0" name="Pipeline" label="From the arrival at the yucacl tile to pack taking the whole batch (verify, dedup, resolv), or to its outcome if pack never took it" />
+    <int value="1" name="Queued" label="Pending in pack behind earlier batches" />
+    <int value="2" name="Conflict" label="At the head, conflicting with work in flight" />
+    <int value="3" name="ExecleBusy" label="At the head, with no execle idle" />
+    <int value="4" name="DoesNotFit" label="At the head, not fitting the block while cost in flight could make room" />
+    <int value="5" name="NotReady" label="At the head, not ready: its answers before it unpublished, its slot not open, the tip crank or its initializer pending" />
+</enum>
+
+<enum name="YucaclHeadConflict" lint-allow="enum">
+    <int value="0" name="NextRunnable" label="The batch behind it could have been scheduled in its place" />
+    <int value="1" name="NextBlocked" label="The batch behind it shares an account with it or with work in flight, or does not fit the block" />
+    <int value="2" name="NoNext" label="No batch for this slot behind it, or the head is the tip crank's initializer" />
+</enum>
+
+<enum name="YucaclAbandon" lint-allow="enum">
+    <int value="0" name="NewBatch" label="A new batch started before it was whole" />
+    <int value="1" name="SlotEnd" label="Its leader slot ended before it was whole" />
+</enum>
+
 <tile name="pack">
     <histogram name="MicroblockScheduleDurationNanos" min="10" max="100000000" source="ticks">
         <summary>Duration of scheduling one microblock</summary>
@@ -712,6 +1013,29 @@ deliberate exception with lint-allow="<rule id>")
     </histogram>
     <histogram name="CostPerBlockPct" min="0" max="100">
         <summary>Percent of max_cost_per_block used by each block pack produced</summary>
+    </histogram>
+    <counter name="YucaclBatch" telemetry="false" enum="YucaclBatchStage" summary="The Yuca builder's batches, by stage reached" lint-allow="action kind summary" />
+    <counter name="YucaclBatchDropped" telemetry="false" enum="YucaclPackDrop" summary="The Yuca builder's batches dropped, by why" lint-allow="summary" />
+    <gauge name="YucaclPendingBatches" telemetry="false" summary="The Yuca builder's batches pending in pack" lint-allow="plural vocab summary" />
+    <counter name="YucaclResultDropped" telemetry="false" summary="Batch results pack dropped because its queue to the yucacl tile was full" />
+    <counter name="YucaclLocalDropped" telemetry="false" enum="YucaclLocalDrop" summary="Transactions dropped because the Yuca builder builds the block" lint-allow="summary" />
+    <counter name="YucaclBlockEngineBundle" telemetry="false" enum="YucaclBlockEngineBundle" summary="Block Engine bundles around the Yuca builder's ownership of the block, by what became of them" lint-allow="action kind" />
+    <counter name="YucaclCrankBuilder" telemetry="false" enum="YucaclCrankBuilder" summary="Tip crank checks run for the Yuca builder's batches, by the block builder named" lint-allow="action kind" />
+    <counter name="YucaclTakeoverDeferred" telemetry="false" summary="Leader slots a takeover waited for: the yucacl tile gave the block to a builder while pack packed the slot, which stays pack's to its end" lint-allow="action kind" />
+    <counter name="YucaclBatchAbandoned" telemetry="false" enum="YucaclAbandon" summary="The Yuca builder's batches given up while pack assembled them, by why" lint-allow="summary" />
+    <counter name="YucaclHeadBlocked" telemetry="false" enum="YucaclHeadBlocked" summary="The Yuca builder's batches that blocked the queue because they did not fit the block, by how that ended" lint-allow="summary" />
+    <histogram name="YucaclRxToFirstOutcomeNanos" telemetry="false" min="10000" max="10000000000" lint-allow="histogram summary">
+        <summary>The arrival of a Yuca batch's message at the yucacl tile to its first outcome in pack (scheduled, or dropped for any reason), in nanoseconds</summary>
+    </histogram>
+    <counter name="YucaclBatchWaitDurationNanos" telemetry="false" enum="YucaclBatchWait" summary="The time of YucaclRxToFirstOutcomeNanos, summed over the batches, by where it went; the parts add up to its sum" lint-allow="summary" />
+    <counter name="YucaclHeadConflict" telemetry="false" enum="YucaclHeadConflict" summary="Times the Yuca batch at the head started waiting on a conflict with work in flight, by whether the batch behind it could have run instead" lint-allow="action kind summary" />
+    <counter name="YucaclSlotFirstInsert" telemetry="false" enum="YucaclFirstEvent" summary="Leader slots, counted as pack closes them with the yucacl tile, by when pack first took a whole Yuca batch in the slot" lint-allow="action kind" />
+    <counter name="YucaclSlotFirstSchedule" telemetry="false" enum="YucaclFirstEvent" summary="Leader slots, counted as pack closes them with the yucacl tile, by when pack first scheduled a Yuca batch in the slot" lint-allow="action kind" />
+    <histogram name="YucaclFirstScheduleDelayNanos" telemetry="false" min="100000" max="50000000" lint-allow="summary">
+        <summary>Pack opening a leader slot to scheduling its first Yuca batch, for the slots that schedule one, in nanoseconds</summary>
+    </histogram>
+    <histogram name="YucaclWindowFirstScheduleDelayNanos" telemetry="false" min="100000" max="50000000" lint-allow="summary">
+        <summary>As YucaclFirstScheduleDelayNanos, only for the slots 2 to 4 of a leader window, which build on our previous slot of the window</summary>
     </histogram>
 </tile>
 
@@ -2180,6 +2504,8 @@ deliberate exception with lint-allow="<rule id>")
 </tile>
 
 <tile name="motor">
+    <counter name="YucaclResultPublished" telemetry="false" summary="Yuca batches answered committed: their result published on poh_yucacl once their entry went to shred" />
+    <counter name="YucaclStaleAnswered" telemetry="false" summary="Yuca batches whose committed result reached motor with nothing of it in the block (its slot already over, or no entry), answered POH_TIMEOUT" />
 </tile>
 
 <tile name="solcap" telemetry="false">

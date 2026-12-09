@@ -1713,6 +1713,60 @@ telemetry = true
         # this option to 'false'.
         tls_cert_verify = true
 
+    # The yucacl tile runs this validator's leader slots as a client of
+    # a Yuca block builder, over gRPC.  It keeps a session with each
+    # builder alive (authenticated with the identity key, heartbeats,
+    # reconnecting when the builder goes silent) and polls its config.
+    #
+    # The client can be changed while the validator runs, without a
+    # restart: `firedancer set-yucacl --disable` closes both sessions,
+    # gives the block back to pack and advertises this validator's own
+    # TPU at once, and `--enable` connects again; `--builder <0|1> --url
+    # <host:port>` moves the primary (0) or the secondary (1) to a new
+    # address, or adds the secondary.  `firedancer get-yucacl` prints
+    # what is in force.  A change lasts until the next restart, which
+    # takes this section again.
+    #
+    # A hot spare runs the tile enabled under its own unstaked
+    # identity, which the builders allowlist beside the identity it
+    # stands in for: its sessions stay up and do nothing, as it never
+    # leads under that identity.  An identity switch (`failover
+    # promote`, or `set-identity` with the identity's vote history
+    # file, see the book) reconnects them under the new one at once.
+    [tiles.yucacl]
+        # True to run the yucacl tile.  The validator refuses to boot
+        # with the tile unless block production is enabled.
+        # With the bundle tile ([tiles.bundle] enabled = true), no
+        # builder takes the block before the Block Engine has reported
+        # a block builder, which the tip crank names; the last one
+        # reported stays in use.  Without it the validator boots with a
+        # warning, and the builder takes the block at once and builds
+        # from its TPU only, with no tip crank and no Block Engine
+        # bundles.  The tile boots enabled.  A leader slot belongs to
+        # the builder that owns the block when the slot opens: a
+        # builder that becomes active, or replaces the other, during a
+        # leader slot builds from the next one, and pack packs the rest
+        # of the slot under way.
+        enabled = false
+
+        # The builders, at most two, in order of preference: the
+        # primary, then the secondary.  Each is host:port (a hostname
+        # or an IPv4 address), speaks plaintext gRPC (there is no TLS),
+        # and is resolved once, at boot (set-yucacl resolves a new
+        # address when it is given).  The validator keeps a session
+        # with each at all times and builds with the one whose heartbeat
+        # does not say standby; when both say they build, the primary
+        # wins.  Switching builders needs no reconnect.
+        builders = []
+
+        # How many ForwardBundles streams each session opens for the
+        # Jito bundles this validator forwards to the active builder,
+        # apart from the session's scheduler stream, so that a bundle
+        # the builder holds never holds back the session's own
+        # messages.  Bundles go round robin to the active session's
+        # streams with room.  Must be within range [1,4].
+        bundle_streams = 1
+
     # The pack tile takes incoming transactions that have been verified
     # by the verify tile and then deduplicated, and attempts to order
     # them in an optimal way to generate the most fees per compute

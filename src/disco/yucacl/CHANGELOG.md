@@ -1,0 +1,134 @@
+# Changelog
+
+FireYuca: Firedancer with the yucacl tile (`src/disco/yucacl/`), the leader as a client of the Yuca block builder.
+
+Every release is a version `v<Firedancer>+fireyuca.N`, the upstream Firedancer release it is built on and the
+client's release on it: its section is `## v<Firedancer>+fireyuca.N (date)`.
+
+## v26.11.3+fireyuca.1 (2026-12-09)
+
+The first release: the Yuca client on upstream Firedancer v26.11.3 (de09275da), which is full Firedancer and runs
+Alpenglow only. `README.md` is the operator's guide, with every metric. The source and the releases are in
+`https://github.com/yuca-gg/fireyuca`: branch `v<Firedancer>+fireyuca`, tags `v<Firedancer>+fireyuca.N`.
+
+### Requirements
+
+- `[tiles.yucacl] enabled = true` (off by default) needs block production (`[layout] enable_block_production =
+  true`); the validator refuses to boot without it, and `firedancer mem` refuses the config.
+- `[tiles.yucacl] builders` names one or two builders in order of preference, the primary and the secondary, each
+  `host:port` speaking plaintext gRPC, resolved once at boot. A malformed address, https and the same builder written
+  twice are refused at validation, so `mem` and `configure` report them; an address that resolves to 0.0.0.0, a
+  multicast or broadcast address, or to the other builder's address is refused when the tile boots.
+- `[tiles.yucacl] bundle_streams` (1 to 4, default 1): the ForwardBundles streams each session opens for the Jito
+  bundles it forwards.
+- The bundle tile (`[tiles.bundle]`, the Block Engine) is optional. Without it the validator boots with a warning
+  (`[tiles.yucacl] without [tiles.bundle]: no Block Engine bundles and no tip crank; the builder builds from its TPU
+  only`), and the builder takes the block as soon as its session is active.
+- The tile is one more tile, a row of the auto layout's class table after the bundle tile. `firedancer-dev mem` on
+  `default.toml` with `mainnet-jito.toml`'s gossip entrypoints and Block Engine, `[tiles.yucacl]` enabled for one
+  builder and `[layout] affinity = "f200"`: 56 tiles, 136 gigantic and 3632 huge pages (without the tile 55 tiles and
+  3600 huge pages).
+
+### Sessions
+
+- One session per builder, each with its own connection: GetAuthChallenge, a proof signed by the sign tile with the
+  identity key, then the scheduler stream, live at the builder's first BuilderHeartBeat. A ValidatorHeartBeat every
+  5 s, a Pong for each Ping, GetBuilderConfig every 5 s. A session reconnects after a randomized backoff (0.125 s at
+  first, at most 1 s) when its connection breaks, a call goes 5 s unanswered, the stream ends, or no BuilderHeartBeat
+  comes for 6 s.
+- The sign tile signs one payload for the client and nothing else: sign role `FD_KEYGUARD_ROLE_YUCACL` (12), the label
+  `X_OFF_CHAIN_YUCA_V1` with its NUL (20 bytes) then the 46 byte challenge, 66 bytes, raw Ed25519.
+- The active session is the first healthy one whose last BuilderHeartBeat does not say standby; the primary when both
+  build, none when both are standby or down. Switching between the builders needs no reconnect.
+- The protocol is YucaApi v1, as the builder speaks it. Each session's `AuthProof` sets `holds_later_slot_batches`
+  (below), and each result carries `leader_residence_us` and `leader_queue_us`, the batch's arrival to its result
+  being encoded and to pack's first decision on it, on the leader's clock.
+- In the performance scheduler mode the tile polls its builders' sockets itself; in the efficient mode it parks and
+  the waker tile wakes it.
+
+### Leader slots
+
+- While leader, the client sends the active builder the slot pack packs (`LeaderState`: the slot, the CU left, the
+  time left, at most 2 s, and the parent it builds on, slot and block id), at once on a new slot and then at most
+  every 5 ms when it changes. Firedancer leads only from ParentReady, so the parent's block id is always known when
+  a leader slot opens.
+- The builder's batches go through verify, dedup, resolv and pack, which, while the builder owns the block, schedules
+  only them, strictly in the order they came, an atomic batch whole in one microblock, and drops the validator's own
+  transactions. A batch runs only in the slot it is for. With the bundle tile, the tip crank names the block builder
+  the Block Engine last reported.
+- A batch for a later slot at most a leader window (4 slots) ahead waits for it, past the end of the current slot,
+  and holds the batches that came after it meanwhile. The client says so in its proof (`holds_later_slot_batches`),
+  so a builder may send a slot's batches before its `LeaderState`.
+- A batch is answered once: refused on arrival (not the active builder, a slot already over, over 5 transactions,
+  one over the MTU, mixed `revert_on_error`, empty, no room among the 1024 transactions waiting), by pack (refused, a
+  duplicate, evicted, its slot over), failed at execution, or committed once its entry went to shred. A batch that
+  does not fit the block holds the queue while cost in flight could make room, then is answered NotCommitted with the
+  cost error. The results go to the builder up to 64 a message, a COMMITTED only after every answer the leader
+  decided before it. When a builder stops building (it goes away, turns standby or is replaced), what it sent that
+  pack has not scheduled is dropped unanswered; what was scheduled is still answered.
+- A session closes rather than leave its builder waiting for an answer: an earlier answer that does not reach the tile
+  within 1 ms, or a result with no room in its session's queue of 2048 for 100 ms. A session that closes drops the
+  results owed to it.
+- With the bundle tile, no builder takes the block before the Block Engine has reported a block builder (warned once,
+  `yucacl: no block builder from the Block Engine`); the last one reported stays in use.
+- A slot belongs to the builder that owns the block when the slot opens. A builder that becomes active, or replaces
+  the other, during a leader slot builds from the next one; after any change of the active session, pack packs the
+  rest of the slot under way.
+- While a builder is active, gossip advertises its TPU and TPU forwards as this validator's (kept 5 s through a moment
+  with no active session, then this validator's own again), the shred tiles also send this validator's shreds to its
+  shred receivers, and the Block Engine's bundles are teed to it. When a builder takes the block, pack deletes its
+  pending Block Engine bundles; those that reach pack while the builder owns the block are kept, behind its batches,
+  and go to pack's own blocks once the block is back with pack.
+- Upstream's pre-rotation bundles (the 16 best tipping bundles that arrive past the end of the leader window, kept for
+  the next one) stay out of the builder's block: a Yuca batch never is one, and Yuca-only scheduling never falls back
+  to one.
+
+### Identity and hot spare
+
+- An identity switch, by set-identity or by upstream's failover (`firedancer failover promote`, `failover takeover`),
+  halts the tile with the other signers and closes both sessions; once the new key is in place the tile reconnects at
+  once and proves the new identity. A leader slot that opens before a session under the new identity is active is
+  pack's.
+- A hot spare runs the tile enabled with the same builders. Under an unstaked identity the builders list, its
+  sessions stay up doing nothing until the identity moves to it; under a junk key its proofs are refused until then.
+
+### Runtime control
+
+- `firedancer set-yucacl [--enable|--disable] [--builder <0|1>] [--url <host:port>]` and `firedancer get-yucacl`
+  (also in `firedancer-dev`), attached to the running validator as set-identity is. `--disable` closes both sessions,
+  gives the block back to pack and advertises this validator's own TPU at once; `--enable` connects again; `--url`
+  moves a builder, `--builder 1` adds a secondary to a client booted with one. A request is applied whole or not at
+  all. The tile boots enabled; a change lasts until the next restart, and a disabled tile stays disabled through an
+  identity switch.
+
+### Observability
+
+- The metrics group `Yucacl` (`yucacl_*`), and `pack_yucacl_*` and `motor_yucacl_*`, all with telemetry off: session
+  state and role, connections and why they closed, HTTP/2 PING round trips and each connection's `TCP_INFO`,
+  heartbeats, the leader states sent, the TPU advert, batches and results by outcome, the batches' arrival against
+  their slot's end, pack's per batch and per slot timings, and where a batch's wait went.
+- Housekeeping warns `yucacl: no builder session in the last 30 seconds` every 30 s while no session is healthy (not
+  while disabled), and logs an INFO line per leader slot.
+- The GUI shows the builder's transactions with source `yuca` and counts them in its waterfall.
+- The release binaries' build info (`fd_log: build info` at boot) is the release tag, the machine target and the
+  build date; it names nothing of the machine that built them.
+
+### Outside the tile
+
+- Gossip announces this validator's client id as 17, `FireYuca`, in place of upstream's 5, `Firedancer`, whether or
+  not `[tiles.yucacl]` is enabled, and the keyguard signs this validator's ContactInfo only with id 17. RPC
+  `getClusterNodes` names a peer's id 14 `FrankenBAM`, 17 `FireYuca` and 18 `AgaveYuca`. The GUI's frontend,
+  upstream's prebuilt bundle, names ids up to 14 and none for 17 or 18.
+- replay's `became_leader` names the bank the leader builds on (slot and block id).
+- motor answers the builder's committed batches once their entry went to shred, and a batch of a slot motor no longer
+  leads as POH_TIMEOUT.
+- With `development.event.report_transactions`, the event tile skips the builder's transactions.
+
+### Gates
+
+- clang 21 (`MACHINE=linux_clang_zen4`): the 20 `*yucacl*` unit tests and `test_keyguard`, `test_sign_tile`,
+  `test_rpc_tile`, `test_admin_tile`, `test_replay_leader_parent` and `test_grpc_client` build with no warning and
+  pass. `test_replay_tile` stops at its workspace (2 GiB locked, the host allows 8 MiB). The metrics generator
+  leaves the tree unchanged.
+- Not built for this entry: the full unit test suite and the release binaries. Not run on a host, nor against a
+  builder.

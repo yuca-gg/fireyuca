@@ -357,6 +357,13 @@ struct fd_topo_tile {
     } bundle;
 
     struct {
+      char  identity_key_path[ PATH_MAX ];
+      ulong builder_cnt;
+      char  builder[ 2 ][ FD_URL_MAX ]; /* the primary, then the secondary if builder_cnt==2 */
+      ulong bundle_streams;
+    } yucacl;
+
+    struct {
       char   url[ FD_URL_MAX ];
       char   identity_key_path[ PATH_MAX ];
       char   action[ 16 ];
@@ -383,6 +390,7 @@ struct fd_topo_tile {
       ulong bench_max_shreds_per_block; /* [development.bench], floors the leader's per-slot shred limit */
       int   use_consumed_cus;
       int   schedule_strategy;
+      int   yucacl_enabled; /* the yucacl tile exists: pack tracks the Yuca builder's batches */
       struct {
         int   enabled;
         uchar tip_distribution_program_addr[ 32 ];

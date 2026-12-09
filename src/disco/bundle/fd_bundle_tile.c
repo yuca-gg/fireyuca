@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "fd_bundle_tile_private.h"
 #include "fd_bundle_tile.h"
+#include "fd_bundle_tile_yucacl.h"
 #include "../fd_txn_m.h"
 #include "../metrics/fd_metrics.h"
 #include "../topo/fd_topo.h"
@@ -298,7 +299,7 @@ after_credit( fd_bundle_tile_t *  ctx,
               int *               charge_busy ) {
   if( FD_UNLIKELY( fd_clock_tile_recal_due( ctx->clock ) ) ) fd_clock_tile_recal( ctx->clock );
 
-  if( !pending_txn_empty( ctx->pending_txns ) ) {
+  if( !pending_txn_empty( ctx->pending_txns ) && fd_bundle_tile_yucacl_tee( ctx, stem, opt_poll_in ) ) {
     fd_bundle_pending_txn_t * head = pending_txn_peek_head( ctx->pending_txns );
     ulong drain_seq = head->bundle_seq;
     ulong drain_sig = head->sig;
@@ -609,6 +610,8 @@ unprivileged_init( fd_topo_t const *      topo,
   } else {
     ctx->plugin_out = (fd_bundle_out_ctx_t){ .idx=ULONG_MAX };
   }
+
+  fd_bundle_tile_yucacl_init( ctx, topo, tile );
 
   /* Set socket receive buffer size */
   ulong so_rcvbuf = tile->bundle.buf_sz;

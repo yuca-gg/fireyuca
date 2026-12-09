@@ -12,7 +12,7 @@
    or knowingly skipped) before the constant is bumped.  String keys of
    the user's own file are separately forced through the classification
    lists below. */
-FD_STATIC_ASSERT( sizeof(fd_config_t)==24464608UL, update_fd_config_to_json_for_the_layout_change );
+FD_STATIC_ASSERT( sizeof(fd_config_t)==24465168UL, update_fd_config_to_json_for_the_layout_change );
 
 #define REDACTED "[redacted]"
 
@@ -132,6 +132,7 @@ static char const * const jw_redacted_keys[] = {
   "tiles.quic.ssl_key_log_file",
   "tiles.bundle.url",
   "tiles.event.url",
+  "tiles.yucacl.builders", /* yucacl: not rendered below either */
   "tiles.shred.additional_shred_destinations_retransmit",
   "tiles.shred.additional_shred_destinations_leader",
   "tiles.metric.prometheus_listen_address",
@@ -207,6 +208,7 @@ static char const * const jw_array_keys[] = {
   "tiles.replay.enable_features",
   "tiles.shred.additional_shred_destinations_retransmit",
   "tiles.shred.additional_shred_destinations_leader",
+  "tiles.yucacl.builders", /* yucacl */
 };
 
 static int

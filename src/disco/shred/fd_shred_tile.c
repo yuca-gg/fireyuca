@@ -19,6 +19,7 @@
 #include "fd_stake_ci.h"
 #include "fd_rnonce_ss.h"
 #include "fd_shred_tile.h"
+#include "../yucacl/fd_yucacl.h"
 #include "../store/fd_store.h"
 #include "../keyguard/fd_keyload.h"
 #include "../keyguard/fd_keyguard.h"
@@ -99,6 +100,7 @@
 #define IN_KIND_IPECHO  ( 7UL)
 #define IN_KIND_GOSSIP  ( 8UL)
 #define IN_KIND_ROOTEDR (11UL) /* Alpenglow */
+#define IN_KIND_YUCACL  (64UL) /* outside the upstream range */
 
 #define NET_OUT_IDX     1
 #define SIGN_OUT_IDX    2
@@ -321,6 +323,13 @@ typedef struct {
 
   fd_sha512_t sha512[1];
   uchar       bmtree_mem[ FD_BMTREE_COMMIT_FOOTPRINT( FD_SHRED_MERKLE_LAYER_CNT ) ] __attribute__((aligned(FD_BMTREE_COMMIT_ALIGN)));
+
+  /* yucacl (fd_shred_tile_yucacl.c), last so upstream's layout stays */
+  ulong                    yucacl_dests_cnt; /* the builder's shred receivers */
+  fd_shred_dest_weighted_t yucacl_dests[ FD_YUCACL_SHRED_SOCK_MAX ];
+  ulong                    yucacl_leader_soon_slot;
+  int                      yucacl_leader_soon;
+  fd_yucacl_shred_t        yucacl_upd[1];
 } fd_shred_ctx_t;
 
 /* shred features are generally considered active at the epoch *following*
@@ -382,6 +391,7 @@ during_housekeeping( fd_shred_ctx_t * ctx ) {
 
     memcpy( ctx->identity_key->uc, ctx->keyswitch->bytes, 32UL );
     fd_stake_ci_set_identity( ctx->stake_ci, ctx->identity_key );
+    ctx->yucacl_leader_soon_slot = ULONG_MAX; /* answered for the old identity */
     fd_keyswitch_state( ctx->keyswitch, FD_KEYSWITCH_STATE_COMPLETED );
   }
 }
@@ -407,6 +417,8 @@ metrics_write( fd_shred_ctx_t * ctx ) {
 
   FD_MCNT_ENUM_COPY( SHRED, PROCESSED,      ctx->metrics->shred_processing_result      );
 }
+
+#include "fd_shred_tile_yucacl.c"
 
 static inline int
 before_frag( fd_shred_ctx_t * ctx,
@@ -455,6 +467,8 @@ during_frag( fd_shred_ctx_t * ctx,
   ctx->fwd_meta     = 0;
 
   ctx->tsorig = fd_frag_meta_ts_comp( fd_tickcount() );
+
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_YUCACL ) ) { fd_shred_yucacl_during_frag( ctx, in_idx, chunk, sz ); return; }
 
   if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_REPAIR ) ) {
     if( FD_UNLIKELY( chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark || sz>FD_NET_MTU ) )
@@ -863,6 +877,7 @@ fan_out( fd_shred_ctx_t *     ctx,
     if( !!(set->parity_shred_rcvd & (1U<<i))==!!received ) shreds[ k++ ] = set->parity_shreds[ i ].s;
 
   if( FD_UNLIKELY( !k ) ) return;
+  if( FD_UNLIKELY( ctx->yucacl_dests_cnt ) ) for( ulong i=0UL; i<k; i++ ) fd_shred_send_yucacl_shred( ctx, stem, shreds[ i ], !is_leader, tsorig );
   fd_shred_dest_t * sdest = fd_stake_ci_get_sdest_for_slot( ctx->stake_ci, shreds[ 0 ]->slot );
   if( FD_UNLIKELY( !sdest ) ) return;
 
@@ -1057,8 +1072,11 @@ after_frag( fd_shred_ctx_t *    ctx,
 
   if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_EPOCH ) ) {
     fd_stake_ci_epoch_msg_fini( ctx->stake_ci );
+    ctx->yucacl_leader_soon_slot = ULONG_MAX; /* the leader schedule changed */
     return;
   }
+
+  if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_YUCACL ) ) { fd_shred_yucacl_after_frag( ctx ); return; }
 
   if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_ROOTEDR ) ) {
     if( FD_LIKELY( (ctx->new_root > 0UL) & (ctx->new_root<ULONG_MAX) ) ) fd_fec_resolver_advance_slot_old( ctx->resolver, ctx->new_root );
@@ -1243,6 +1261,7 @@ after_frag( fd_shred_ctx_t *    ctx,
         ctx->rtx_slot = shred->slot;
         fd_fseq_update( ctx->rtx_fseq, shred->slot );
       }
+      fd_shred_send_yucacl_shred( ctx, stem, *out_shred, 1, ctx->tsorig );
       ulong max_dest_cnt[1];
       do {
         /* If we've validated the shred and it COMPLETES but we can't
@@ -1462,6 +1481,9 @@ unprivileged_init( fd_topo_t const *      topo,
   fd_ip4_udp_hdr_init( ctx->data_shred_net_hdr,   FD_SHRED_MIN_SZ, 0, tile->shred.shred_listen_port );
   fd_ip4_udp_hdr_init( ctx->parity_shred_net_hdr, FD_SHRED_MAX_SZ, 0, tile->shred.shred_listen_port );
 
+  ctx->yucacl_dests_cnt        = 0UL;
+  ctx->yucacl_leader_soon_slot = ULONG_MAX;
+
   for( ulong i=0UL; i<tile->in_cnt; i++ ) {
     fd_topo_link_t const * link = &topo->links[ tile->in_link_id[ i ] ];
     fd_topo_wksp_t const * link_wksp = &topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ];
@@ -1477,6 +1499,7 @@ unprivileged_init( fd_topo_t const *      topo,
     else if( FD_LIKELY( !strcmp( link->name, "ipecho_out"    ) ) ) ctx->in_kind[ i ] = IN_KIND_IPECHO;
     else if( FD_LIKELY( !strcmp( link->name, "replay_slot"   ) ) ) ctx->in_kind[ i ] = IN_KIND_ROOTEDR;
     else if( FD_LIKELY( !strcmp( link->name, "gossip_ciaddr" ) ) ) ctx->in_kind[ i ] = IN_KIND_GOSSIP;
+    else if( FD_LIKELY( !strcmp( link->name, "yucacl_shred"  ) ) ) ctx->in_kind[ i ] = IN_KIND_YUCACL;
 
     else FD_LOG_ERR(( "shred tile has unexpected input link %lu %s", i, link->name ));
 

@@ -30,6 +30,7 @@
 #include "../../disco/topo/fd_topob.h"
 #include "../../disco/topo/fd_cpu_topo.h"
 #include "../../disco/bundle/fd_bundle_tile.h"
+#include "../../disco/yucacl/fd_yucacl.h"
 #include "../../tango/dcache/fd_dcache.h"
 #include "../../disco/diag/fd_diag_tile.h"
 #include "../../util/pod/fd_pod_format.h"
@@ -927,6 +928,111 @@ fd_topo_initialize( config_t * config ) {
          once. */
       fd_topob_link( topo, "bundle_status", "bundle_status", 128UL, sizeof(fd_bundle_block_engine_update_t), 1UL );
       fd_topob_tile_out( topo, "bundle", 0UL, "bundle_status", 0UL );
+    }
+  }
+
+  if( FD_UNLIKELY( config->tiles.yucacl.enabled ) ) {
+    /* With the bundle tile, no builder takes the block before the Block
+       Engine reports a block builder, which the tip crank names.
+       Without it there is no crank to wait for: the builder takes the
+       block at once */
+    if( FD_UNLIKELY( !config->tiles.bundle.enabled ) ) FD_LOG_WARNING(( "[tiles.yucacl] without [tiles.bundle]: no Block Engine bundles and no tip crank; the builder builds from its TPU only" ));
+    fd_topob_wksp( topo, "yucacl"      );
+    fd_topob_wksp( topo, "yucacl_sign" );
+    fd_topob_wksp( topo, "sign_yucacl" );
+    fd_topob_wksp( topo, "pack_yucacl" );
+
+    fd_topob_link( topo, "yucacl_sign", "yucacl_sign", 128UL, FD_KEYGUARD_YUCA_AUTH_SZ, 1UL );
+    fd_topob_link( topo, "sign_yucacl", "sign_yucacl", 128UL, 64UL,                     1UL );
+    /* leader states (latest value wins) and results */
+    fd_topob_link( topo, "pack_yucacl", "pack_yucacl", FD_YUCACL_RESULT_DEPTH, fd_ulong_max( sizeof(fd_yucacl_leader_state_t), sizeof(fd_yucacl_result_t) ), 1UL );
+
+    fd_topob_tile( topo, "yucacl", "yucacl", "metric_in", tile_to_cpu[ topo->tile_cnt ], 1, 0, 1 );
+
+    fd_topob_tile_in(  topo, "sign",   0UL, "metric_in", "yucacl_sign", 0UL, FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED   );
+    fd_topob_tile_out( topo, "yucacl", 0UL,              "yucacl_sign", 0UL                                         );
+    fd_topob_tile_in(  topo, "yucacl", 0UL, "metric_in", "sign_yucacl", 0UL, FD_TOPOB_UNRELIABLE, FD_TOPOB_UNPOLLED );
+    fd_topob_tile_out( topo, "sign",   0UL,              "sign_yucacl", 0UL                                         );
+    fd_topob_tile_out( topo, "pack",   0UL,              "pack_yucacl", 0UL                                         );
+    fd_topob_tile_in(  topo, "yucacl", 0UL, "metric_in", "pack_yucacl", 0UL, FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED   );
+
+    /* The builder's batches: its transactions to verify:0, in order, and
+       the results of execle (failed) and motor (committed) back;
+       executed_txn tells pack which landed */
+    fd_topob_wksp( topo, "yucacl_verify" );
+    fd_topob_wksp( topo, "execle_yucacl" );
+    fd_topob_wksp( topo, "poh_yucacl"    );
+    fd_topob_wksp( topo, "executed_txn"  );
+    /**/                 fd_topob_link( topo, "yucacl_verify", "yucacl_verify", FD_YUCACL_VERIFY_DEPTH, FD_TPU_PARSED_MTU,          FD_YUCACL_VERIFY_BURST );
+    FOR(execle_tile_cnt) fd_topob_link( topo, "execle_yucacl", "execle_yucacl", FD_YUCACL_RESULT_DEPTH, sizeof(fd_yucacl_result_t), 1UL );
+    /**/                 fd_topob_link( topo, "poh_yucacl",    "poh_yucacl",    FD_YUCACL_RESULT_DEPTH, sizeof(fd_yucacl_result_t), 1UL );
+    /**/                 fd_topob_link( topo, "executed_txn",  "executed_txn",  FD_YUCACL_RESULT_DEPTH, FD_TXN_SIGNATURE_SZ,        1UL );
+    /**/                 fd_topob_tile_out( topo, "yucacl", 0UL,              "yucacl_verify", 0UL                                         );
+    /**/                 fd_topob_tile_in(  topo, "verify", 0UL, "metric_in", "yucacl_verify", 0UL, FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED   );
+    FOR(execle_tile_cnt) fd_topob_tile_out( topo, "execle", i,                "execle_yucacl", i                                           );
+    FOR(execle_tile_cnt) fd_topob_tile_in(  topo, "yucacl", 0UL, "metric_in", "execle_yucacl", i,   FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED   );
+    /**/                 fd_topob_tile_out( topo, "motor",  0UL,              "poh_yucacl",    0UL                                         );
+    /**/                 fd_topob_tile_in(  topo, "yucacl", 0UL, "metric_in", "poh_yucacl",    0UL, FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED   );
+    /**/                 fd_topob_tile_out( topo, "motor",  0UL,              "executed_txn",  0UL                                         );
+    /**/                 fd_topob_tile_in(  topo, "pack",   0UL, "metric_in", "executed_txn",  0UL, FD_TOPOB_RELIABLE,   FD_TOPOB_POLLED   );
+
+    /* Who owns the block, the ownership generation, and the block
+       engine's builder report (fd_yucacl.h) */
+    fd_topo_tile_t * pack_tile0   = &topo->tiles[ fd_topo_find_tile( topo, "pack",   0UL ) ];
+    fd_topo_tile_t * yucacl_tile0 = &topo->tiles[ fd_topo_find_tile( topo, "yucacl", 0UL ) ];
+    fd_topo_obj_t *  status_obj   = fd_topob_obj( topo, "fseq", "yucacl" );
+    fd_topo_obj_t *  gen_obj      = fd_topob_obj( topo, "fseq", "yucacl" );
+    fd_topob_tile_uses( topo, yucacl_tile0, status_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+    fd_topob_tile_uses( topo, pack_tile0,   status_obj, FD_SHMEM_JOIN_MODE_READ_ONLY  );
+    fd_topob_tile_uses( topo, yucacl_tile0, gen_obj,    FD_SHMEM_JOIN_MODE_READ_WRITE );
+    fd_topob_tile_uses( topo, pack_tile0,   gen_obj,    FD_SHMEM_JOIN_MODE_READ_WRITE );
+    FD_TEST( fd_pod_insert_ulong( topo->props, "yucacl_status", status_obj->id ) );
+    FD_TEST( fd_pod_insert_ulong( topo->props, "yucacl_gen",    gen_obj->id    ) );
+    /* pack keeps its credit on pack_yucacl, which is unreliable, from the
+       yucacl tile's fseq of it */
+    fd_topob_tile_uses( topo, pack_tile0, &topo->objs[ yucacl_tile0->in_link_fseq_obj_id[ fd_topo_find_tile_in_link( topo, yucacl_tile0, "pack_yucacl", 0UL ) ] ], FD_SHMEM_JOIN_MODE_READ_ONLY );
+    if( FD_LIKELY( config->tiles.bundle.enabled ) ) {
+      fd_topo_obj_t * fee_obj = fd_topob_obj( topo, "fseq", "yucacl" );
+      fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "bundle", 0UL ) ], fee_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+      fd_topob_tile_uses( topo, pack_tile0,   fee_obj, FD_SHMEM_JOIN_MODE_READ_ONLY );
+      fd_topob_tile_uses( topo, yucacl_tile0, fee_obj, FD_SHMEM_JOIN_MODE_READ_ONLY );
+      FD_TEST( fd_pod_insert_ulong( topo->props, "yucacl_fee", fee_obj->id ) );
+    }
+
+    /* set-yucacl and get-yucacl: the admin tile hands requests to the
+       yucacl tile (fd_yucacl_ctl.h) */
+    fd_topob_wksp( topo, "yucacl_ctl" );
+    fd_topo_obj_t * ctl_obj = fd_topob_obj( topo, "yucacl_ctl", "yucacl_ctl" );
+    fd_topob_tile_uses( topo, yucacl_tile0, ctl_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+    fd_topob_tile_uses( topo, &topo->tiles[ fd_topo_find_tile( topo, "admin",  0UL ) ], ctl_obj, FD_SHMEM_JOIN_MODE_READ_WRITE );
+    FD_TEST( fd_pod_insert_ulong( topo->props, "yucacl_ctl", ctl_obj->id ) );
+
+    /* What the active session's config drives: the TPU gossip
+       advertises, the shred receivers */
+    fd_topob_wksp( topo, "yucacl_gossip" );
+    fd_topob_wksp( topo, "yucacl_shred"  );
+    fd_topob_link( topo, "yucacl_gossip", "yucacl_gossip", 128UL, sizeof(fd_yucacl_gossip_t), 1UL );
+    fd_topob_link( topo, "yucacl_shred",  "yucacl_shred",  128UL, sizeof(fd_yucacl_shred_t),  1UL );
+    /**/                fd_topob_tile_out( topo, "yucacl", 0UL,              "yucacl_gossip", 0UL                                     );
+    /**/                fd_topob_tile_in(  topo, "gossip", 0UL, "metric_in", "yucacl_gossip", 0UL, FD_TOPOB_RELIABLE, FD_TOPOB_POLLED );
+    /**/                fd_topob_tile_out( topo, "yucacl", 0UL,              "yucacl_shred",  0UL                                     );
+    FOR(shred_tile_cnt) fd_topob_tile_in(  topo, "shred",  i,   "metric_in", "yucacl_shred",  0UL, FD_TOPOB_RELIABLE, FD_TOPOB_POLLED );
+    /* the yucacl tile reads gossip's fseq of yucacl_gossip: has gossip taken the advert */
+    fd_topo_tile_t * yucacl_tile = &topo->tiles[ fd_topo_find_tile( topo, "yucacl", 0UL ) ];
+    fd_topo_tile_t * gossip_tile = &topo->tiles[ fd_topo_find_tile( topo, "gossip", 0UL ) ];
+    fd_topob_tile_uses( topo, yucacl_tile, &topo->objs[ gossip_tile->in_link_fseq_obj_id[ fd_topo_find_tile_in_link( topo, gossip_tile, "yucacl_gossip", 0UL ) ] ], FD_SHMEM_JOIN_MODE_READ_ONLY );
+
+    /* The Jito bundles the bundle tile tees.  Unreliable, so a slow
+       yucacl tile never holds the bundle tile's output to pack back;
+       the bundle tile keeps its own credit from the yucacl tile's
+       fseq, so a teed bundle is never overrun. */
+    if( FD_LIKELY( config->tiles.bundle.enabled ) ) {
+      fd_topob_wksp( topo, "bundle_yucacl" );
+      fd_topob_link( topo, "bundle_yucacl", "bundle_yucacl", 128UL, sizeof(fd_yucacl_bundle_t), 1UL );
+      fd_topob_tile_out( topo, "bundle", 0UL,              "bundle_yucacl", 0UL                                       );
+      fd_topob_tile_in(  topo, "yucacl", 0UL, "metric_in", "bundle_yucacl", 0UL, FD_TOPOB_UNRELIABLE, FD_TOPOB_POLLED );
+      fd_topo_tile_t * bundle_tile = &topo->tiles[ fd_topo_find_tile( topo, "bundle", 0UL ) ];
+      fd_topob_tile_uses( topo, bundle_tile, &topo->objs[ yucacl_tile->in_link_fseq_obj_id[ fd_topo_find_tile_in_link( topo, yucacl_tile, "bundle_yucacl", 0UL ) ] ], FD_SHMEM_JOIN_MODE_READ_ONLY );
     }
   }
 
@@ -1834,6 +1940,7 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
     tile->pack.use_consumed_cus              = config->tiles.pack.use_consumed_cus;
     tile->pack.schedule_strategy             = config->tiles.pack.schedule_strategy_enum;
     tile->pack.acct_blocklist_cnt            = config->tiles.pack.account_blocklist_cnt;
+    tile->pack.yucacl_enabled                = config->tiles.yucacl.enabled;
 
     for( ulong i=0UL; i<tile->pack.acct_blocklist_cnt; i++ ) {
       if( FD_UNLIKELY( NULL==fd_base58_decode_32( config->tiles.pack.account_blocklist[i], tile->pack.acct_blocklist[i].uc ) ) ) {
@@ -1994,6 +2101,14 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
     tile->bundle.out_depth = config->tiles.verify.receive_buffer_size;
     tile->bundle.keepalive_interval_nanos = config->tiles.bundle.keepalive_interval_millis * (ulong)1e6;
     tile->bundle.tls_cert_verify = !!config->tiles.bundle.tls_cert_verify;
+
+  } else if( FD_UNLIKELY( !strcmp( tile->name, "yucacl" ) ) ) {
+    fd_cstr_ncpy( tile->yucacl.identity_key_path, config->paths.identity_key, sizeof(tile->yucacl.identity_key_path) );
+    tile->yucacl.builder_cnt = config->tiles.yucacl.builders_cnt;
+    for( ulong i=0UL; i<config->tiles.yucacl.builders_cnt; i++ ) {
+      fd_cstr_ncpy( tile->yucacl.builder[ i ], config->tiles.yucacl.builders[ i ], sizeof(tile->yucacl.builder[ i ]) );
+    }
+    tile->yucacl.bundle_streams = config->tiles.yucacl.bundle_streams;
 
   } else if( FD_UNLIKELY( !strcmp( tile->name, "solcap" ) ) ) {
 

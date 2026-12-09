@@ -129,3 +129,47 @@ FD_UNIT_TEST( h2_rbuf ) {
     test_h2_rbuf_fragments( rbuf );
   }
 }
+
+#include "../../util/net/fd_ip4.h"
+#include <netinet/in.h>
+#include <unistd.h>
+
+/* fd_h2_rbuf_recvmsg_ts over loopback TCP: the kernel timestamp of what
+   it read with SO_TIMESTAMPNS on, 0 without it or with nothing read */
+
+FD_UNIT_TEST( h2_rbuf_recvmsg_ts ) {
+  int lsock = socket( AF_INET, SOCK_STREAM, 0 );
+  FD_TEST( lsock>=0 );
+  struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr.s_addr = FD_IP4_ADDR( 127,0,0,1 ) };
+  socklen_t addr_sz = sizeof(addr);
+  FD_TEST( !bind( lsock, fd_type_pun( &addr ), sizeof(addr) ) );
+  FD_TEST( !listen( lsock, 1 ) );
+  FD_TEST( !getsockname( lsock, fd_type_pun( &addr ), &addr_sz ) );
+  int csock = socket( AF_INET, SOCK_STREAM, 0 );
+  FD_TEST( csock>=0 );
+  FD_TEST( !connect( csock, fd_type_pun( &addr ), sizeof(addr) ) );
+  int ssock = accept( lsock, NULL, NULL );
+  FD_TEST( ssock>=0 );
+
+  uchar buf[64];
+  fd_h2_rbuf_t rbuf[1];
+  fd_h2_rbuf_init( rbuf, buf, sizeof(buf) );
+  long ts = -1L;
+
+  FD_TEST( !fd_h2_rbuf_recvmsg_ts( rbuf, csock, MSG_DONTWAIT, &ts ) && !ts ); /* nothing to read */
+  FD_TEST( send( ssock, "abc", 3UL, 0 )==3L );
+  FD_TEST( !fd_h2_rbuf_recvmsg_ts( rbuf, csock, 0, &ts ) && !ts && fd_h2_rbuf_used_sz( rbuf )==3UL ); /* no option */
+
+  int on = 1;
+  FD_TEST( !setsockopt( csock, SOL_SOCKET, SO_TIMESTAMPNS, &on, sizeof(int) ) );
+  long sent = fd_log_wallclock();
+  FD_TEST( send( ssock, "defg", 4UL, 0 )==4L );
+  FD_TEST( !fd_h2_rbuf_recvmsg_ts( rbuf, csock, 0, &ts ) && fd_h2_rbuf_used_sz( rbuf )==7UL );
+  FD_TEST( ts>=sent-1000000L && ts<=fd_log_wallclock() );
+  FD_TEST( !memcmp( buf, "abcdefg", 7UL ) );
+
+  FD_TEST( !close( ssock ) );
+  FD_TEST( fd_h2_rbuf_recvmsg_ts( rbuf, csock, 0, &ts )==EPIPE && !ts );
+  FD_TEST( !close( csock ) );
+  FD_TEST( !close( lsock ) );
+}

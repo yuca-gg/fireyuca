@@ -361,6 +361,115 @@ FD_UNIT_TEST( request_scheme ) {
   }
 }
 
+/* test_send_whole sends protobuf_sz bytes on stream, returns 1 if they
+   were written whole, and drops whatever was written. */
+
+static int
+test_send_whole( fd_grpc_h2_stream_t * stream,
+                 uchar const *         payload,
+                 ulong                 protobuf_sz ) {
+  int const ok    = fd_grpc_client_stream_send_msg1( client, stream, payload, protobuf_sz );
+  int const whole = ok && !client->request_tx_op->chunk_sz && !client->request_stream;
+  fd_h2_rbuf_skip( client->frame_tx, fd_h2_rbuf_used_sz( client->frame_tx ) );
+  *client->request_tx_op = (fd_h2_tx_op_t){0};
+  client->request_stream = NULL;
+  return whole;
+}
+
+/* A message that fits is written whole, so the transmit op is free right
+   after; the stream's own window, the connection's window less the
+   reserve, the tx buffer and another stream's send each stop it.  With
+   no reserve, send_fits is 1 exactly when send_msg1 writes the message
+   whole, across window, frame size and tx buffer boundaries. */
+
+FD_UNIT_TEST( stream_send_fits ) {
+  fd_grpc_client_reset( client );
+  test_grpc_client_mock_conn( client );
+
+  fd_grpc_h2_stream_t * other  = fd_grpc_client_stream_acquire( client, 0UL );
+  fd_grpc_h2_stream_t * stream = fd_grpc_client_stream_acquire( client, 1UL );
+  client->request_stream = NULL;
+  static uchar payload[ 4096 ];
+  ulong const proto_max = client->nanopb_tx_max - sizeof(fd_grpc_hdr_t);
+  FD_TEST( proto_max<sizeof(payload) );
+
+  /* 95+5 = 100 bytes on the wire */
+  client->conn->tx_wnd = 1000U;
+  stream->s.tx_wnd     = 100U;
+  FD_TEST( fd_grpc_client_stream_send_fits( client, stream, 95UL,       0UL )==1  );
+  FD_TEST( fd_grpc_client_stream_send_fits( client, stream, 96UL,       0UL )==-1 );
+  FD_TEST( fd_grpc_client_stream_send_fits( client, stream, 50UL,     945UL )==1  );
+  FD_TEST( fd_grpc_client_stream_send_fits( client, stream, 50UL,     946UL )==0  );
+  FD_TEST( fd_grpc_client_stream_send_fits( client, stream, 50UL, ULONG_MAX )==0  );
+  client->conn->tx_wnd = 100U;
+  FD_TEST( fd_grpc_client_stream_send_fits( client, stream, 95UL,       0UL )==1  );
+  client->conn->tx_wnd = 99U;
+  FD_TEST( fd_grpc_client_stream_send_fits( client, stream, 95UL,       0UL )==0  );
+  FD_TEST( !test_send_whole( stream, payload, 95UL ) );
+
+  client->conn->tx_wnd = 1000U;
+  stream->s.tx_wnd     = 100U;
+  FD_TEST( fd_grpc_client_stream_send_msg1( client, stream, payload, 95UL ) );
+  FD_TEST( !client->request_tx_op->chunk_sz && !client->request_stream );
+  FD_TEST( stream->s.tx_wnd==0U && client->conn->tx_wnd==900U );
+  FD_TEST( fd_grpc_client_stream_send_fits( client, other,  10UL, 0UL )==0  ); /* tx buffer not empty */
+  fd_h2_rbuf_skip( client->frame_tx, fd_h2_rbuf_used_sz( client->frame_tx ) );
+  FD_TEST( fd_grpc_client_stream_send_fits( client, stream,  1UL, 0UL )==-1 );
+  FD_TEST( fd_grpc_client_stream_send_fits( client, other,  10UL, 0UL )==1  );
+
+  /* A send in flight on another stream, or another stream holding the
+     transmit op with nothing left to send. */
+  stream->s.tx_wnd = 1000U;
+  fd_h2_tx_op_init( client->request_tx_op, payload, 1UL, 0U );
+  client->request_stream = other;
+  FD_TEST( fd_grpc_client_stream_send_fits( client, stream, 10UL, 0UL )==0 );
+  *client->request_tx_op = (fd_h2_tx_op_t){0};
+  FD_TEST( fd_grpc_client_stream_send_fits( client, stream, 10UL, 0UL )==0 );
+  FD_TEST( !fd_grpc_client_stream_send_msg1( client, stream, payload, 10UL ) );
+  client->request_stream = NULL;
+
+  /* Over buf_max, a dead connection, a stream closed for send. */
+  FD_TEST( fd_grpc_client_stream_send_fits( client, stream, proto_max+1UL, 0UL )==0 );
+  client->conn->flags = FD_H2_CONN_FLAGS_DEAD;
+  FD_TEST( fd_grpc_client_stream_send_fits( client, stream, 10UL, 0UL )==0 );
+  client->conn->flags = 0;
+  stream->s.state = FD_H2_STREAM_STATE_CLOSING_TX;
+  FD_TEST( fd_grpc_client_stream_send_fits( client, stream, 10UL, 0UL )==0 );
+  stream->s.state = FD_H2_STREAM_STATE_OPEN;
+
+  /* The tx buffer (buf_max bytes) takes the message plus a 9 byte
+     header per frame: one frame takes proto_max-9 bytes, not one more;
+     1000 byte frames take proto_max-45 (5 frames). */
+  stream->s.tx_wnd = client->conn->tx_wnd = 1U<<20;
+  FD_TEST( fd_grpc_client_stream_send_fits( client, stream, proto_max- 9UL, 0UL )==1 );
+  FD_TEST( fd_grpc_client_stream_send_fits( client, stream, proto_max- 8UL, 0UL )==0 );
+  FD_TEST( fd_grpc_client_stream_send_fits( client, stream, proto_max,      0UL )==0 );
+  client->conn->peer_settings.max_frame_size = 1000U;
+  FD_TEST( fd_grpc_client_stream_send_fits( client, stream, proto_max-45UL, 0UL )==1 );
+  FD_TEST( fd_grpc_client_stream_send_fits( client, stream, proto_max-44UL, 0UL )==0 );
+
+  /* Against the real send, every size, around every limit. */
+  static uint const frame_maxs[] = { 16384U, 1000U, 64U, 1U };
+  static uint const wnds[]       = { 0U, 100U, 1000U, 4096U, 1U<<20 };
+  for( ulong f=0UL; f<sizeof(frame_maxs)/sizeof(uint); f++ ) {
+    client->conn->peer_settings.max_frame_size = frame_maxs[ f ];
+    for( ulong s=0UL; s<sizeof(wnds)/sizeof(uint); s++ ) {
+      for( ulong c=0UL; c<sizeof(wnds)/sizeof(uint); c++ ) {
+        for( ulong sz=0UL; sz<=proto_max; sz++ ) {
+          stream->s.tx_wnd     = wnds[ s ];
+          client->conn->tx_wnd = wnds[ c ];
+          int const fits = fd_grpc_client_stream_send_fits( client, stream, sz, 0UL );
+          FD_TEST( (fits==-1)==(wnds[ s ]<sz+sizeof(fd_grpc_hdr_t)) );
+          FD_TEST( (fits==1)==test_send_whole( stream, payload, sz ) );
+        }
+      }
+    }
+  }
+
+  fd_grpc_client_stream_release( client, stream );
+  fd_grpc_client_stream_release( client, other );
+}
+
 FD_UNIT_TEST( stream_close_state ) {
   fd_grpc_client_reset( client );
   test_grpc_client_mock_conn( client );

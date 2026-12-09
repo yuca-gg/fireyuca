@@ -202,6 +202,10 @@ fd_config_extract_pod( uchar *       pod,
   CFG_POP      ( ulong,  tiles.bundle.keepalive_interval_millis           );
   CFG_POP      ( bool,   tiles.bundle.tls_cert_verify                     );
 
+  CFG_POP      ( bool,   tiles.yucacl.enabled                             );
+  CFG_POP_ARRAY( cstr,   tiles.yucacl.builders                            );
+  CFG_POP      ( uint,   tiles.yucacl.bundle_streams                      );
+
   CFG_POP      ( uint,   tiles.pack.max_pending_transactions              );
   CFG_POP      ( bool,   tiles.pack.use_consumed_cus                      );
   CFG_POP      ( cstr,   tiles.pack.schedule_strategy                     );

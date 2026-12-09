@@ -1790,6 +1790,9 @@ try_become_leader( fd_replay_tile_t *  ctx,
   msg->block_height        = bank->f.block_height;
   msg->slot_start_ns       = now_nanos;
   msg->slot_end_ns         = fd_long_max( slot_end_ns, now_nanos );
+  msg->has_parent          = 1;
+  msg->parent_slot         = ctx->reset_slot;
+  memcpy( msg->parent_block_id, ctx->reset_dmr.uc, sizeof(fd_hash_t) ); /* the Alpenglow block id is the double merkle root */
   msg->bank_idx            = bank->idx;
   msg->bank_seq            = bank->bank_seq;
   msg->ticks_per_slot      = bank->f.ticks_per_slot;

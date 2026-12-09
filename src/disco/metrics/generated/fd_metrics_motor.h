@@ -6,6 +6,22 @@
 #include "../fd_metrics_base.h"
 #include "fd_metrics_enums.h"
 
-#define FD_METRICS_MOTOR_TOTAL (0UL)
+enum {
+  FD_METRICS_COUNTER_MOTOR_YUCACL_RESULT_PUBLISHED_OFF = FD_METRICS_TILE_OFF,
+  FD_METRICS_COUNTER_MOTOR_YUCACL_STALE_ANSWERED_OFF,
+};
+
+#define FD_METRICS_COUNTER_MOTOR_YUCACL_RESULT_PUBLISHED_NAME "motor_yucacl_result_published"
+#define FD_METRICS_COUNTER_MOTOR_YUCACL_RESULT_PUBLISHED_TYPE (FD_METRICS_TYPE_COUNTER)
+#define FD_METRICS_COUNTER_MOTOR_YUCACL_RESULT_PUBLISHED_DESC "Yuca batches answered committed: their result published on poh_yucacl once their entry went to shred"
+#define FD_METRICS_COUNTER_MOTOR_YUCACL_RESULT_PUBLISHED_CVT  (FD_METRICS_CONVERTER_NONE)
+
+#define FD_METRICS_COUNTER_MOTOR_YUCACL_STALE_ANSWERED_NAME "motor_yucacl_stale_answered"
+#define FD_METRICS_COUNTER_MOTOR_YUCACL_STALE_ANSWERED_TYPE (FD_METRICS_TYPE_COUNTER)
+#define FD_METRICS_COUNTER_MOTOR_YUCACL_STALE_ANSWERED_DESC "Yuca batches whose committed result reached motor with nothing of it in the block (its slot already over, or no entry), answered POH_TIMEOUT"
+#define FD_METRICS_COUNTER_MOTOR_YUCACL_STALE_ANSWERED_CVT  (FD_METRICS_CONVERTER_NONE)
+
+#define FD_METRICS_MOTOR_TOTAL (2UL)
+extern const fd_metrics_meta_t FD_METRICS_MOTOR[FD_METRICS_MOTOR_TOTAL];
 
 #endif /* HEADER_fd_src_disco_metrics_generated_fd_metrics_motor_h */

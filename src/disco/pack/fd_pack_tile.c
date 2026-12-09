@@ -15,6 +15,7 @@
 #include "../pack/fd_pack_cost.h"
 #include "../pack/fd_pack_pacing.h"
 #include "../fd_clock_tile.h"
+#include "fd_pack_tile_yucacl.h"
 
 #include <string.h>
 
@@ -28,6 +29,7 @@
 #define IN_KIND_EXECLE       (2UL)
 #define IN_KIND_SIGN         (3UL)
 #define IN_KIND_REPLAY       (4UL)
+#define IN_KIND_EXECUTED_TXN (5UL) /* the Yuca transactions motor ran (fd_motor_tile_yucacl.h) */
 
 /* Pace microblocks, but only slightly.  This helps keep performance
    more stable.  This limit is 2,000 microblocks/second/execle.  At
@@ -404,6 +406,7 @@ typedef struct {
   /* Used between during_frag and after_frag */
   ulong pending_rebate_sz;
   union{ fd_pack_rebate_t rebate[1]; uchar footprint[USHORT_MAX]; } rebate[1];
+  PACK_TILE_YUCACL_CTX
 } fd_pack_ctx_t;
 
 #define BUNDLE_META_SZ 40UL
@@ -430,6 +433,8 @@ update_metric_state( fd_pack_ctx_t * ctx,
   }
 }
 
+#include "fd_pack_tile_yucacl.c"
+
 static inline void
 remove_ib( fd_pack_ctx_t * ctx ) {
   /* It's likely the initializer bundle is long scheduled, but we want to
@@ -437,8 +442,10 @@ remove_ib( fd_pack_ctx_t * ctx ) {
   if( FD_UNLIKELY( ctx->crank->enabled & ctx->crank->ib_inserted ) ) {
     ulong deleted = fd_pack_delete_transaction( ctx->pack, (fd_ed25519_sig_t const *)ctx->crank->last_sig );
     FD_MCNT_INC( PACK, TXN_EVICTED, deleted );
+    if( FD_UNLIKELY( deleted ) ) pack_tile_yucacl_ib_deleted( ctx );
   }
   ctx->crank->ib_inserted = 0;
+  ctx->yucacl_ib_associated = 0;
 }
 
 
@@ -465,6 +472,7 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
                                                                         BUNDLE_META_SZ,
                                                                         tile->pack.execle_tile_count,
                                                                         limits                               ) );
+  l = pack_tile_yucacl_scratch_footprint( l, tile );
   return FD_LAYOUT_FINI( l, scratch_align() );
 }
 
@@ -531,6 +539,7 @@ metrics_write( fd_pack_ctx_t * ctx ) {
   FD_MCNT_ENUM_COPY( PACK, TXN_INSERT_ATTEMPTED,          ctx->insert_result  );
   FD_MCNT_ENUM_COPY( PACK, SCHEDULE_REGIME_DURATION_NANOS,        ((ulong*)ctx->metric_timing) );
   FD_MCNT_ENUM_COPY( PACK, BUNDLE_CRANK_ATTEMPTED,           ctx->crank->metrics );
+  pack_tile_yucacl_metrics_write( ctx );
   FD_MHIST_COPY( PACK, MICROBLOCK_SCHEDULE_DURATION_NANOS, ctx->schedule_duration );
   FD_MHIST_COPY( PACK, MICROBLOCK_SCHEDULE_EMPTY_DURATION_NANOS, ctx->no_sched_duration );
   FD_MHIST_COPY( PACK, TXN_INSERT_DURATION_NANOS,            ctx->insert_duration   );
@@ -644,6 +653,7 @@ before_credit( fd_pack_ctx_t *     ctx,
     fd_pack_insert_txn_cancel( ctx->pack, ctx->cur_spot );
     ctx->cur_spot = NULL;
   }
+  if( FD_UNLIKELY( ctx->yucacl_status ) ) pack_tile_yucacl_sync_gen( ctx ); /* even while backpressured */
 }
 
 static inline int
@@ -703,6 +713,7 @@ after_credit( fd_pack_ctx_t *     ctx,
               fd_stem_context_t * stem,
               int *               opt_poll_in FD_PARAM_UNUSED,
               int *               charge_busy ) {
+  int yucacl_override = FD_UNLIKELY( ctx->yucacl_status ) ? pack_tile_yucacl_after_credit_begin( ctx, stem, charge_busy ) : 0;
   if( FD_UNLIKELY( (ctx->skip_cnt--)>0L ) ) return; /* It would take ages for this to hit LONG_MIN */
 
   long now = fd_tickcount();
@@ -762,6 +773,7 @@ after_credit( fd_pack_ctx_t *     ctx,
   if( FD_UNLIKELY( ctx->leader_slot!=ULONG_MAX &&
                    fd_clock_tile_tickcount_to_wallclock( ctx->clock, now )>=ctx->slot_end_ns ) ) {
     *charge_busy = 1;
+    pack_tile_yucacl_end_slot( ctx );
 
     fd_done_packing_t * done_packing = fd_chunk_to_laddr( ctx->poh_out.mem, ctx->poh_out.chunk );
     get_done_packing( ctx, done_packing, FD_PACK_END_SLOT_REASON_TIME ); /* needs to be called before fd_pack_end_block */
@@ -818,6 +830,7 @@ after_credit( fd_pack_ctx_t *     ctx,
       auction_begin( ctx, now );
     }
   }
+  pack_tile_yucacl_publish_leader_state( ctx, stem, now );
 
   if( FD_UNLIKELY( ctx->pending_reduce_mb_bound ) ) {
     ctx->pending_reduce_mb_bound = 0;
@@ -834,11 +847,15 @@ after_credit( fd_pack_ctx_t *     ctx,
 
   int any_ready     = 0;
   int any_scheduled = 0;
+  ulong              yucacl_hint      = ULONG_MAX;
+  fd_txn_e_t const * yucacl_candidate = NULL;
+  int yucacl_ready = FD_UNLIKELY( ctx->yucacl_status ) ? pack_tile_yucacl_peek( ctx, yucacl_override, &yucacl_candidate, &yucacl_hint ) : 0;
 
   *charge_busy = 1;
 
   if( FD_LIKELY( ctx->crank->enabled ) ) {
     block_builder_info_t const * top_meta = fd_pack_peek_bundle_meta( ctx->pack );
+    if( FD_UNLIKELY( ctx->yucacl_status ) ) top_meta = pack_tile_yucacl_crank_meta( ctx, top_meta, yucacl_override, &yucacl_ready, now );
     if( FD_UNLIKELY( top_meta ) ) {
       /* Have bundles, in a reasonable state to crank. */
 
@@ -853,6 +870,7 @@ after_credit( fd_pack_ctx_t *     ctx,
         fd_pack_insert_bundle_cancel( ctx->pack, bundle, 1UL );
         fd_pack_set_initializer_bundles_ready( ctx->pack );
         ctx->crank->metrics[ 0 ]++; /* BUNDLE_CRANK_ATTEMPTED_UP_TO_DATE */
+        if( FD_UNLIKELY( yucacl_override ) ) pack_tile_yucacl_crank_up_to_date( ctx );
       }
       else if( FD_LIKELY( txn_sz<ULONG_MAX ) ) {
         bundle[0]->txnp->payload_sz  = (ushort)txn_sz;
@@ -869,7 +887,8 @@ after_credit( fd_pack_ctx_t *     ctx,
 
         ctx->crank->ib_inserted = 1;
         ulong deleted;
-        int retval = fd_pack_insert_bundle_fini( ctx->pack, bundle, 1UL, ctx->block_height-1UL, 1, NULL, &deleted );
+        int retval = fd_pack_insert_bundle_fini( ctx->pack, bundle, 1UL, ctx->block_height-1UL, fd_int_if( yucacl_override, FD_PACK_IB_TYPE_YUCACL, FD_PACK_IB_TYPE_NORMAL ), NULL, &deleted );
+        if( FD_UNLIKELY( deleted ) ) pack_tile_yucacl_maybe_reconcile( ctx );
         FD_MCNT_INC( PACK, TXN_EVICTED, deleted );
         ctx->insert_result[ retval + FD_PACK_INSERT_RETVAL_OFF ]++;
         if( FD_UNLIKELY( retval<0 ) ) {
@@ -893,6 +912,7 @@ after_credit( fd_pack_ctx_t *     ctx,
 
              Otherwise, the initializer bundle succeeded, which means
              that these are the right values to use. */
+          if( FD_UNLIKELY( ctx->yucacl_status ) ) pack_tile_yucacl_ib_inserted( ctx, yucacl_override );
           fd_bundle_crank_apply( ctx->crank->gen, ctx->crank->prev_config, top_meta->commission_pubkey,
                                  ctx->crank->tip_receiver_owner, ctx->crank->epoch, top_meta->commission );
           ctx->crank->metrics[ 1 ]++; /* BUNDLE_CRANK_ATTEMPTED_INSERTED */
@@ -933,11 +953,12 @@ after_credit( fd_pack_ctx_t *     ctx,
         break;
       }
     }
+    if( FD_UNLIKELY( ctx->yucacl_status ) ) flags = pack_tile_yucacl_schedule_flags( ctx, flags, yucacl_override, yucacl_ready, &yucacl_hint );
 
     fd_pack_out_ctx_t * execle_out = &ctx->execle_out[ i ];
     fd_txn_e_t * microblock_dst = fd_chunk_to_laddr( execle_out->mem, execle_out->chunk );
     long schedule_duration = -fd_tickcount();
-    ulong schedule_cnt = fd_pack_schedule_next_microblock( ctx->pack, CUS_PER_MICROBLOCK, (ulong)i, flags, microblock_dst );
+    ulong schedule_cnt = fd_pack_schedule_next_microblock_with_bundle_hint( ctx->pack, CUS_PER_MICROBLOCK, (ulong)i, flags, yucacl_hint, microblock_dst );
     schedule_duration      += fd_tickcount();
     fd_histf_sample( (schedule_cnt>0UL) ? ctx->schedule_duration : ctx->no_sched_duration, (ulong)schedule_duration );
 
@@ -967,6 +988,7 @@ after_credit( fd_pack_ctx_t *     ctx,
          to execle, there must be room for the trailer at the end. */
       FD_STATIC_ASSERT( MAX_TXN_PER_MICROBLOCK*sizeof(fd_txn_e_t)+sizeof(fd_microblock_execle_trailer_t)<=MAX_MICROBLOCK_SZ, pack_execle_mtu );
 
+      if( FD_UNLIKELY( yucacl_override ) ) pack_tile_yucacl_scheduled( ctx, microblock_dst );
       ulong sig = fd_disco_poh_sig( ctx->leader_slot, POH_PKT_TYPE_MICROBLOCK, (ulong)i );
       ctx->execle_expect[ i ] = fd_stem_publish( stem, execle_out->out_idx, sig, chunk, msg_sz+sizeof(fd_microblock_execle_trailer_t), 0UL, tsorig, tspub );
       ctx->execle_ready_at[i] = now2 + (long)ctx->microblock_duration_ticks;
@@ -989,6 +1011,9 @@ after_credit( fd_pack_ctx_t *     ctx,
          schedule attempt. */
       fd_long_store_if( ctx->use_consumed_cus, &(ctx->skip_cnt), (long)(ctx->execle_cnt + 1) );
     }
+    if( FD_UNLIKELY( yucacl_override ) ) pack_tile_yucacl_schedule_done( ctx, schedule_cnt, flags );
+  } else if( FD_UNLIKELY( yucacl_override ) ) {
+    pack_tile_yucacl_head_wait( ctx, PACK_YUCACL_WAIT( EXECLE_BUSY ) );
   }
 
   update_metric_state( ctx, now, FD_PACK_METRIC_STATE_EXECLES,     any_ready     );
@@ -1007,6 +1032,7 @@ after_credit( fd_pack_ctx_t *     ctx,
        metric, but we end the slot early so won't see it unless we also
        increment it here. */
     FD_MCNT_INC( PACK, BLOCK_MICROBLOCK_LIMIT_REACHED, 1UL );
+    pack_tile_yucacl_end_slot( ctx );
 
     fd_done_packing_t * done_packing = fd_chunk_to_laddr( ctx->poh_out.mem, ctx->poh_out.chunk );
     get_done_packing( ctx, done_packing, FD_PACK_END_SLOT_REASON_MICROBLOCK );
@@ -1086,6 +1112,7 @@ during_frag( fd_pack_ctx_t * ctx,
     uchar source_tpu  = txnm->source_tpu;
     FD_TEST( payload_sz<=FD_TPU_MTU    );
     FD_TEST( txn_t_sz  <=FD_TXN_MAX_SZ );
+    if( FD_UNLIKELY( ctx->yucacl_status && !pack_tile_yucacl_during_frag( ctx, txnm ) ) ) return;
     fd_txn_t * txn  = fd_txn_m_txn_t( txnm );
 
     ulong addr_table_sz = 32UL*txn->addr_table_adtl_cnt;
@@ -1109,12 +1136,15 @@ during_frag( fd_pack_ctx_t * ctx,
 
 
     ulong bundle_id = txnm->block_engine.bundle_id;
-    if( FD_UNLIKELY( bundle_id ) ) {
+    if( FD_UNLIKELY( ctx->yucacl_status && source_tpu==FD_TXN_M_TPU_SOURCE_YUCA ) ) {
+      if( FD_UNLIKELY( !pack_tile_yucacl_bundle_spot( ctx, txnm, sig ) ) ) return;
+    } else if( FD_UNLIKELY( bundle_id ) ) {
       ctx->is_bundle = 1;
-      if( FD_LIKELY( bundle_id!=ctx->current_bundle->id ) ) {
+      if( FD_LIKELY( bundle_id!=ctx->current_bundle->id || !ctx->current_bundle->bundle ) ) {
         if( FD_UNLIKELY( ctx->current_bundle->bundle ) ) {
           FD_MCNT_INC( PACK, TXN_DROPPED_PARTIAL_BUNDLE, ctx->current_bundle->txn_received );
           fd_pack_insert_bundle_cancel( ctx->pack, ctx->current_bundle->bundle, ctx->current_bundle->txn_cnt );
+          ctx->current_bundle->bundle = NULL;
         }
         ctx->current_bundle->id                   = bundle_id;
         ctx->current_bundle->txn_cnt              = txnm->block_engine.bundle_txn_cnt;
@@ -1141,6 +1171,7 @@ during_frag( fd_pack_ctx_t * ctx,
       ctx->current_bundle->min_blockhash_height = fd_ulong_min( ctx->current_bundle->min_blockhash_height, block_height_to_use );
     } else {
       ctx->is_bundle = 0;
+      if( FD_UNLIKELY( ctx->yucacl_status && pack_tile_yucacl_drop_local_txn( ctx ) ) ) return;
       ctx->cur_spot = fd_pack_insert_txn_init( ctx->pack );
     }
 
@@ -1157,6 +1188,11 @@ during_frag( fd_pack_ctx_t * ctx,
     ctx->cur_spot->txnp->source_ipv4 = source_ipv4;
     ctx->cur_spot->txnp->source_tpu  = source_tpu;
 
+    break;
+  }
+  case IN_KIND_EXECUTED_TXN: {
+    FD_TEST( sz==64UL );
+    fd_memcpy( ctx->executed_txn_sig, dcache_entry, sz );
     break;
   }
   }
@@ -1189,9 +1225,11 @@ after_frag( fd_pack_ctx_t *     ctx,
       if( FD_LIKELY( sig==REPLAY_SIG_TXN_EXECUTED && ctx->txn_committed ) ) {
         ulong deleted = fd_pack_delete_transaction( ctx->pack, fd_type_pun( ctx->executed_txn_sig ) );
         FD_MCNT_INC( PACK, TXN_DROPPED_ALREADY_EXECUTED, deleted );
+        if( FD_UNLIKELY( ctx->yucacl_status && deleted ) ) pack_tile_yucacl_retire_pending_by_sig( ctx, ctx->executed_txn_sig );
         update_metric_state( ctx, now, FD_PACK_METRIC_STATE_TRANSACTIONS, fd_pack_avail_txn_cnt( ctx->pack )>0 );
       }
       if( FD_UNLIKELY( sig==REPLAY_SIG_RESET && ctx->leader_slot!=ULONG_MAX ) ) {
+        pack_tile_yucacl_end_slot( ctx );
         fd_done_packing_t * done_packing = fd_chunk_to_laddr( ctx->poh_out.mem, ctx->poh_out.chunk );
         get_done_packing( ctx, done_packing, FD_PACK_END_SLOT_REASON_ABANDONED );
         log_end_block_metrics( ctx, now, "reset", done_packing->limits_usage->block_cost );
@@ -1231,6 +1269,7 @@ after_frag( fd_pack_ctx_t *     ctx,
     long now_ns    = fd_log_wallclock();
 
     if( FD_UNLIKELY( ctx->leader_slot!=ULONG_MAX ) ) {
+      pack_tile_yucacl_end_slot( ctx );
       fd_done_packing_t * done_packing = fd_chunk_to_laddr( ctx->poh_out.mem, ctx->poh_out.chunk );
       get_done_packing( ctx, done_packing, FD_PACK_END_SLOT_REASON_ABANDONED );
       log_end_block_metrics( ctx, now_ticks, "switch", done_packing->limits_usage->block_cost );
@@ -1323,6 +1362,8 @@ after_frag( fd_pack_ctx_t *     ctx,
     limits->max_allocated_data_per_block = ctx->limits.slot_max_allocated_data_per_block;
     fd_pack_set_block_limits( ctx->pack, limits );
     fd_pack_pacing_update_consumed_cus( ctx->pacer, fd_pack_current_block_cost( ctx->pack ), now );
+    pack_tile_yucacl_became_leader( ctx );
+    pack_tile_yucacl_publish_leader_state( ctx, stem, fd_tickcount() );
 
     break;
   }
@@ -1337,6 +1378,7 @@ after_frag( fd_pack_ctx_t *     ctx,
     break;
   }
   case IN_KIND_RESOLV: {
+    if( FD_UNLIKELY( ctx->yucacl_status && pack_tile_yucacl_resolv_after_frag( ctx ) ) ) break;
     /* Normal transaction case */
     if( FD_UNLIKELY( ctx->is_bundle ) ) {
       if( FD_UNLIKELY( ctx->current_bundle->txn_cnt==0UL ) ) return;
@@ -1348,6 +1390,7 @@ after_frag( fd_pack_ctx_t *     ctx,
         long burst             = fd_long_max( now+ctx->auction_bundle_end_gap_tick, ctx->auction_last_attempt_tick+ctx->auction_spacing_tick );
         long fallback          = ctx->auction_last_attempt_tick+ctx->auction_interval_tick;
         ctx->auction_next_tick = fd_long_min( burst, fallback );
+        if( FD_UNLIKELY( deleted ) ) pack_tile_yucacl_maybe_reconcile( ctx );
         FD_MCNT_INC( PACK, TXN_EVICTED, deleted );
         ctx->insert_result[ result + FD_PACK_INSERT_RETVAL_OFF ] += ctx->current_bundle->txn_received;
         fd_histf_sample( ctx->insert_duration, (ulong)insert_duration );
@@ -1359,6 +1402,7 @@ after_frag( fd_pack_ctx_t *     ctx,
       long insert_duration = -fd_tickcount();
       int result = fd_pack_insert_txn_fini( ctx->pack, ctx->cur_spot, blockhash_height, &deleted );
       insert_duration      += fd_tickcount();
+      if( FD_UNLIKELY( deleted ) ) pack_tile_yucacl_maybe_reconcile( ctx );
       FD_MCNT_INC( PACK, TXN_EVICTED, deleted );
       ctx->insert_result[ result + FD_PACK_INSERT_RETVAL_OFF ]++;
       fd_histf_sample( ctx->insert_duration, (ulong)insert_duration );
@@ -1366,6 +1410,13 @@ after_frag( fd_pack_ctx_t *     ctx,
     }
 
     ctx->cur_spot = NULL;
+    break;
+  }
+  case IN_KIND_EXECUTED_TXN: {
+    if( FD_UNLIKELY( ctx->yucacl_status && !pack_tile_yucacl_executed_txn( ctx, sig ) ) ) break;
+    ulong deleted = fd_pack_delete_transaction( ctx->pack, fd_type_pun( ctx->executed_txn_sig ) );
+    FD_MCNT_INC( PACK, TXN_DROPPED_ALREADY_EXECUTED, deleted );
+    if( FD_UNLIKELY( ctx->yucacl_status && deleted ) ) pack_tile_yucacl_retire_pending_by_sig( ctx, ctx->executed_txn_sig );
     break;
   }
   }
@@ -1458,6 +1509,7 @@ unprivileged_init( fd_topo_t const *      topo,
     else if( FD_LIKELY( !strcmp( link->name, "execle_pack"  ) ) ) ctx->in_kind[ i ] = IN_KIND_EXECLE;
     else if( FD_LIKELY( !strcmp( link->name, "sign_pack"    ) ) ) ctx->in_kind[ i ] = IN_KIND_SIGN;
     else if( FD_LIKELY( !strcmp( link->name, "replay_out"   ) ) ) ctx->in_kind[ i ] = IN_KIND_REPLAY;
+    else if( FD_LIKELY( !strcmp( link->name, "executed_txn" ) ) ) ctx->in_kind[ i ] = IN_KIND_EXECUTED_TXN;
     else FD_LOG_ERR(( "pack tile has unexpected input link %lu %s", i, link->name ));
   }
 
@@ -1517,6 +1569,9 @@ unprivileged_init( fd_topo_t const *      topo,
     memset( ctx->crank, '\0', sizeof(ctx->crank) );
   }
 
+
+  ulong yucacl_scratch = FD_SCRATCH_ALLOC_FINI( l, 1UL );
+  FD_SCRATCH_ALLOC_APPEND( l, 1UL, pack_tile_yucacl_scratch_new( ctx, tile, yucacl_scratch, fd_rng_ulong( rng ) ) );
 
   ctx->cur_spot                      = NULL;
   ctx->is_bundle                     = 0;
@@ -1595,6 +1650,8 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->poh_out.chunk0 = fd_dcache_compact_chunk0( ctx->poh_out.mem, poh_out_link->dcache );
   ctx->poh_out.wmark  = fd_dcache_compact_wmark ( ctx->poh_out.mem, poh_out_link->dcache, poh_out_link->mtu );
   ctx->poh_out.chunk  = ctx->poh_out.chunk0;
+
+  pack_tile_yucacl_init( ctx, topo, tile );
 
   /* Initialize metrics storage */
   memset( ctx->insert_result, '\0', FD_PACK_INSERT_RETVAL_CNT * sizeof(ulong) );

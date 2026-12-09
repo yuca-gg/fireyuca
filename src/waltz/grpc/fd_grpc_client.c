@@ -228,6 +228,7 @@ fd_grpc_client_reset( fd_grpc_client_t * client ) {
   client->conn->ctx      = client;
   client->h2_hs_done     = 0;
   client->window_update_pending = 0;
+  client->rx_ts_ns       = 0L;
   client->request_stream = NULL;
   fd_tlsrec_sock_init( client->tls_sock );
   *client->request_tx_op = (fd_h2_tx_op_t){0};
@@ -375,7 +376,7 @@ fd_grpc_client_rxtx_socket( fd_grpc_client_t * client,
   ulong const frame_tx_lo_1 = client->frame_tx->lo_off;
   ulong const frame_tx_hi_1 = client->frame_tx->hi_off;
 
-  int rx_err = fd_h2_rbuf_recvmsg( client->frame_rx, sock_fd, MSG_NOSIGNAL|MSG_DONTWAIT );
+  int rx_err = fd_h2_rbuf_recvmsg_ts( client->frame_rx, sock_fd, MSG_NOSIGNAL|MSG_DONTWAIT, &client->rx_ts_ns );
   if( FD_UNLIKELY( rx_err ) ) {
     FD_LOG_INFO(( "Disconnected: recvmsg error (%i-%s)", rx_err, fd_io_strerror( rx_err ) ));
     errno = rx_err;
@@ -411,6 +412,11 @@ fd_grpc_client_rxtx_socket( fd_grpc_client_t * client,
   }
 
   return tx_err==EAGAIN ? 1 : 0;
+}
+
+long
+fd_grpc_client_rx_ts( fd_grpc_client_t const * client ) {
+  return client->rx_ts_ns;
 }
 
 int
@@ -819,6 +825,34 @@ fd_grpc_client_stream_send_msg1(
 
   FD_LOG_DEBUG(( "gRPC stream_send_msg stream_id=%u sz=%lu", stream->s.stream_id, protobuf_sz ));
 
+  return 1;
+}
+
+int
+fd_grpc_client_stream_send_fits( fd_grpc_client_t const *    client,
+                                 fd_grpc_h2_stream_t const * stream,
+                                 ulong                       protobuf_sz,
+                                 ulong                       conn_reserve ) {
+  /* The gates of fd_grpc_client_stream_send_msg1 */
+  if( FD_UNLIKELY( !client || !stream ) ) return 0;
+  if( FD_UNLIKELY( client->conn->flags & FD_H2_CONN_FLAGS_DEAD ) ) return 0;
+  if( FD_UNLIKELY( !fd_h2_rbuf_is_empty( client->frame_tx ) ) ) return 0;
+  if( FD_UNLIKELY( client->request_tx_op->chunk_sz > 0UL ) ) return 0;
+  if( FD_UNLIKELY( client->request_stream != NULL && client->request_stream != stream ) ) return 0;
+  if( FD_UNLIKELY( stream->s.state!=FD_H2_STREAM_STATE_OPEN &&
+                   stream->s.state!=FD_H2_STREAM_STATE_CLOSING_RX ) ) return 0;
+  if( FD_UNLIKELY( protobuf_sz > client->nanopb_tx_max - sizeof(fd_grpc_hdr_t) ) ) return 0;
+
+  /* The limits of fd_h2_tx_op_copy: both send windows, and DATA frames
+     of at most max_frame_size bytes, each behind a frame header, in the
+     (empty) frame_tx */
+  ulong const sz        = protobuf_sz + sizeof(fd_grpc_hdr_t);
+  ulong const conn_wnd  = client->conn->tx_wnd;
+  ulong const frame_max = client->conn->peer_settings.max_frame_size;
+  ulong const frame_cnt = (sz + frame_max - 1UL) / frame_max;
+  if( FD_UNLIKELY( stream->s.tx_wnd < sz ) ) return -1;
+  if( FD_UNLIKELY( conn_wnd < sz || conn_wnd - sz < conn_reserve ) ) return 0;
+  if( FD_UNLIKELY( fd_h2_rbuf_free_sz( client->frame_tx ) < sz + frame_cnt*sizeof(fd_h2_frame_hdr_t) ) ) return 0;
   return 1;
 }
 

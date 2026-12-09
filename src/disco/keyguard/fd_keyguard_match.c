@@ -396,6 +396,19 @@ fd_keyguard_payload_matches_event( uchar const * data,
   return 1;
 }
 
+/* Its label rules out the other raw Ed25519 types that fit in 75
+   bytes: 'X' is a legacy txn header with 88 signers, "X_OF" a gossip or
+   repair tag out of range. */
+
+FD_FN_PURE static int
+fd_keyguard_payload_matches_yuca_auth( uchar const * data,
+                                       ulong         sz,
+                                       int           sign_type ) {
+  if( sign_type!=FD_KEYGUARD_SIGN_TYPE_ED25519 ) return 0;
+  if( sz!=FD_KEYGUARD_YUCA_AUTH_SZ          ) return 0;
+  return fd_memeq( data, FD_KEYGUARD_YUCA_AUTH_LABEL, FD_KEYGUARD_YUCA_AUTH_LABEL_SZ );
+}
+
 /* Tower1_14_11: node_pubkey, threshold_depth, threshold_size, ... */
 
 FD_FN_PURE static int
@@ -455,5 +468,6 @@ fd_keyguard_payload_match( uchar const * data,
   res |= fd_ulong_if( fd_keyguard_payload_matches_tower       ( data, sz, sign_type ), FD_KEYGUARD_PAYLOAD_TOWER,        0 );
   res |= fd_ulong_if( fd_keyguard_payload_matches_vote_history( data, sz, sign_type ), FD_KEYGUARD_PAYLOAD_VOTE_HISTORY, 0 );
   res |= fd_ulong_if( fd_keyguard_payload_matches_failov      ( data, sz, sign_type ), FD_KEYGUARD_PAYLOAD_FAILOV,       0 );
+  res |= fd_ulong_if( fd_keyguard_payload_matches_yuca_auth   ( data, sz, sign_type ), FD_KEYGUARD_PAYLOAD_YUCA_AUTH,    0 );
   return res;
 }

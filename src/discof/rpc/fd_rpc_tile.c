@@ -1844,6 +1844,9 @@ getClusterNodes( fd_rpc_tile_t *         ctx,
       case FD_GOSSIP_CONTACT_INFO_CLIENT_HARMONIC_FRANKENDANCER: client_id = "HarmonicFrankendancer";  break;
       case FD_GOSSIP_CONTACT_INFO_CLIENT_FIRE_BAM:               client_id = "FireBAM";                 break;
       case FD_GOSSIP_CONTACT_INFO_CLIENT_RAIKU:                  client_id = "Raiku";                   break;
+      case FD_GOSSIP_CONTACT_INFO_CLIENT_FRANKEN_BAM:            client_id = "FrankenBAM";              break;
+      case FD_GOSSIP_CONTACT_INFO_CLIENT_FIREYUCA:               client_id = "FireYuca";                break;
+      case FD_GOSSIP_CONTACT_INFO_CLIENT_AGAVEYUCA:              client_id = "AgaveYuca";               break;
       default:                                                   client_id = NULL;                      break;
     }
     if( FD_LIKELY( client_id ) ) fd_http_server_printf( ctx->http, "\"clientId\":\"%s\"", client_id );

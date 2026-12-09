@@ -1,6 +1,8 @@
 #include "fd_admin_tile.c"
 #include "../../disco/topo/fd_topob.h"
 
+#include <pthread.h>
+
 #define TEST_SIGN_CNT (2UL)
 
 static fd_admin_tile_ctx_t ctx;
@@ -131,6 +133,7 @@ test_set_identity( void ) {
   fd_keyswitch_t * gossip_ks = mock_tile( "gossip" );
   fd_keyswitch_t * sign_ks   = mock_tile( "sign" );
   fd_keyswitch_t * gui_ks    = mock_tile( "gui" );
+  fd_keyswitch_t * yucacl_ks = mock_tile( "yucacl" );
   ctx.topo = test_topo;
 
   uchar keypair[ 64 ]; memset( keypair, 0x44, sizeof(keypair) );
@@ -161,8 +164,13 @@ test_set_identity( void ) {
   FD_TEST( repair_ks->state==FD_KEYSWITCH_STATE_SWITCH_PENDING && voter_ks->state==FD_KEYSWITCH_STATE_COMPLETED );
   FD_TEST( gossip_ks->state==FD_KEYSWITCH_STATE_SWITCH_PENDING && gossip_ks->param==0UL );
   FD_TEST( sign_ks->state==FD_KEYSWITCH_STATE_UNLOCKED && gui_ks->state==FD_KEYSWITCH_STATE_UNLOCKED );
+  FD_TEST( yucacl_ks->state==FD_KEYSWITCH_STATE_SWITCH_PENDING && yucacl_ks->bytes[ 0 ]==0x44 );
   fd_keyswitch_state( repair_ks, FD_KEYSWITCH_STATE_COMPLETED );
   fd_keyswitch_state( gossip_ks, FD_KEYSWITCH_STATE_COMPLETED );
+  /* The sign tile switches only once yucacl halted */
+  poll_set_identity( &ctx, &state, 0UL, keypair, vote_history_slot );
+  FD_TEST( state==FD_SET_IDENTITY_STATE_SIGNERS_HALT_REQUESTED );
+  fd_keyswitch_state( yucacl_ks, FD_KEYSWITCH_STATE_COMPLETED );
   poll_set_identity( &ctx, &state, 0UL, keypair, vote_history_slot );
   FD_TEST( state==FD_SET_IDENTITY_STATE_SIGNERS_HALTED );
 
@@ -170,6 +178,7 @@ test_set_identity( void ) {
   FD_TEST( state==FD_SET_IDENTITY_STATE_ALL_SWITCH_REQUESTED );
   FD_TEST( sign_ks->state==FD_KEYSWITCH_STATE_SWITCH_PENDING && gui_ks->state==FD_KEYSWITCH_STATE_SWITCH_PENDING );
   FD_TEST( repair_ks->state==FD_KEYSWITCH_STATE_COMPLETED && voter_ks->state==FD_KEYSWITCH_STATE_COMPLETED );
+  FD_TEST( yucacl_ks->state==FD_KEYSWITCH_STATE_COMPLETED );
   fd_keyswitch_state( sign_ks, FD_KEYSWITCH_STATE_COMPLETED );
   fd_keyswitch_state( gui_ks,  FD_KEYSWITCH_STATE_COMPLETED );
   poll_set_identity( &ctx, &state, 0UL, keypair, vote_history_slot );
@@ -179,10 +188,13 @@ test_set_identity( void ) {
   FD_TEST( state==FD_SET_IDENTITY_STATE_SIGNERS_UNHALT_REQUESTED );
   FD_TEST( repair_ks->state==FD_KEYSWITCH_STATE_UNHALT_PENDING && voter_ks->state==FD_KEYSWITCH_STATE_UNHALT_PENDING );
   FD_TEST( gossip_ks->state==FD_KEYSWITCH_STATE_UNHALT_PENDING && gossip_ks->param==0UL /* identity_outset */ );
-  FD_TEST( gui_ks->state==FD_KEYSWITCH_STATE_COMPLETED );
+  FD_TEST( gui_ks->state==FD_KEYSWITCH_STATE_COMPLETED && yucacl_ks->state==FD_KEYSWITCH_STATE_UNHALT_PENDING );
   fd_keyswitch_state( repair_ks, FD_KEYSWITCH_STATE_COMPLETED );
   fd_keyswitch_state( voter_ks,  FD_KEYSWITCH_STATE_COMPLETED );
   fd_keyswitch_state( gossip_ks, FD_KEYSWITCH_STATE_COMPLETED );
+  poll_set_identity( &ctx, &state, 0UL, keypair, vote_history_slot );
+  FD_TEST( state==FD_SET_IDENTITY_STATE_SIGNERS_UNHALT_REQUESTED );
+  fd_keyswitch_state( yucacl_ks, FD_KEYSWITCH_STATE_COMPLETED );
   poll_set_identity( &ctx, &state, 0UL, keypair, vote_history_slot );
   FD_TEST( state==FD_SET_IDENTITY_STATE_SIGNERS_UNHALTED );
 
@@ -443,6 +455,106 @@ test_failover_identity( void ) {
   ctx.topo = NULL;
 }
 
+/* set-yucacl and get-yucacl: the admin tile hands the request to the
+   yucacl tile (a thread here) and answers with its reply; UNSUPPORTED
+   without the tile, a payload of another size or version refused.
+   Served one at a time with the other commands: a get-identity queued
+   with it is answered too. */
+
+static fd_yucacl_ctl_t yucacl_ctl_mem[1];
+
+static void *
+yucacl_tile_main( void * arg ) {
+  ulong cnt = (ulong)arg;
+  for( ulong n=0UL; n<cnt; ) {
+    fd_yucacl_ctl_req_t const * req = fd_yucacl_ctl_pending( yucacl_ctl_mem );
+    if( !req ) { FD_SPIN_PAUSE(); continue; }
+    yucacl_ctl_mem->reply.ok          = 1UL;
+    yucacl_ctl_mem->reply.enabled     = !( req->cmd & FD_YUCACL_CTL_CMD_ENABLE ) || req->enable;
+    yucacl_ctl_mem->reply.builder_cnt = 2UL;
+    fd_cstr_ncpy( yucacl_ctl_mem->reply.builder[ 1 ].url, req->url, sizeof(yucacl_ctl_mem->reply.builder[ 1 ].url) );
+    fd_yucacl_ctl_done( yucacl_ctl_mem );
+    n++;
+  }
+  return NULL;
+}
+
+static ulong
+yucacl_publish( ulong                       payload_sz,
+                ulong                       version,
+                fd_yucacl_ctl_req_t const * req ) {
+  void * payload;
+  ulong  payload_max;
+  ulong  slot_idx = fd_adminctl_reserve( ctx.adminctl, &payload, &payload_max );
+  FD_TEST( slot_idx!=ULONG_MAX && payload_max>=sizeof(fd_yucacl_ctl_msg_t) );
+  fd_yucacl_ctl_msg_t * msg = payload;
+  memset( msg, 0, sizeof(fd_yucacl_ctl_msg_t) );
+  msg->version = version;
+  msg->req     = *req;
+  fd_adminctl_publish( ctx.adminctl, slot_idx, FD_ADMINCTL_CMD_YUCACL, payload_sz );
+  return slot_idx;
+}
+
+static void
+admin_serve( void ) {
+  fd_stem_context_t stem    = {0}; /* now 0: no poll deadline gates the command */
+  int               poll_in = 1;
+  int               busy    = 0;
+  for( ulong i=0UL; i<FD_ADMINCTL_SLOT_CNT; i++ ) after_credit( &ctx, &stem, &poll_in, &busy );
+}
+
+static void
+test_yucacl( void ) {
+  setup();
+  ctx.adminctl = fd_adminctl_join( fd_adminctl_new( adminctl_mem ) );
+  FD_TEST( ctx.adminctl );
+  fd_yucacl_ctl_req_t req = { .cmd = FD_YUCACL_CTL_CMD_ENABLE|FD_YUCACL_CTL_CMD_BUILDER, .enable = 0UL, .builder = 1UL };
+  fd_cstr_ncpy( req.url, "builder-b:9000", sizeof(req.url) );
+
+  /* No yucacl tile */
+  ctx.yucacl_ctl = NULL;
+  ulong slot_idx = yucacl_publish( sizeof(fd_yucacl_ctl_msg_t), FD_YUCACL_CTL_MSG_VERSION, &req );
+  admin_serve();
+  FD_TEST( fd_adminctl_wait( ctx.adminctl, slot_idx )==FD_ADMINCTL_RESULT_UNSUPPORTED );
+
+  /* Another size, another version */
+  ctx.yucacl_ctl = fd_yucacl_ctl_init( yucacl_ctl_mem );
+  slot_idx = yucacl_publish( sizeof(fd_yucacl_ctl_msg_t)-8UL, FD_YUCACL_CTL_MSG_VERSION, &req );
+  admin_serve();
+  FD_TEST( fd_adminctl_wait( ctx.adminctl, slot_idx )==FD_ADMINCTL_RESULT_ABI_SIZE_MISMATCH );
+  slot_idx = yucacl_publish( sizeof(fd_yucacl_ctl_msg_t), FD_YUCACL_CTL_MSG_VERSION+1UL, &req );
+  admin_serve();
+  FD_TEST( fd_adminctl_wait( ctx.adminctl, slot_idx )==FD_ADMINCTL_RESULT_ABI_VERSION_MISMATCH );
+  FD_TEST( yucacl_ctl_mem->state==FD_YUCACL_CTL_STATE_IDLE );
+
+  /* set-yucacl with a get-identity queued behind it: each is answered,
+     the first with the tile's reply */
+  pthread_t tile;
+  FD_TEST( !pthread_create( &tile, NULL, yucacl_tile_main, (void *)1UL ) );
+  slot_idx = yucacl_publish( sizeof(fd_yucacl_ctl_msg_t), FD_YUCACL_CTL_MSG_VERSION, &req );
+  void * payload;
+  ulong  payload_max;
+  ulong  id_idx = fd_adminctl_reserve( ctx.adminctl, &payload, &payload_max );
+  FD_TEST( id_idx!=ULONG_MAX );
+  ((fd_adminctl_get_identity_req_t *)payload)->version = FD_ADMINCTL_GET_IDENTITY_PAYLOAD_VERSION;
+  fd_adminctl_publish( ctx.adminctl, id_idx, FD_ADMINCTL_CMD_GET_IDENTITY, sizeof(fd_adminctl_get_identity_req_t) );
+  memset( ctx.identity_pubkey, 0x55, 32UL );
+  admin_serve();
+  FD_TEST( !pthread_join( tile, NULL ) );
+
+  fd_yucacl_ctl_msg_t msg;
+  ulong resp_sz;
+  FD_TEST( fd_adminctl_wait_response( ctx.adminctl, slot_idx, &msg, sizeof(msg), &resp_sz )==FD_ADMINCTL_RESULT_SUCCESS );
+  FD_TEST( resp_sz==sizeof(msg) && msg.version==FD_YUCACL_CTL_MSG_VERSION );
+  FD_TEST( msg.reply.ok && !msg.reply.enabled && msg.reply.builder_cnt==2UL && !strcmp( msg.reply.builder[ 1 ].url, "builder-b:9000" ) );
+  FD_TEST( msg.req.cmd==req.cmd && !strcmp( msg.req.url, req.url ) );
+  FD_TEST( yucacl_ctl_mem->state==FD_YUCACL_CTL_STATE_IDLE );
+  fd_adminctl_get_identity_resp_t id;
+  FD_TEST( fd_adminctl_wait_response( ctx.adminctl, id_idx, &id, sizeof(id), &resp_sz )==FD_ADMINCTL_RESULT_SUCCESS );
+  FD_TEST( resp_sz==sizeof(id) && id.identity_pubkey[ 0 ]==0x55 );
+  FD_LOG_NOTICE(( "pass: test_yucacl" ));
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -458,6 +570,7 @@ main( int     argc,
   test_failover_command( FD_ADMINCTL_CMD_FAILOVER_PROMOTE, FD_ADMINCTL_FAILOVER_CMD_PROMOTE,
                          FD_ADMINCTL_FAILOVER_FLAG_TAKEOVER, FD_EVENT_ADMIN_COMMAND_TYPE_FAILOVER_PROMOTE );
   test_failover_identity();
+  test_yucacl();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

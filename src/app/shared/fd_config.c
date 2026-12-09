@@ -19,6 +19,7 @@
 #include "../../discof/restore/utils/fd_ssarchive.h"
 #include "../../discof/restore/utils/fd_wfs.h"
 #include "../../util/fd_boolau.h"
+#include "../../disco/topo/fd_dns_resolve.h"
 
 #include <unistd.h>
 #include <fcntl.h>
@@ -682,6 +683,28 @@ fd_config_validate( fd_config_t const * config ) {
   CFG_HAS_NON_ZERO( tiles.shred.max_pending_shred_sets );
 
   CFG_HAS_POW2( tiles.repair.slot_max );
+
+  if( FD_UNLIKELY( config->tiles.yucacl.enabled && !config->tiles.yucacl.builders_cnt ) ) {
+    FD_LOG_ERR(( "`tiles.yucacl.builders` names no builder" ));
+  }
+  if( FD_UNLIKELY( config->tiles.yucacl.enabled && !config->firedancer.layout.enable_block_production ) ) {
+    FD_LOG_ERR(( "`tiles.yucacl.enabled` needs `layout.enable_block_production`" ));
+  }
+  for( ulong i=0UL; config->tiles.yucacl.enabled && i<config->tiles.yucacl.builders_cnt; i++ ) {
+    char   hostname[ FD_FQDN_BUF_MAX ];
+    ushort port;
+    int    https;
+    fd_dns_peer_parse( config->tiles.yucacl.builders[ i ], "tiles.yucacl.builders", hostname, &port, &https ); /* fatal when malformed */
+    if( FD_UNLIKELY( https ) ) FD_LOG_ERR(( "`tiles.yucacl.builders` `%s`: the builder speaks plaintext gRPC, not https", config->tiles.yucacl.builders[ i ] ));
+  }
+  if( FD_UNLIKELY( config->tiles.yucacl.builders_cnt==2UL &&
+                   !strcmp( config->tiles.yucacl.builders[ 0 ], config->tiles.yucacl.builders[ 1 ] ) ) ) {
+    FD_LOG_ERR(( "`tiles.yucacl.builders` names the same builder twice" ));
+  }
+  if( FD_UNLIKELY( config->tiles.yucacl.enabled &&
+                   ( config->tiles.yucacl.bundle_streams<1U || config->tiles.yucacl.bundle_streams>4U ) ) ) {
+    FD_LOG_ERR(( "`tiles.yucacl.bundle_streams` must be in range [1,4]" ));
+  }
 
   if( FD_UNLIKELY( config->tiles.bundle.keepalive_interval_millis <    3000 ||
                    config->tiles.bundle.keepalive_interval_millis > 3600000 ) ) {

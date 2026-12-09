@@ -38,6 +38,7 @@
 #define FD_ADMINCTL_CMD_REMOVE_ALL_AUTH_VOTERS (4UL)
 #define FD_ADMINCTL_CMD_SNAP_CREATE            (5UL)
 #define FD_ADMINCTL_CMD_FAILOVER_PROMOTE       (6UL)
+#define FD_ADMINCTL_CMD_YUCACL                 (0x4901UL) /* set-yucacl, get-yucacl: payload fd_yucacl_ctl_msg_t */
 
 #define FD_ADMINCTL_ALIGN       (8UL)
 #define FD_ADMINCTL_PAYLOAD_MAX (32768UL)

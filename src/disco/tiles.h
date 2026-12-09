@@ -77,6 +77,14 @@ struct fd_became_leader {
     uchar                                tip_receiver_owner[32];
     uchar                                last_blockhash[32];
   } bundle[1];
+
+  /* The bank the leader bank is built on: its slot and its block id,
+     under Tower the merkle root of its last FEC set, under Alpenglow
+     the double merkle root.  Only meaningful when has_parent is set:
+     replay sets it, Frankendancer does not write these fields. */
+  int   has_parent;
+  ulong parent_slot;
+  uchar parent_block_id[ 32 ];
 };
 typedef struct fd_became_leader fd_became_leader_t;
 

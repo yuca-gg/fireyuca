@@ -417,6 +417,13 @@ struct fd_config {
     } bundle;
 
     struct {
+      int   enabled;
+      ulong builders_cnt;
+      char  builders[ 2 ][ FD_URL_MAX ];
+      uint  bundle_streams;
+    } yucacl;
+
+    struct {
       uint  max_pending_transactions;
       int   use_consumed_cus;
       char  schedule_strategy[ 16 ];
