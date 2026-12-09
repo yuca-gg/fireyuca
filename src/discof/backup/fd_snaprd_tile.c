@@ -21,6 +21,7 @@
 #define SNAPRD_STATE_DONE    2
 #define SNAPRD_STATE_CAPTURE 3 /* sampling accdb partition bounds */
 #define SNAPRD_STATE_DRAIN   4 /* waiting for in-flight accdb writes to land */
+#define SNAPRD_STATE_ABORT   5 /* snapshot aborted, DISK_END(sig 1) to publish */
 
 #define STEM_BURST 1UL
 #define SNAPRD_PART_MAX (1UL<<13)
@@ -184,10 +185,16 @@ next_partition( fd_snaprd_t * ctx ) {
 /* backup_disk_capture determines which accdb partition ranges must be
    read to produce a snapshot. */
 
+/* snap_running returns 1 while the snapshot being read runs.  Once it
+   is aborted, the accdb may compact, free and rewrite any partition. */
+
+static inline int
+snap_running( fd_snaprd_t const * ctx ) {
+  return fd_accdb_snapshot_sync_state( fd_accdb_shmem_snapshot_sync( ctx->accdb ) )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
+}
+
 static int
 backup_disk_capture( fd_snaprd_t * ctx ) {
-  FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( fd_accdb_shmem_snapshot_sync( ctx->accdb ) )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING,
-                 "backup capture outside snapshot_sync RUNNING" );
 
   /* Accounts evicted during the cache pass may still be on their way
      to disk, so wait for those writers before sampling the bounds. */
@@ -271,6 +278,21 @@ after_credit( fd_snaprd_t *       ctx,
               fd_stem_context_t * stem,
               int *               opt_poll_in,
               int *               charge_busy ) {
+  if( FD_UNLIKELY( ( ctx->state==SNAPRD_STATE_CAPTURE || ctx->state==SNAPRD_STATE_DRAIN || ctx->state==SNAPRD_STATE_READ ) &&
+                   !snap_running( ctx ) ) ) {
+    ctx->state = SNAPRD_STATE_ABORT;
+  }
+
+  /* An aborted read ends with DISK_END(sig 1), no data, and goes idle;
+     snapmk discards whatever it had not consumed. */
+  if( FD_UNLIKELY( ctx->state==SNAPRD_STATE_ABORT ) ) {
+    *charge_busy = 1;
+    if( FD_UNLIKELY( !stem->cr_avail[ 0 ] ) ) return;
+    fd_stem_publish( stem, 0UL, 1UL, ctx->out.chunk, 0UL, fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_END, 0, 1, 0 ), 0UL, 0UL );
+    ctx->state = SNAPRD_STATE_IDLE;
+    return;
+  }
+
   if( FD_UNLIKELY( ctx->state==SNAPRD_STATE_CAPTURE ) ) {
     *charge_busy = 1;
     if( FD_UNLIKELY( !backup_disk_capture( ctx ) ) ) return;
@@ -288,8 +310,6 @@ after_credit( fd_snaprd_t *       ctx,
 
   FD_CHECK_CRIT( *stem->cr_avail <= UINT_MAX, "cr_avail underflow" );
   FD_CHECK_CRIT( ctx->part_cur <= ctx->part_sz, "partition cursor overflow" );
-  FD_CHECK_CRIT( fd_accdb_snapshot_sync_state( fd_accdb_shmem_snapshot_sync( ctx->accdb ) )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING,
-                 "accdb resumed compaction while backup read in progress" );
 
   ulong burst_rem = STEM_BURST;
   while( ctx->state==SNAPRD_STATE_READ && stem->cr_avail[ 0 ] && burst_rem-- ) {
@@ -314,6 +334,13 @@ after_credit( fd_snaprd_t *       ctx,
       read_sz += (ulong)res;
     }
     long t1 = fd_tickcount();
+
+    /* A read that ends with the snapshot still running ended before the
+       abort, so before any rewrite of these bytes; else it is not sent. */
+    if( FD_UNLIKELY( !snap_running( ctx ) ) ) {
+      ctx->state = SNAPRD_STATE_ABORT;
+      return;
+    }
     ctx->metrics.bytes_read            += read_sz;
     ctx->metrics.export_progress_bytes += frag_sz;
     if( FD_LIKELY( frag_sz ) ) {

@@ -955,7 +955,7 @@ enum MetricsSnapmkState {
   METRICS_SNAPMK_STATE_SHUTDOWN = 3;  // Shutdown
 }
 
-// Snapshot creation job state: 0=idle (Idle, waiting for a job), 1=start (Starting), 2=tar_headers (Writing tar headers), 3=manifest (Writing manifest), 4=accdb_cache (Writing cached accounts), 5=accdb_cache_flush (Flushing cached accounts), 6=accdb_cache_finish (Waiting for cached account flush), 7=accdb_disk (Writing on-disk accounts), 8=accdb_disk_flush (Flushing on-disk accounts), 9=accdb_disk_finish (Waiting for on-disk account flush), 10=accdb_delta (Writing incremental accounts), 11=accdb_delta_flush (Flushing incremental accounts), 12=accdb_delta_finish (Waiting for incremental account flush), 13=status_cache (Writing status cache), 14=eof_marker (Writing tar EOF marker), 15=done (Done, notifying replay), 16=fail (Failed, cleaning up), 17=sleep (Sleeping), 18=startup (Waiting for startup), 19=startup_burst (Publishing pre-existing snapshots)
+// Snapshot creation job state: 0=idle (Idle, waiting for a job), 1=start (Starting), 2=tar_headers (Writing tar headers), 3=manifest (Writing manifest), 4=accdb_cache (Writing cached accounts), 5=accdb_cache_flush (Flushing cached accounts), 6=accdb_cache_finish (Waiting for cached account flush), 7=accdb_disk (Writing on-disk accounts), 8=accdb_disk_flush (Flushing on-disk accounts), 9=accdb_disk_finish (Waiting for on-disk account flush), 10=accdb_delta (Writing incremental accounts), 11=accdb_delta_flush (Flushing incremental accounts), 12=accdb_delta_finish (Waiting for incremental account flush), 13=status_cache (Writing status cache), 14=eof_marker (Writing tar EOF marker), 15=done (Done, notifying replay), 16=fail (Failed, cleaning up), 17=sleep (Sleeping), 18=startup (Waiting for startup), 19=startup_burst (Publishing pre-existing snapshots), 20=abort (Aborted, stopping the pipeline)
 enum MetricsSnapmkJobState {
   METRICS_SNAPMK_JOB_STATE_UNSPECIFIED = 0;
   METRICS_SNAPMK_JOB_STATE_IDLE = 1;  // Idle, waiting for a job
@@ -978,6 +978,7 @@ enum MetricsSnapmkJobState {
   METRICS_SNAPMK_JOB_STATE_SLEEP = 18;  // Sleeping
   METRICS_SNAPMK_JOB_STATE_STARTUP = 19;  // Waiting for startup
   METRICS_SNAPMK_JOB_STATE_STARTUP_BURST = 20;  // Publishing pre-existing snapshots
+  METRICS_SNAPMK_JOB_STATE_ABORT = 21;  // Aborted, stopping the pipeline
 }
 
 // Tile lifecycle state: 0=booting, 1=running, 2=shutdown
@@ -3886,6 +3887,14 @@ message MetricsAccdbRegimeDurationNanos {
   uint64 caught_up_sleeping = 9;
   // Backpressure + Sleeping
   uint64 backpressure_sleeping = 10;
+}
+
+// Snapshot creation jobs the snapshot producer reported failed or aborted, by snapshot type
+message MetricsReplaySnapshotFailed {
+  // Full snapshot
+  uint64 full = 1;
+  // Incremental snapshot
+  uint64 incremental = 2;
 }
 
 // Out-of-band lthash tasks handed to exec tiles, each a batch of the accounts SchedLthashSubDispatched and SchedLthashAddDispatched count, by type
@@ -7832,6 +7841,24 @@ message MetricsEventRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Snapshot creation jobs that failed to start or were aborted, file discarded, by reason
+message MetricsSnapmkSnapshotAborted {
+  // No reason
+  uint64 none = 1;
+  // Too many accounts changed since the full snapshot
+  uint64 delta_full = 2;
+  // Kept account versions over budget
+  uint64 keep_accounts = 3;
+  // Kept account bytes over budget
+  uint64 keep_bytes = 4;
+  // Account index lacks room for the keeps
+  uint64 index_full = 5;
+  // Snapshot generation does not match the bank
+  uint64 gen_mismatch = 6;
+  // Snapshot producer failure
+  uint64 producer = 7;
+}
+
 // Duration of one write to the snapshot file
 message MetricsSnapmkDiskWriteDurationNanos {
   // [0, 10000) nanos
@@ -10828,6 +10855,8 @@ message MetricsReplay {
   uint64 stake_delegation_disk_written = 162;
   // Time all tiles spent in stake delegation spill file reads and writes
   uint64 stake_delegation_disk_duration_nanos = 163;
+  // Snapshot creation jobs the snapshot producer reported failed or aborted, by snapshot type
+  MetricsReplaySnapshotFailed snapshot_failed = 164;
 }
 
 // Metrics of one rotor tile instance, one row per sweep
@@ -12738,7 +12767,7 @@ message MetricsSnapmk {
   uint64 tlb_shootdown = 23;
   // counter: cumulative since tile start, query deltas. Local timer interrupts (LOC) on the tile's dedicated CPU, 0 unless it is the only live tile pinned there
   uint64 timer_irq = 24;
-  // Snapshot creation job state: 0=idle (Idle, waiting for a job), 1=start (Starting), 2=tar_headers (Writing tar headers), 3=manifest (Writing manifest), 4=accdb_cache (Writing cached accounts), 5=accdb_cache_flush (Flushing cached accounts), 6=accdb_cache_finish (Waiting for cached account flush), 7=accdb_disk (Writing on-disk accounts), 8=accdb_disk_flush (Flushing on-disk accounts), 9=accdb_disk_finish (Waiting for on-disk account flush), 10=accdb_delta (Writing incremental accounts), 11=accdb_delta_flush (Flushing incremental accounts), 12=accdb_delta_finish (Waiting for incremental account flush), 13=status_cache (Writing status cache), 14=eof_marker (Writing tar EOF marker), 15=done (Done, notifying replay), 16=fail (Failed, cleaning up), 17=sleep (Sleeping), 18=startup (Waiting for startup), 19=startup_burst (Publishing pre-existing snapshots)
+  // Snapshot creation job state: 0=idle (Idle, waiting for a job), 1=start (Starting), 2=tar_headers (Writing tar headers), 3=manifest (Writing manifest), 4=accdb_cache (Writing cached accounts), 5=accdb_cache_flush (Flushing cached accounts), 6=accdb_cache_finish (Waiting for cached account flush), 7=accdb_disk (Writing on-disk accounts), 8=accdb_disk_flush (Flushing on-disk accounts), 9=accdb_disk_finish (Waiting for on-disk account flush), 10=accdb_delta (Writing incremental accounts), 11=accdb_delta_flush (Flushing incremental accounts), 12=accdb_delta_finish (Waiting for incremental account flush), 13=status_cache (Writing status cache), 14=eof_marker (Writing tar EOF marker), 15=done (Done, notifying replay), 16=fail (Failed, cleaning up), 17=sleep (Sleeping), 18=startup (Waiting for startup), 19=startup_burst (Publishing pre-existing snapshots), 20=abort (Aborted, stopping the pipeline)
   MetricsSnapmkJobState job_state = 25;
   // Snapshot creation jobs started, by snapshot type
   MetricsSnapmkSnapshotStarted snapshot_started = 26;
@@ -12772,6 +12801,8 @@ message MetricsSnapmk {
   uint64 disk_allocated_bytes = 40;
   // Duration of one write to the snapshot file
   MetricsSnapmkDiskWriteDurationNanos disk_write_duration_nanos = 41;
+  // Snapshot creation jobs that failed to start or were aborted, file discarded, by reason
+  MetricsSnapmkSnapshotAborted snapshot_aborted = 42;
 }
 
 // Metrics of one snapzp tile instance, one row per sweep

@@ -364,6 +364,7 @@ metrics_write( fd_replay_tile_t * ctx ) {
   FD_MCNT_SET( REPLAY, LEADER_WINDOW_SUPERSEDED,             ctx->metrics.leader_window_superseded     );
   FD_MCNT_SET( REPLAY, FEC_ROOTED_PAST_SKIPPED,              ctx->metrics.fec_rooted_past    );
   FD_MCNT_SET( REPLAY, ROOT_ADVANCE_DEFERRED,               ctx->metrics.storage_root_behind );
+  FD_MCNT_ENUM_COPY( REPLAY, SNAPSHOT_FAILED,               ctx->metrics.snapshot_failed     );
 
   fd_progcache_admin_metrics_t const * pcm = &fd_progcache_admin_metrics_g;
   FD_MCNT_SET( REPLAY, PROGCACHE_ROOTED, pcm->root_cnt );
@@ -3308,6 +3309,10 @@ snapshot_due_for_root( fd_replay_tile_t * ctx,
                        int *              out_incremental ) {
   *out_incremental = 0;
   if( FD_LIKELY( !ctx->snapmk.supported || ctx->snapmk.active ) ) return 0;
+  /* the accdb tile is still releasing the last snapshot's keeps, or a
+     snapzp has yet to stop after an abort: a start now would wait for
+     it with the bank held */
+  if( FD_UNLIKELY( !fd_accdb_snapshot_idle( ctx->accdb ) ) ) return 0;
 
   int   caught_up   = ctx->caught_up; /* suspend periodic snaps until caught up */
   ulong full_target = ULONG_MAX;
@@ -4116,10 +4121,27 @@ snapmk_done( fd_replay_tile_t *  ctx,
   FD_CHECK_CRIT( bank, "invalid snapmk.bank_idx" );
   FD_CHECK_CRIT( bank->refcnt > 0UL, "invalid snapmk.bank_idx refcnt" );
 
-  /* A completed full snapshot becomes the base of later incrementals. */
-  if( FD_LIKELY( success && !ctx->snapmk.incremental ) ) {
-    ctx->snapmk.base_slot = bank->f.slot;
+  /* A completed full snapshot becomes the base of later incrementals.
+     A failed one may have reset the delta of accounts changed since the
+     last full, so no incremental is made until a full succeeds.  The
+     full is retried after retry_blocks blocks, doubled per failure in a
+     row, at most the full interval. */
+  if( FD_LIKELY( !ctx->snapmk.incremental ) ) {
+    if( FD_LIKELY( success ) ) {
+      ctx->snapmk.base_slot   = bank->f.slot;
+      ctx->snapmk.fail_streak = 0UL;
+    } else {
+      ctx->snapmk.base_slot = ULONG_MAX;
+      ctx->snapmk.fail_streak++;
+      ulong interval = ctx->snapmk.full_interval_blocks;
+      if( FD_LIKELY( interval ) ) {
+        ulong shift = fd_ulong_min( ctx->snapmk.fail_streak-1UL, 63UL );
+        ulong delay = ctx->snapmk.retry_blocks>( interval>>shift ) ? interval : ctx->snapmk.retry_blocks<<shift;
+        ctx->snapmk.next_full_block_height = bank->f.block_height+fd_ulong_max( delay, 1UL );
+      }
+    }
   }
+  if( FD_UNLIKELY( !success ) ) ctx->metrics.snapshot_failed[ ctx->snapmk.incremental ? FD_METRICS_ENUM_SNAP_TYPE_V_INCREMENTAL_IDX : FD_METRICS_ENUM_SNAP_TYPE_V_FULL_IDX ]++;
 
   if( FD_LIKELY( success ) ) {
     if( FD_UNLIKELY( ctx->snapmk.incremental ) ) {
@@ -4227,6 +4249,12 @@ admin_snap_create( fd_replay_tile_t *  ctx,
 
   if( FD_UNLIKELY( ctx->snapmk.active ) ) {
     FD_LOG_WARNING(( "admin requested snapshot creation, but currently busy creating another snapshot. ignoring ..." ));
+    admin_respond( ctx, stem, FD_ADMINCTL_CMD_SNAP_CREATE, FD_SNAPSHOT_CREATE_RESULT_BUSY );
+    return;
+  }
+
+  if( FD_UNLIKELY( !fd_accdb_snapshot_idle( ctx->accdb ) ) ) {
+    FD_LOG_WARNING(( "admin requested snapshot creation, but the accounts database is still finishing the last snapshot. ignoring ..." ));
     admin_respond( ctx, stem, FD_ADMINCTL_CMD_SNAP_CREATE, FD_SNAPSHOT_CREATE_RESULT_BUSY );
     return;
   }
@@ -4820,6 +4848,8 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->snapmk.snap_finished_full            = 0UL;
   ctx->snapmk.snap_finished_incr            = 0UL;
   ctx->snapmk.snap_produced_incr_cnt        = 0UL;
+  ctx->snapmk.retry_blocks                  = 1000UL;
+  ctx->snapmk.fail_streak                   = 0UL;
   if( FD_UNLIKELY( !ctx->snapmk.supported ) ) {
     ctx->snapmk.full_interval_blocks        = 0UL;
     ctx->snapmk.incremental_interval_blocks = 0UL;

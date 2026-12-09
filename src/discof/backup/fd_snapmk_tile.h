@@ -29,6 +29,7 @@
 #define SNAPMK_STATE_SLEEP               17 /* sleep until FUTEX_WAKE */
 #define SNAPMK_STATE_STARTUP             18 /* waiting for system startup */
 #define SNAPMK_STATE_STARTUP_BURST       19 /* publish pre-existing snaps */
+#define SNAPMK_STATE_ABORT               20 /* snapshot aborted, stopping the pipeline */
 
 /* snapmk_out ABI
 
@@ -109,14 +110,14 @@ struct fd_snapmk_msg_started {
 
 typedef struct fd_snapmk_msg_started fd_snapmk_msg_started_t;
 
-/* fd_snapmk_msg_failed_t signals that snapshot production failed.
-   Currently, there is only one failure reason: too many accounts
-   changed since the full snapshot to fit in the incremental snap. */
+/* fd_snapmk_msg_failed_t signals that snapshot production failed to
+   start or was aborted, and the snapshot file was discarded.  reason is
+   one of FD_ACCDB_SNAP_FAIL_* (fd_accdb_shmem.h). */
 
 struct fd_snapmk_msg_failed {
   ulong slot;
   ulong base_slot; /* ULONG_MAX if full snapshot */
-  uint  reserved;
+  uint  reason;
 };
 
 typedef struct fd_snapmk_msg_failed fd_snapmk_msg_failed_t;

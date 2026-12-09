@@ -96,6 +96,20 @@ FD_STATIC_ASSERT( SNAPMK_STATE_FAIL==FD_METRICS_ENUM_SNAPMK_JOB_STATE_V_FAIL_IDX
 FD_STATIC_ASSERT( SNAPMK_STATE_SLEEP==FD_METRICS_ENUM_SNAPMK_JOB_STATE_V_SLEEP_IDX, metrics_state );
 FD_STATIC_ASSERT( SNAPMK_STATE_STARTUP==FD_METRICS_ENUM_SNAPMK_JOB_STATE_V_STARTUP_IDX, metrics_state );
 FD_STATIC_ASSERT( SNAPMK_STATE_STARTUP_BURST==FD_METRICS_ENUM_SNAPMK_JOB_STATE_V_STARTUP_BURST_IDX, metrics_state );
+FD_STATIC_ASSERT( SNAPMK_STATE_ABORT==FD_METRICS_ENUM_SNAPMK_JOB_STATE_V_ABORT_IDX, metrics_state );
+FD_STATIC_ASSERT( FD_ACCDB_SNAP_FAIL_CNT==FD_METRICS_ENUM_SNAPSHOT_ABORT_REASON_CNT, metrics_reason );
+
+/* SNAPMK_ABORT_* are the steps of SNAPMK_STATE_ABORT, in order.  Each
+   is skipped when there is nothing to undo: an abort before the snapzp
+   tiles started has no broadcast, one before snaprd woke has no frags
+   to discard, one before the file was recycled has no file. */
+
+#define SNAPMK_ABORT_BROADCAST 0 /* FD_BACKUP_ORIG_DONE to every snapzp */
+#define SNAPMK_ABORT_BARRIER   1 /* wait until every snapzp consumed it */
+#define SNAPMK_ABORT_RD        2 /* discard snaprd frags until its stream ends */
+#define SNAPMK_ABORT_FILE      3 /* truncate the snapshot file */
+#define SNAPMK_ABORT_ACK       4 /* ABORT -> ABORT_ACK */
+#define SNAPMK_ABORT_PUBLISH   5 /* FD_SNAPMK_MSG_FAILED, then sleep */
 
 #define RAW_BUF_SZ   (32UL<<20)
 #define COMP_BUF_SZ  ZSTD_COMPRESSBOUND( RAW_BUF_SZ )
@@ -204,6 +218,16 @@ struct fd_snapmk {
   int   incremental;
   ulong base_slot;
 
+  /* Snapshot keeps (fd_accdb.c): root_gen is the snapshot's generation.
+     zp_started is set once START went out to a snapzp, rd_active while
+     snaprd may still publish frags of this snapshot.  abort_step and
+     abort_reason drive SNAPMK_STATE_ABORT. */
+  uint  root_gen;
+  int   zp_started;
+  int   rd_active;
+  uint  abort_step;
+  ulong abort_reason;
+
   struct {
     fd_accdb_delta_t const * pool;
     uint const *             chain;
@@ -281,6 +305,7 @@ struct fd_snapmk {
     ulong      io_blocked_ticks;
     ulong      compress_ticks;
     fd_histf_t disk_write_hist[1];
+    ulong      snapshots_aborted[ FD_ACCDB_SNAP_FAIL_CNT ];
   } metrics;
 };
 
@@ -617,7 +642,10 @@ zip_flush( fd_snapmk_t *     ctx,
     ctx->raw_buf.pos  = 0UL;
   }
 
-  /* Write compressed bytes to file */
+  /* Write compressed bytes to file.  A blocking write inside an epoch
+     section would hold the accdb tile's root passes. */
+  FD_DCHECK_CRIT( !ctx->acc_cache->idx.epoch_slot || FD_VOLATILE_CONST( *ctx->acc_cache->idx.epoch_slot )==ULONG_MAX,
+                  "snapshot write inside an accdb epoch section" );
   ulong comp_wr_;
   ulong comp_sz = ctx->comp_buf.pos;
   t0 = fd_tickcount();
@@ -833,8 +861,10 @@ snapmk_done_rename( fd_snapmk_t * ctx ) {
   ctx->state = SNAPMK_STATE_DONE;
 }
 
-/* snapshot_sync_advance requests replay to advance the snapshot sync
-   state machine. */
+/* snapshot_sync_transition and snapshot_sync_request drive the accdb
+   snapshot sync word (fd_accdb_shmem.h).  Both wait for the accdb tile,
+   which never waits for snapmk.  The transitions out of RUNNING are
+   CAS (snapshot_commit, snapmk_abort). */
 
 static void
 snapshot_sync_transition( fd_snapmk_t * ctx,
@@ -845,6 +875,39 @@ snapshot_sync_transition( fd_snapmk_t * ctx,
   fd_accdb_snapshot_sync_advance( ctx->accdb_snapshot_sync, state_req );
   if( FD_UNLIKELY( ctx->accdb_sleep ) ) fd_sleep_ring( ctx->accdb_sleep, ctx->accdb_tile_id );
   while( FD_UNLIKELY( fd_accdb_snapshot_sync_state( ctx->accdb_snapshot_sync )!=state_to ) ) FD_YIELD();
+}
+
+static void broadcast_prepare( fd_snapmk_t * ctx );
+
+static void
+accdb_ring( fd_snapmk_t * ctx ) {
+  if( FD_UNLIKELY( ctx->accdb_sleep ) ) fd_sleep_ring( ctx->accdb_sleep, ctx->accdb_tile_id );
+}
+
+/* snapmk_abort_enter starts SNAPMK_STATE_ABORT for a snapshot whose
+   sync word is ABORT (the reason is in the word). */
+
+static void
+snapmk_abort_enter( fd_snapmk_t * ctx ) {
+  FD_TEST( fd_accdb_snapshot_sync_state( ctx->accdb_snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_ABORT );
+  ctx->abort_reason = fd_accdb_snapshot_sync_reason( ctx->accdb_snapshot_sync );
+  ctx->abort_step   = ctx->zp_started ? SNAPMK_ABORT_BROADCAST : SNAPMK_ABORT_RD;
+  if( ctx->zp_started ) broadcast_prepare( ctx );
+  FD_LOG_WARNING(( "aborting %s snapshot at slot %lu (reason %lu, state %u)",
+                   ctx->incremental ? "incremental" : "full", ctx->bank->f.slot, ctx->abort_reason, ctx->state ));
+  ctx->state = SNAPMK_STATE_ABORT;
+}
+
+/* snapmk_abort aborts the running snapshot for one of snapmk's own
+   reasons.  When the accdb tile aborted first, its reason stands. */
+
+static void
+snapmk_abort( fd_snapmk_t * ctx,
+              ulong         reason ) {
+  fd_accdb_snapshot_sync_cas( ctx->accdb_snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_RUNNING,
+                              FD_ACCDB_SNAPSHOT_SYNC_WORD( FD_ACCDB_SNAPSHOT_SYNC_ABORT, reason ) );
+  accdb_ring( ctx );
+  snapmk_abort_enter( ctx );
 }
 
 static ulong
@@ -1070,6 +1133,13 @@ check_credit( fd_snapmk_t *       ctx,
     clean_overruns( ctx );
   }
 
+  /* The accdb tile aborts a running snapshot without waiting (a keep
+     past its budget).  Every production state stops here. */
+  if( FD_UNLIKELY( ctx->state>=SNAPMK_STATE_START && ctx->state<=SNAPMK_STATE_EOF_MARKER &&
+                   fd_accdb_snapshot_sync_state( ctx->accdb_snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_ABORT ) ) {
+    snapmk_abort_enter( ctx );
+  }
+
   if( FD_LIKELY( ctx->state!=SNAPMK_STATE_IDLE &&
                  ctx->state!=SNAPMK_STATE_SLEEP ) ) {
     zp_sync_cr_avail( ctx, stem );
@@ -1098,6 +1168,11 @@ check_credit( fd_snapmk_t *       ctx,
       return;
     }
     *is_backpressured = 0; /* undo stem backpressure */
+    break;
+
+  /* the abort steps check their own credits */
+  case SNAPMK_STATE_ABORT:
+    *is_backpressured = 0;
     break;
 
   /* these states broadcast */
@@ -1378,6 +1453,80 @@ snapshot_event_init( fd_snapmk_t const *          ctx,
   ev->zstd_strategy    = snapshot_zstd_strategy( zstd_params.strategy );
 }
 
+/* snapmk_publish_failed tells replay the snapshot failed, with its
+   reason, and goes to sleep. */
+
+static void
+snapmk_publish_failed( fd_snapmk_t *       ctx,
+                       fd_stem_context_t * stem ) {
+  snapmk_msg_alloc( ctx )->failed = (fd_snapmk_msg_failed_t) {
+    .slot      = ctx->bank->f.slot,
+    .base_slot = ctx->base_slot,
+    .reason    = (uint)ctx->abort_reason
+  };
+  snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_FAILED );
+  ctx->metrics.snapshots_aborted[ ctx->abort_reason ]++;
+  ctx->snap_idx = UINT_MAX;
+  ctx->snap_fd  = -1;
+  ctx->state    = SNAPMK_STATE_SLEEP;
+}
+
+/* snapmk_abort_step does one step of SNAPMK_STATE_ABORT.  The accdb
+   tile already released (or is releasing) the snapshot's keeps; this
+   stops snapmk's workers before the next snapshot may start. */
+
+static void
+snapmk_abort_step( fd_snapmk_t *       ctx,
+                   fd_stem_context_t * stem,
+                   int *               charge_busy ) {
+  switch( ctx->abort_step ) {
+  case SNAPMK_ABORT_BROADCAST: {
+    ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_DONE, 0, 1, 0 );
+    if( broadcast( ctx, stem, ctl, charge_busy ) ) ctx->abort_step = SNAPMK_ABORT_BARRIER;
+    break;
+  }
+  case SNAPMK_ABORT_BARRIER:
+    for( ulong i=0UL; i<ctx->zp_cnt; i++ ) {
+      if( FD_UNLIKELY( fd_seq_lt( fd_fseq_query( ctx->zp_cons_fseq[ i ] ), ctx->zp_barrier[ i ] ) ) ) return;
+    }
+    ctx->abort_step = SNAPMK_ABORT_RD;
+    break;
+  case SNAPMK_ABORT_RD:
+    /* returnable_frag discards snaprd frags until its stream ends; the
+       snapzp tiles no longer read the frags they were sent */
+    if( FD_LIKELY( !ctx->rd_active ) ) ctx->abort_step = SNAPMK_ABORT_FILE;
+    break;
+  case SNAPMK_ABORT_FILE:
+    /* every snapzp is past the barrier: no pwrite to this inode left */
+    if( FD_LIKELY( ctx->snap_fd>=0 ) ) {
+      if( FD_UNLIKELY( ftruncate( ctx->snap_fd, 0L ) ) ) {
+        FD_LOG_ERR(( "ftruncate(%s) failed: %i-%s", ctx->pool[ ctx->snap_idx ].name, errno, fd_io_strerror( errno ) ));
+      }
+      if( FD_UNLIKELY( lseek( ctx->snap_fd, 0L, SEEK_SET )<0L ) ) {
+        FD_LOG_ERR(( "lseek(%s) failed: %i-%s", ctx->pool[ ctx->snap_idx ].name, errno, fd_io_strerror( errno ) ));
+      }
+      ctx->pool_sz[ ctx->snap_idx ] = 0UL;
+      atomic_store_explicit( ctx->file_off_p, 0UL, memory_order_relaxed );
+    }
+    ctx->abort_step = SNAPMK_ABORT_ACK;
+    break;
+  case SNAPMK_ABORT_ACK: {
+    ulong w = FD_ACCDB_SNAPSHOT_SYNC_WORD( FD_ACCDB_SNAPSHOT_SYNC_ABORT, ctx->abort_reason );
+    FD_TEST( fd_accdb_snapshot_sync_cas( ctx->accdb_snapshot_sync, w, FD_ACCDB_SNAPSHOT_SYNC_WORD( FD_ACCDB_SNAPSHOT_SYNC_ABORT_ACK, ctx->abort_reason ) ) );
+    accdb_ring( ctx );
+    ctx->abort_step = SNAPMK_ABORT_PUBLISH;
+    break;
+  }
+  case SNAPMK_ABORT_PUBLISH:
+    if( FD_UNLIKELY( !stem->cr_avail[ ctx->out.out_idx ] ) ) break;
+    ctx->end_time = fd_log_wallclock();
+    snapmk_publish_failed( ctx, stem );
+    break;
+  default:
+    FD_LOG_CRIT(( "invalid abort step %u", ctx->abort_step ));
+  }
+}
+
 /* after_credit runs every run loop iteration, provided that all out
    links have at least STEM_BURST credit available, or check_credit
    passed. */
@@ -1418,6 +1567,7 @@ after_credit( fd_snapmk_t *       ctx,
       frag->fork_id  = ctx->bank->accdb_fork_id.val;
       ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_START, 0, 0, 0 );
       zp_publish( ctx, stem, i, 0UL, chunk, sizeof(fd_backup_start_msg_t), ctl, 0UL, 0UL );
+      ctx->zp_started        = 1;
       ctx->zp_flush_pending &= ~fd_ulong_mask_bit( (int)i );
       ctx->zp_ready         &= ~fd_ulong_mask_bit( (int)i );
       *charge_busy = 1;
@@ -1463,7 +1613,8 @@ after_credit( fd_snapmk_t *       ctx,
     clean_overruns( ctx );
     /* done snapshotting accdb cache;
        now instruct snaprd tile to start reading accdb disk data */
-    ctx->state = SNAPMK_STATE_ACCDB_DISK;
+    ctx->state     = SNAPMK_STATE_ACCDB_DISK;
+    ctx->rd_active = 1;
     atomic_fetch_add_explicit( ctx->rd_ctl, 1UL, memory_order_release );
     break;
   case SNAPMK_STATE_ACCDB_DISK:
@@ -1516,8 +1667,16 @@ after_credit( fd_snapmk_t *       ctx,
   case SNAPMK_STATE_EOF_MARKER:
     /* all data written to snapshot, file not yet structurally clean;
        now write end-of-snapshot marker */
+    /* The commit point: the CAS that makes this snapshot complete.  The
+       accdb tile releases no kept version before it, and aborts no
+       snapshot after it.  Lost, the accdb tile aborted first. */
     *charge_busy = 1;
-    snapmk_eof_marker ( ctx );
+    snapmk_eof_marker( ctx );
+    if( FD_UNLIKELY( !fd_accdb_snapshot_sync_cas( ctx->accdb_snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE ) ) ) {
+      snapmk_abort_enter( ctx );
+      break;
+    }
+    accdb_ring( ctx );
     snapmk_done_rename( ctx );
     broadcast_prepare ( ctx );
     ctx->state = SNAPMK_STATE_DONE;
@@ -1527,7 +1686,6 @@ after_credit( fd_snapmk_t *       ctx,
        tiles, and notify accdb/replay to resume */
     ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_DONE, 0, 1, 0 );
     if( broadcast( ctx, stem, ctl, charge_busy ) ) {
-      snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
       fd_snapmk_msg_created_t * msg = &snapmk_msg_alloc( ctx )->created;
       *msg = (fd_snapmk_msg_created_t) {
         .slot      = ctx->bank->f.slot,
@@ -1586,19 +1744,20 @@ after_credit( fd_snapmk_t *       ctx,
     break;
   }
   case SNAPMK_STATE_FAIL: {
-    fd_event_snapshot_created_t ev[1];
-    snapshot_event_init( ctx, FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS, ev );
-    snapmk_msg_alloc( ctx )->failed = (fd_snapmk_msg_failed_t) {
-      .slot      = ctx->bank->f.slot,
-      .base_slot = ctx->base_slot
-    };
-    snapmk_msg_publish( ctx, stem, FD_SNAPMK_MSG_FAILED );
-    fd_event_report_snapshot_created( ev );
-    ctx->snap_idx = UINT_MAX;
-    ctx->state    = SNAPMK_STATE_SLEEP;
+    /* the event has a result only for a delta that ran out of space */
+    if( ctx->abort_reason==FD_ACCDB_SNAP_FAIL_DELTA_FULL ) {
+      fd_event_snapshot_created_t ev[1];
+      snapshot_event_init( ctx, FD_EVENT_SNAPSHOT_CREATED_RESULT_TOO_MANY_INCREMENTAL_ACCOUNTS, ev );
+      fd_event_report_snapshot_created( ev );
+    }
+    snapmk_publish_failed( ctx, stem );
     *charge_busy  = 1;
     break;
   }
+  case SNAPMK_STATE_ABORT:
+    *charge_busy = 1;
+    snapmk_abort_step( ctx, stem, charge_busy );
+    break;
   case SNAPMK_STATE_STARTUP: /* wait for startup */
     if( FD_UNLIKELY( fd_startup_gate_idle( ctx->startup_gate ) ) ) {
       ctx->state = SNAPMK_STATE_STARTUP_BURST;
@@ -1767,9 +1926,19 @@ snap_start( fd_snapmk_t *                  ctx,
   /* wait for accdb to disable compaction */
   ulong sync_req = incremental ? FD_ACCDB_SNAPSHOT_SYNC_START_INCR
                                : FD_ACCDB_SNAPSHOT_SYNC_START_FULL;
+  ctx->zp_started = 0;
+  ctx->rd_active  = 0;
+  ctx->snap_idx   = UINT_MAX;
+  ctx->snap_fd    = -1;
   ulong sync_ack = snapshot_sync_request( ctx, FD_ACCDB_SNAPSHOT_SYNC_IDLE, sync_req );
   if( FD_UNLIKELY( sync_ack==FD_ACCDB_SNAPSHOT_SYNC_FAIL ) ) {
-    FD_LOG_WARNING(( "cannot create incremental snapshot, too many accounts changed (increase [snapshots.max_incremental_snapshot_accounts])" ));
+    ctx->abort_reason = fd_accdb_snapshot_sync_reason( ctx->accdb_snapshot_sync );
+    if( ctx->abort_reason==FD_ACCDB_SNAP_FAIL_DELTA_FULL ) {
+      FD_LOG_WARNING(( "cannot create incremental snapshot, too many accounts changed (increase [snapshots.max_incremental_snapshot_accounts])" ));
+    } else {
+      FD_LOG_WARNING(( "cannot create %s snapshot at slot %lu: the accounts database refused it (reason %lu)",
+                       incremental ? "incremental" : "full", bank->f.slot, ctx->abort_reason ));
+    }
     snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_FAIL, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
     ctx->end_time = fd_log_wallclock();
     ctx->state = SNAPMK_STATE_FAIL;
@@ -1777,6 +1946,15 @@ snap_start( fd_snapmk_t *                  ctx,
   }
   if( FD_UNLIKELY( sync_ack!=FD_ACCDB_SNAPSHOT_SYNC_RUNNING ) ) {
     FD_LOG_CRIT(( "unexpected accdb snapshot sync state %lu", sync_ack ));
+  }
+
+  /* The accdb tile keeps the versions of the root it applied when it
+     acked, which is this bank's while replay holds the bank. */
+  ctx->root_gen = FD_VOLATILE_CONST( ctx->accdb_shmem->snap_gen );
+  if( FD_UNLIKELY( ctx->root_gen!=(uint)root_generation ) ) {
+    FD_LOG_WARNING(( "snapshot generation %u does not match bank generation %lu", ctx->root_gen, root_generation ));
+    snapmk_abort( ctx, FD_ACCDB_SNAP_FAIL_GEN_MISMATCH );
+    return 1;
   }
 
   /* user might have changed available snapshots */
@@ -1794,10 +1972,6 @@ snap_start( fd_snapmk_t *                  ctx,
   }
 
   uint snap_idx = snap_pool_acquire( ctx, stem );
-  if( FD_UNLIKELY( snap_idx==UINT_MAX ) ) {
-    snapshot_sync_transition( ctx, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE, FD_ACCDB_SNAPSHOT_SYNC_IDLE );
-    return 0; /* not ready */
-  }
   ctx->snap_idx = snap_idx;
   ctx->snap_fd  = FD_SNAP_FD( ctx->snap_idx );
 
@@ -1978,6 +2152,7 @@ snaprd_frag( fd_snapmk_t *       ctx,
                         parse->src_off, parse->meta_sz, parse->acc_active,
                         parse->acc_off, parse->acc_sz, parse->pub_pending ));
         }
+        ctx->rd_active    = 0;
         ctx->disk_out_idx = -1;
         barrier_install( ctx, stem );
         broadcast_prepare( ctx );
@@ -2013,6 +2188,23 @@ snaprd_frag( fd_snapmk_t *       ctx,
   }
 }
 
+/* snaprd_frag_discard consumes a snaprd frag of an aborted snapshot,
+   once the snapzp tiles no longer read snaprd's buffers, and notes the
+   end of snaprd's stream. */
+
+static int
+snaprd_frag_discard( fd_snapmk_t * ctx,
+                     ulong         seq,
+                     ulong         ctl ) {
+  if( FD_UNLIKELY( ctx->abort_step<SNAPMK_ABORT_RD ) ) return 1;
+  ulong orig = fd_frag_meta_ctl_orig( ctl );
+  if( orig==FD_BACKUP_ORIG_DISK_END || ( orig==FD_BACKUP_ORIG_DISK_FRAG && fd_frag_meta_ctl_eom( ctl ) ) ) ctx->rd_active = 0;
+  ctx->rd_seq       = fd_seq_inc( seq, 1UL );
+  ctx->rd_seq_cache = ctx->rd_seq;
+  atomic_store_explicit( ctx->rd_fseq, ctx->rd_seq, memory_order_release );
+  return 0;
+}
+
 /* returnable_frag is called for every input frag. */
 
 static int
@@ -2043,7 +2235,15 @@ returnable_frag( fd_snapmk_t *       ctx,
     ctx->replay_in_seq_cons = fd_seq_inc( seq, 1UL );
     return 0;
   case IN_KIND_SNAPRD:
-    return snaprd_frag( ctx, stem, seq, sig, chunk, ctl, tspub );
+    if( FD_UNLIKELY( ctx->state==SNAPMK_STATE_ABORT ) ) return snaprd_frag_discard( ctx, seq, ctl );
+    switch( fd_frag_meta_ctl_orig( ctl ) ) {
+    case FD_BACKUP_ORIG_DISK_END:
+      /* snaprd saw the snapshot aborted first, wait for check_credit to
+         see it too */
+      return 1;
+    default:
+      return snaprd_frag( ctx, stem, seq, sig, chunk, ctl, tspub );
+    }
   default:
     FD_LOG_CRIT(( "unexpected msg from link %lu with sig %lu", in_idx, sig ));
   }
@@ -2077,6 +2277,7 @@ metrics_write( fd_snapmk_t * ctx ) {
   FD_MCNT_SET  ( SNAPMK, IO_BLOCKED_DURATION_NANOS,      ctx->metrics.io_blocked_ticks );
   FD_MHIST_COPY( SNAPMK, DISK_WRITE_DURATION_NANOS,      ctx->metrics.disk_write_hist  );
   FD_MCNT_SET  ( SNAPMK, COMPRESS_DURATION_NANOS,        ctx->metrics.compress_ticks   );
+  FD_MCNT_ENUM_COPY( SNAPMK, SNAPSHOT_ABORTED,           ctx->metrics.snapshots_aborted );
   FD_MGAUGE_SET    ( SNAPMK, DISK_ALLOCATED_BYTES,           disk_alloc_bytes                                               );
 
   FD_MGAUGE_SET    ( SNAPMK, INCREMENTAL_ACCOUNT_USED,       __atomic_load_n( &ctx->accdb_shmem->delta.head, __ATOMIC_RELAXED ) );
@@ -2196,6 +2397,7 @@ max_event_sz( fd_topo_tile_t const * tile FD_PARAM_UNUSED ) {
   return sizeof(fd_event_snapshot_created_t);
 }
 
+#ifndef FD_TILE_TEST
 fd_topo_run_tile_t fd_tile_snapmk = {
   .name                     = "snapmk",
   .populate_allowed_fds     = populate_allowed_fds,
@@ -2208,3 +2410,4 @@ fd_topo_run_tile_t fd_tile_snapmk = {
   .max_event_sz             = max_event_sz,
   .allow_renameat           = 1
 };
+#endif

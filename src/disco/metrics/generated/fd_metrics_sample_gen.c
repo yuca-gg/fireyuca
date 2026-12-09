@@ -54,7 +54,7 @@ static uint const state_gui_state[ 3 ] = { 1, 2, 3 };
 static uint const state_event_state[ 3 ] = { 1, 2, 3 };
 static uint const state_event_conn_state[ 4 ] = { 1, 2, 3, 4 };
 static uint const state_snapmk_state[ 3 ] = { 1, 2, 3 };
-static uint const state_snapmk_job_state[ 20 ] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
+static uint const state_snapmk_job_state[ 21 ] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21 };
 static uint const state_snapzp_state[ 3 ] = { 1, 2, 3 };
 static uint const state_snaprd_state[ 3 ] = { 1, 2, 3 };
 static uint const state_snapsv_state[ 3 ] = { 1, 2, 3 };
@@ -1698,7 +1698,7 @@ static fd_metrics_sample_field_t const fields_accdb[ 150 ] = {
   { FD_METRICS_COUNTER_ACCDB_COMPACTION_HELD_BY_SNAPSHOT_OFF, 58U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
 };
 
-static fd_metrics_sample_field_t const fields_replay[ 307 ] = {
+static fd_metrics_sample_field_t const fields_replay[ 311 ] = {
   { FD_METRICS_GAUGE_TILE_PID_OFF, 8U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_TID_OFF, 9U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_LAST_CPU_INDEX_OFF, 10U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -1918,6 +1918,10 @@ static fd_metrics_sample_field_t const fields_replay[ 307 ] = {
   { FD_METRICS_COUNTER_REPLAY_FEC_PARENT_MISSING_DROPPED_OFF, 97U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_REPLAY_FEC_ROOTED_PAST_SKIPPED_OFF, 117U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_REPLAY_ROOT_ADVANCE_DEFERRED_OFF, 98U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_COUNTER_REPLAY_SNAPSHOT_FAILED_OFF, 164U, FD_METRICS_SAMPLE_OPEN, NULL, 0UL },
+  { FD_METRICS_COUNTER_REPLAY_SNAPSHOT_FAILED_FULL_OFF, 1U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_COUNTER_REPLAY_SNAPSHOT_FAILED_INCREMENTAL_OFF, 2U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { 0, 0U, FD_METRICS_SAMPLE_CLOSE, NULL, 0UL },
   { FD_METRICS_COUNTER_REPLAY_LEADER_WINDOW_ALREADY_PRODUCED_OFF, 118U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_REPLAY_LEADER_WINDOW_SUPERSEDED_OFF, 119U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_REPLAY_PROGCACHE_ROOTED_OFF, 99U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -4420,7 +4424,7 @@ static fd_metrics_sample_field_t const fields_event[ 54 ] = {
   { FD_METRICS_COUNTER_EVENT_CREDIT_STALLED_OFF, 40U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
 };
 
-static fd_metrics_sample_field_t const fields_snapmk[ 85 ] = {
+static fd_metrics_sample_field_t const fields_snapmk[ 94 ] = {
   { FD_METRICS_GAUGE_TILE_PID_OFF, 8U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_TID_OFF, 9U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_LAST_CPU_INDEX_OFF, 10U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -4459,7 +4463,7 @@ static fd_metrics_sample_field_t const fields_snapmk[ 85 ] = {
   { FD_METRICS_COUNTER_TILE_DEVICE_IRQ_OFF, 22U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_TILE_TLB_SHOOTDOWN_OFF, 23U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_TILE_TIMER_IRQ_OFF, 24U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
-  { FD_METRICS_GAUGE_SNAPMK_JOB_STATE_OFF, 25U, FD_METRICS_SAMPLE_STATE, state_snapmk_job_state, 20UL },
+  { FD_METRICS_GAUGE_SNAPMK_JOB_STATE_OFF, 25U, FD_METRICS_SAMPLE_STATE, state_snapmk_job_state, 21UL },
   { FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_STARTED_OFF, 26U, FD_METRICS_SAMPLE_OPEN, NULL, 0UL },
   { FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_STARTED_FULL_OFF, 1U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_STARTED_INCREMENTAL_OFF, 2U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -4506,6 +4510,15 @@ static fd_metrics_sample_field_t const fields_snapmk[ 85 ] = {
   { FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_USED_OFF, 38U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_CAPACITY_OFF, 39U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_SNAPMK_DISK_ALLOCATED_BYTES_OFF, 40U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_OFF, 42U, FD_METRICS_SAMPLE_OPEN, NULL, 0UL },
+  { FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_NONE_OFF, 1U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_DELTA_FULL_OFF, 2U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_KEEP_ACCOUNTS_OFF, 3U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_KEEP_BYTES_OFF, 4U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_INDEX_FULL_OFF, 5U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_GEN_MISMATCH_OFF, 6U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_PRODUCER_OFF, 7U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
+  { 0, 0U, FD_METRICS_SAMPLE_CLOSE, NULL, 0UL },
 };
 
 static fd_metrics_sample_field_t const fields_snapzp[ 63 ] = {
@@ -4774,7 +4787,7 @@ fd_metrics_sample_schema_t const fd_metrics_sample_tiles[] = {
   { "execle", 31U, fields_execle, 247UL, 2599UL },
   { "shred", 32U, fields_shred, 177UL, 1962UL },
   { "accdb", 33U, fields_accdb, 150UL, 1553UL },
-  { "replay", 34U, fields_replay, 307UL, 3296UL },
+  { "replay", 34U, fields_replay, 311UL, 3325UL },
   { "rotor", 35U, fields_rotor, 158UL, 1769UL },
   { "rserve", 36U, fields_rserve, 145UL, 1593UL },
   { "gossip", 37U, fields_gossip, 184UL, 1952UL },
@@ -4797,7 +4810,7 @@ fd_metrics_sample_schema_t const fd_metrics_sample_tiles[] = {
   { "votor", 54U, fields_votor, 357UL, 3719UL },
   { "gui", 55U, fields_gui, 298UL, 3184UL },
   { "event", 56U, fields_event, 54UL, 699UL },
-  { "snapmk", 57U, fields_snapmk, 85UL, 963UL },
+  { "snapmk", 57U, fields_snapmk, 94UL, 1047UL },
   { "snapzp", 58U, fields_snapzp, 63UL, 780UL },
   { "snaprd", 59U, fields_snaprd, 61UL, 756UL },
   { "snapsv", 60U, fields_snapsv, 66UL, 797UL },

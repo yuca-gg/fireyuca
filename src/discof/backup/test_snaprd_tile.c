@@ -42,6 +42,8 @@ image_check( uchar const * buf,
 
 static ulong read_cnt;
 static ulong read_bytes;
+static ulong abort_at_read = ULONG_MAX; /* read_cnt at which test_pread aborts the snapshot */
+static ulong * sync_word;
 
 static long
 test_pread( int    fd,
@@ -56,6 +58,7 @@ test_pread( int    fd,
   FD_TEST( ((ulong)off % PART_FULL_SZ)+len<=PART_FULL_SZ );
   len = fd_ulong_min( len, READ_MAX );
   image_fill( buf, (ulong)off, len );
+  if( read_cnt==abort_at_read ) *sync_word = FD_ACCDB_SNAPSHOT_SYNC_WORD( FD_ACCDB_SNAPSHOT_SYNC_ABORT, FD_ACCDB_SNAP_FAIL_KEEP_BYTES );
   read_cnt++;
   read_bytes += len;
   return (long)len;
@@ -93,6 +96,7 @@ setup( void ) {
                           32UL<<20, 2UL, 0, 42UL, 1UL, 0UL ) );
   FD_TEST( shmem );
   shmem->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
+  sync_word = &shmem->snapshot_sync;
 
   ctx->accdb           = shmem;
   ctx->accdb_direct_fd = DIRECT_FD;
@@ -206,6 +210,37 @@ main( int     argc,
   ulong read_cnt0 = read_cnt;
   FD_TEST( run_read()==1UL );
   FD_TEST( read_cnt==read_cnt0 );
+
+  /* aborted mid-read: the frag whose read ended after the abort is not
+     published, the stream ends with DISK_END(sig 1) and no data */
+  part_set( 0UL, 3UL*MTU );
+  ctx->part_cnt = 1UL;
+  ctx->state    = SNAPRD_STATE_READ;
+  ctx->part_idx = 0UL;
+  next_partition( ctx );
+  ulong seq0 = seqs[0];
+  abort_at_read = read_cnt+5UL; /* in the second frag's reads */
+  for( ulong k=0UL; k<3UL; k++ ) {
+    cr_avail[0] = 1UL;
+    int poll_in = 1, busy = 0;
+    after_credit( ctx, stem, &poll_in, &busy );
+  }
+  FD_TEST( seqs[0]==seq0+2UL );
+  fd_frag_meta_t const * m0 = mcache + fd_mcache_line_idx( seq0, DEPTH );
+  fd_frag_meta_t const * m1 = mcache + fd_mcache_line_idx( seq0+1UL, DEPTH );
+  FD_TEST( fd_frag_meta_ctl_orig( m0->ctl )==FD_BACKUP_ORIG_DISK_FRAG && m0->tspub==MTU );
+  FD_TEST( fd_frag_meta_ctl_orig( m1->ctl )==FD_BACKUP_ORIG_DISK_END && m1->sig==1UL && !m1->sz );
+  FD_TEST( ctx->state==SNAPRD_STATE_IDLE );
+
+  /* aborted before the capture: no read at all */
+  *sync_word = FD_ACCDB_SNAPSHOT_SYNC_WORD( FD_ACCDB_SNAPSHOT_SYNC_ABORT, FD_ACCDB_SNAP_FAIL_KEEP_BYTES );
+  ctx->state = SNAPRD_STATE_CAPTURE;
+  ulong reads = read_cnt;
+  cr_avail[0] = 1UL;
+  int poll_in = 1, busy = 0;
+  after_credit( ctx, stem, &poll_in, &busy );
+  FD_TEST( read_cnt==reads && ctx->state==SNAPRD_STATE_IDLE );
+  FD_TEST( fd_frag_meta_ctl_orig( mcache[ fd_mcache_line_idx( seqs[0]-1UL, DEPTH ) ].ctl )==FD_BACKUP_ORIG_DISK_END );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

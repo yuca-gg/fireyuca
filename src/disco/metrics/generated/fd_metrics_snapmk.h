@@ -33,11 +33,19 @@ enum {
   FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_USED_OFF,
   FD_METRICS_GAUGE_SNAPMK_INCREMENTAL_ACCOUNT_CAPACITY_OFF,
   FD_METRICS_GAUGE_SNAPMK_DISK_ALLOCATED_BYTES_OFF,
+  FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_OFF,
+  FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_NONE_OFF = FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_OFF,
+  FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_DELTA_FULL_OFF,
+  FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_KEEP_ACCOUNTS_OFF,
+  FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_KEEP_BYTES_OFF,
+  FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_INDEX_FULL_OFF,
+  FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_GEN_MISMATCH_OFF,
+  FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_PRODUCER_OFF,
 };
 
 #define FD_METRICS_GAUGE_SNAPMK_JOB_STATE_NAME "snapmk_job_state"
 #define FD_METRICS_GAUGE_SNAPMK_JOB_STATE_TYPE (FD_METRICS_TYPE_GAUGE)
-#define FD_METRICS_GAUGE_SNAPMK_JOB_STATE_DESC "Snapshot creation job state: 0=idle (Idle, waiting for a job), 1=start (Starting), 2=tar_headers (Writing tar headers), 3=manifest (Writing manifest), 4=accdb_cache (Writing cached accounts), 5=accdb_cache_flush (Flushing cached accounts), 6=accdb_cache_finish (Waiting for cached account flush), 7=accdb_disk (Writing on-disk accounts), 8=accdb_disk_flush (Flushing on-disk accounts), 9=accdb_disk_finish (Waiting for on-disk account flush), 10=accdb_delta (Writing incremental accounts), 11=accdb_delta_flush (Flushing incremental accounts), 12=accdb_delta_finish (Waiting for incremental account flush), 13=status_cache (Writing status cache), 14=eof_marker (Writing tar EOF marker), 15=done (Done, notifying replay), 16=fail (Failed, cleaning up), 17=sleep (Sleeping), 18=startup (Waiting for startup), 19=startup_burst (Publishing pre-existing snapshots)"
+#define FD_METRICS_GAUGE_SNAPMK_JOB_STATE_DESC "Snapshot creation job state: 0=idle (Idle, waiting for a job), 1=start (Starting), 2=tar_headers (Writing tar headers), 3=manifest (Writing manifest), 4=accdb_cache (Writing cached accounts), 5=accdb_cache_flush (Flushing cached accounts), 6=accdb_cache_finish (Waiting for cached account flush), 7=accdb_disk (Writing on-disk accounts), 8=accdb_disk_flush (Flushing on-disk accounts), 9=accdb_disk_finish (Waiting for on-disk account flush), 10=accdb_delta (Writing incremental accounts), 11=accdb_delta_flush (Flushing incremental accounts), 12=accdb_delta_finish (Waiting for incremental account flush), 13=status_cache (Writing status cache), 14=eof_marker (Writing tar EOF marker), 15=done (Done, notifying replay), 16=fail (Failed, cleaning up), 17=sleep (Sleeping), 18=startup (Waiting for startup), 19=startup_burst (Publishing pre-existing snapshots), 20=abort (Aborted, stopping the pipeline)"
 #define FD_METRICS_GAUGE_SNAPMK_JOB_STATE_CVT  (FD_METRICS_CONVERTER_NONE)
 
 #define FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_STARTED_NAME "snapmk_snapshot_started"
@@ -125,7 +133,13 @@ enum {
 #define FD_METRICS_GAUGE_SNAPMK_DISK_ALLOCATED_BYTES_DESC "Logical bytes allocated across managed snapshot files, including partial and retained files"
 #define FD_METRICS_GAUGE_SNAPMK_DISK_ALLOCATED_BYTES_CVT  (FD_METRICS_CONVERTER_NONE)
 
-#define FD_METRICS_SNAPMK_TOTAL (21UL)
+#define FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_NAME "snapmk_snapshot_aborted"
+#define FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_TYPE (FD_METRICS_TYPE_COUNTER)
+#define FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_DESC "Snapshot creation jobs that failed to start or were aborted, file discarded, by reason"
+#define FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_CVT  (FD_METRICS_CONVERTER_NONE)
+#define FD_METRICS_COUNTER_SNAPMK_SNAPSHOT_ABORTED_CNT  (7UL)
+
+#define FD_METRICS_SNAPMK_TOTAL (28UL)
 extern const fd_metrics_meta_t FD_METRICS_SNAPMK[FD_METRICS_SNAPMK_TOTAL];
 
 #endif /* HEADER_fd_src_disco_metrics_generated_fd_metrics_snapmk_h */

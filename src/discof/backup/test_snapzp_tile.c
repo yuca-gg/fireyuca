@@ -16,6 +16,7 @@ static ulong volatile    file_off;
 static ulong volatile    appendvec_slot_ticket;
 static int               snap_fd;
 static uchar             zst_mem[ 2 ][ 2UL<<20 ] __attribute__((aligned(32)));
+static ulong             sync_word = FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
 
 static fd_snapzp_t *
 tile_new( ulong kind_id ) {
@@ -37,6 +38,7 @@ tile_new( ulong kind_id ) {
   ctx->file_off    = &file_off;
   ctx->appendvec_slot_ticket = &appendvec_slot_ticket;
   ctx->snap_fd_cnt = 1UL;
+  ctx->snapshot_sync = &sync_word;
   return ctx;
 }
 
@@ -83,6 +85,35 @@ check_names( ulong               snapshot_slot,
   for( ulong i=0UL; i<2UL; i++ ) FD_TEST( 0==munmap( tile[ i ], fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ) ) );
 }
 
+/* An aborted snapshot: account jobs and flushes are dropped, and the
+   wait for a torn cache read's writeback ends (a released version is
+   DEAD, never clean). */
+
+static void
+check_abort( void ) {
+  fd_snapzp_t * zp = tile_new( 0UL );
+  static fd_accdb_accmeta_t pool[ 1 ] __attribute__((aligned(64)));
+  static ulong epoch = 1UL, epoch_slot = ULONG_MAX;
+  static fd_backup_overrun_t overrun[ 1 ];
+  pool[ 0 ].offset_fork = FD_ACCDB_OFF_DIRTY( 3U );
+  zp->acc_cache->idx = (fd_backup_accidx_t){ .acc_pool = pool, .max_accounts = 1UL, .epoch = &epoch, .epoch_slot = &epoch_slot };
+  zp->overrun = overrun;
+  zp->snap_fd = snap_fd;
+
+  sync_word = FD_ACCDB_SNAPSHOT_SYNC_WORD( FD_ACCDB_SNAPSHOT_SYNC_ABORT, FD_ACCDB_SNAP_FAIL_KEEP_BYTES );
+  accmeta_await_evict( zp, 0U );
+  FD_TEST( !zp->metrics.cache_read_torn );
+
+  ulong off = file_off;
+  zp->raw_buf.size = 512UL;
+  FD_TEST( !returnable_frag( zp, 0UL, 0UL, 0UL, 0UL, 0UL, fd_frag_meta_ctl( FD_BACKUP_ORIG_FLUSH, 0, 0, 0 ), 0UL, 0UL, NULL ) );
+  FD_TEST( !returnable_frag( zp, 0UL, 1UL, 0UL, 0UL, 0UL, fd_frag_meta_ctl( FD_BACKUP_ORIG_ACC_DISK, 0, 1, 0 ), 0UL, 8UL, NULL ) );
+  FD_TEST( file_off==off && !zp->metrics.accounts_compressed && !zp->disk.active );
+
+  sync_word = FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
+  FD_TEST( 0==munmap( zp, fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ) ) );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -99,6 +130,8 @@ main( int     argc,
      counts up */
   char const * incr[] = { "accounts/100.0", "accounts/99.0", "accounts/98.0", "accounts/98.1", "accounts/98.2" };
   check_names( 100UL, 98UL, incr, 5UL );
+
+  check_abort();
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();
