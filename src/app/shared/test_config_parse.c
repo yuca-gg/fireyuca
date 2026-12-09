@@ -1,6 +1,7 @@
 #include "fd_config_private.h"
 #include "../../ballet/toml/fd_toml.h"
 #include "../../util/fd_boolau.h"
+#include "../../flamenco/accdb/fd_accdb_shmem.h" /* FD_ACCDB_FILE_SZ_MAX */
 
 #include <sys/wait.h>
 #include <unistd.h>
@@ -215,6 +216,9 @@ main( int     argc,
   FD_TEST( fd_toml_parse( firedancer_default_config, firedancer_default_config_sz, pod, scratch, sizeof(scratch), NULL ) == FD_TOML_SUCCESS );
   FD_TEST( fd_config_extract_pod( pod, config ) == config );
   fd_config_validate( config );  /* exits process with code 1 on failure */
+  FD_TEST( config->firedancer.snapshots.max_keep_accounts==4000000UL );
+  FD_TEST( config->firedancer.snapshots.max_keep_gib==32UL );
+  FD_TEST( config->firedancer.snapshots.retry_blocks==1000UL );
   FD_TEST( config->tiles.pack.max_block_size_kib==8000UL );
   FD_TEST(  ulong_config_is_valid( config, &config->tiles.pack.max_block_size_kib,   0UL ) );
   FD_TEST( !ulong_config_is_valid( config, &config->tiles.pack.max_block_size_kib, 300UL ) );
@@ -236,6 +240,8 @@ main( int     argc,
   config->firedancer.layout.snapsv_tile_count        = 1U;
   config->firedancer.layout.snapsv_io_worker_count   = 1U;
   config->firedancer.snapshots.wait_for_peers_timeout_seconds = 1UL;
+  config->firedancer.snapshots.max_keep_accounts              = 1UL;
+  config->firedancer.snapshots.max_keep_gib                   = 1UL;
   config->firedancer.snapshots.server.idle_timeout_millis      = 100UL;
   config->firedancer.snapshots.server.send_timeout_millis      = 100UL;
   config->firedancer.accounts.max_accounts                     = 1UL;
@@ -257,6 +263,13 @@ main( int     argc,
 
   FD_TEST(  ulong_config_is_valid( config, &config->firedancer.development.genesis.max_file_size_mib, 4055UL ) );
   FD_TEST( !ulong_config_is_valid( config, &config->firedancer.development.genesis.max_file_size_mib, 4056UL ) );
+
+  FD_TEST(  ulong_config_is_valid( config, &config->firedancer.snapshots.max_keep_accounts, 1UL ) );
+  FD_TEST( !ulong_config_is_valid( config, &config->firedancer.snapshots.max_keep_accounts, 0UL ) );
+  FD_TEST( !ulong_config_is_valid( config, &config->firedancer.snapshots.max_keep_accounts, 1UL<<32 ) );
+  FD_TEST(  ulong_config_is_valid( config, &config->firedancer.snapshots.max_keep_gib, 1UL ) );
+  FD_TEST( !ulong_config_is_valid( config, &config->firedancer.snapshots.max_keep_gib, 0UL ) );
+  FD_TEST( !ulong_config_is_valid( config, &config->firedancer.snapshots.max_keep_gib, (FD_ACCDB_FILE_SZ_MAX>>30)+1UL ) );
 
   FD_TEST(  ulong_config_is_valid( config, &config->development.accdb.partition_size_gib, 1UL ) );
   FD_TEST( !ulong_config_is_valid( config, &config->development.accdb.partition_size_gib, 0UL ) );

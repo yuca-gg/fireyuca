@@ -80,6 +80,9 @@ struct fd_configf {
     ulong full_snapshot_interval_blocks;
     ulong incremental_snapshot_interval_blocks;
     ulong max_incremental_snapshot_accounts;
+    ulong max_keep_accounts;
+    ulong max_keep_gib;
+    ulong retry_blocks;
 
     struct {
       int enabled;
