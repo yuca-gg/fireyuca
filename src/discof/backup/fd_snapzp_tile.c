@@ -444,6 +444,16 @@ zip_flush( fd_snapzp_t * ctx ) {
   t0 = fd_tickcount();
   long write_sz = pwrite( ctx->snap_fd, comp_head, comp_asz, (long)off );
   t1 = fd_tickcount();
+  int write_errno = errno;
+  if( FD_UNLIKELY( write_sz<0L && ( write_errno==ENOSPC || write_errno==EDQUOT ) ) ) {
+    /* the snapshots filesystem is full: snapmk aborts the snapshot
+       (reason PRODUCER) and discards the file; the frame is dropped */
+    fd_backup_worker_stats_t * stats = &ctx->stats->worker[ ctx->kind_id ];
+    if( !FD_VOLATILE_CONST( stats->write_err ) ) FD_LOG_WARNING(( "snapshot pwrite failed (%i-%s)", write_errno, fd_io_strerror( write_errno ) ));
+    __atomic_store_n( &stats->write_err, (ulong)write_errno, __ATOMIC_RELEASE );
+    ctx->comp_buf.pos = 0UL;
+    return;
+  }
   if( FD_UNLIKELY( write_sz!=(long)comp_asz ) ) {
     FD_LOG_ERR(( "pwrite failed: %i-%s", errno, fd_io_strerror( errno ) ));
   }

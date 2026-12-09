@@ -72,6 +72,7 @@ fd_config_extract_podf( uchar *        pod,
   CFG_POP      ( ulong,  snapshots.max_keep_accounts                         );
   CFG_POP      ( ulong,  snapshots.max_keep_gib                              );
   CFG_POP      ( ulong,  snapshots.retry_blocks                              );
+  CFG_POP      ( ulong,  snapshots.min_free_gib                              );
 
   CFG_POP      ( bool,   snapshots.server.enabled                            );
   CFG_POP      ( cstr,   snapshots.server.http_listen_address                );

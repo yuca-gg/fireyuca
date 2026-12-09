@@ -56,6 +56,14 @@ lseek: (or (and (>= (arg 0) pool_min_fd)
 fstat: (and (>= (arg 0) pool_min_fd)
             (<= (arg 0) pool_max_fd))
 
+# snapshot: the free space left on the snapshots filesystem, checked
+# before a snapshot starts and while it is written; below the reserve
+# the snapshot is aborted instead of filling the filesystem.
+#
+# arg 0 is the snapshot pool file descriptor being written.
+fstatfs: (and (>= (arg 0) pool_min_fd)
+              (<= (arg 0) pool_max_fd))
+
 # snapshot: locate snapshot files
 getdents64: (eq (arg 0) dir_fd)
 

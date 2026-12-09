@@ -93,7 +93,10 @@ struct __attribute__((aligned(128))) fd_backup_worker_stats {
   ulong uncompressed_sz;
   ulong compress_ticks;
   ulong io_blocked_ticks;
-  ulong reserved[ 6 ];
+  ulong write_err;      /* ENOSPC or EDQUOT of a snapshot write, 0 if none;
+                           set by the snapzp tile, zeroed by snapmk when a
+                           snapshot starts, polled by snapmk while it runs */
+  ulong reserved[ 5 ];
 };
 
 typedef struct fd_backup_worker_stats fd_backup_worker_stats_t;

@@ -50,6 +50,7 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 #include <stdatomic.h>
 
@@ -129,6 +130,9 @@ FD_STATIC_ASSERT( FD_ACCDB_SNAP_FAIL_CNT==FD_METRICS_ENUM_SNAPSHOT_ABORT_REASON_
 /* power saving (sleeping) */
 #define IDLE_THRES (16384UL)   /* no of idle busy loop iters before sleeping */
 #define IDLE_SLEEP ((long)1e6) /* sleep duration (nanoseconds) */
+
+/* FREE_CHECK_TICKS is about 100 ms between free space checks */
+#define FREE_CHECK_TICKS (300000000L)
 
 struct fd_snapmk {
   uint state;
@@ -240,6 +244,14 @@ struct fd_snapmk {
   int   rd_active;
   uint  abort_step;
   ulong abort_reason;
+
+  /* Free space: below min_free_bytes on the snapshots filesystem the
+     snapshot is aborted (FD_ACCDB_SNAP_FAIL_PRODUCER), checked when it
+     starts and every FREE_CHECK_TICKS while it runs.  write_err is an
+     ENOSPC or EDQUOT of snapmk's own writes, which abort it too. */
+  ulong min_free_bytes;
+  long  free_check_ticks;
+  int   write_err;
 
   struct {
     fd_accdb_delta_t const * pool;
@@ -365,7 +377,8 @@ privileged_init( fd_topo_t const *      topo,
   ctx->snap_dir_fd = dir_fd;
   ctx->snap_fd     = -1;
 
-  ctx->snap_full_max = tile->snapmk.max_full_snapshots_to_keep;
+  ctx->snap_full_max  = tile->snapmk.max_full_snapshots_to_keep;
+  ctx->min_free_bytes = tile->snapmk.min_free_bytes;
   ctx->snap_max      = tile->snapmk.max_full_snapshots_to_keep+
                        tile->snapmk.max_incremental_snapshots_to_keep;
   ctx->snap_idx      = UINT_MAX;
@@ -668,6 +681,13 @@ zip_flush( fd_snapmk_t *     ctx,
       comp_sz, comp_sz,
       &comp_wr_ );
   t1 = fd_tickcount();
+  if( FD_UNLIKELY( wr_err==ENOSPC || wr_err==EDQUOT ) ) {
+    /* the snapshot is aborted (check_credit), the file truncated */
+    if( !ctx->write_err ) FD_LOG_WARNING(( "snapshot write failed (%i-%s)", wr_err, fd_io_strerror( wr_err ) ));
+    ctx->write_err    = wr_err;
+    ctx->comp_buf.pos = 0UL;
+    return;
+  }
   if( FD_UNLIKELY( wr_err ) ) {
     FD_LOG_ERR(( "fd_io_write failed: %s", fd_io_strerror( wr_err ) ));
   }
@@ -716,12 +736,12 @@ zip_align( fd_snapmk_t * ctx ) {
     FD_STORE( uint, frame_hdr+4, (uint)( pad_sz-8 ) );
     ulong wr_sz_;
     int err = fd_io_write( ctx->snap_fd, frame_hdr, 8UL, 8UL, &wr_sz_ );
-    if( FD_UNLIKELY( err ) ) {
-      FD_LOG_ERR(( "fd_io_write failed: %i-%s", err, fd_io_strerror( err ) ));
-    }
     static uchar const zero[ 4096UL ] = {0};
-    err = fd_io_write( ctx->snap_fd, zero, pad_sz-8UL, pad_sz-8UL, &wr_sz_ );
-    if( FD_UNLIKELY( err ) ) {
+    if( FD_LIKELY( !err ) ) err = fd_io_write( ctx->snap_fd, zero, pad_sz-8UL, pad_sz-8UL, &wr_sz_ );
+    if( FD_UNLIKELY( err==ENOSPC || err==EDQUOT ) ) {
+      if( !ctx->write_err ) FD_LOG_WARNING(( "snapshot write failed (%i-%s)", err, fd_io_strerror( err ) ));
+      ctx->write_err = err;
+    } else if( FD_UNLIKELY( err ) ) {
       FD_LOG_ERR(( "fd_io_write failed: %i-%s", err, fd_io_strerror( err ) ));
     }
     long t1 = fd_tickcount();
@@ -894,6 +914,35 @@ static void broadcast_prepare( fd_snapmk_t * ctx );
 static void
 accdb_ring( fd_snapmk_t * ctx ) {
   if( FD_UNLIKELY( ctx->accdb_sleep ) ) fd_sleep_ring( ctx->accdb_sleep, ctx->accdb_tile_id );
+}
+
+/* snap_fs_low returns 1 if the filesystem of the snapshot file has
+   less than min_free_bytes free for unprivileged writers (or fstatfs
+   failed). */
+
+static int
+snap_fs_low( fd_snapmk_t * ctx ) {
+  if( FD_UNLIKELY( ctx->snap_fd<0 ) ) return 0;
+  struct statfs st;
+  if( FD_UNLIKELY( fstatfs( ctx->snap_fd, &st ) ) ) {
+    FD_LOG_WARNING(( "fstatfs(%s) failed (%i-%s)", ctx->snap_dir, errno, fd_io_strerror( errno ) ));
+    return 1;
+  }
+  ulong avail = (ulong)st.f_bavail*(ulong)st.f_bsize;
+  if( FD_LIKELY( avail>=ctx->min_free_bytes ) ) return 0;
+  FD_LOG_WARNING(( "snapshots filesystem of %s has %lu bytes free, below [snapshots.min_free_gib] (%lu bytes)",
+                   ctx->snap_dir, avail, ctx->min_free_bytes ));
+  return 1;
+}
+
+/* snapzp_write_err returns the ENOSPC or EDQUOT a snapzp tile hit on a
+   snapshot write (fd_backup_worker_stats_t::write_err), 0 if none. */
+
+static ulong
+snapzp_write_err( fd_snapmk_t const * ctx ) {
+  ulong err = 0UL;
+  for( ulong i=0UL; i<ctx->zp_cnt; i++ ) err |= __atomic_load_n( &ctx->stats->worker[ i ].write_err, __ATOMIC_ACQUIRE );
+  return err;
 }
 
 /* snapmk_abort_enter starts SNAPMK_STATE_ABORT for a snapshot whose
@@ -1146,10 +1195,20 @@ check_credit( fd_snapmk_t *       ctx,
   }
 
   /* The accdb tile aborts a running snapshot without waiting (a keep
-     past its budget).  Every production state stops here. */
-  if( FD_UNLIKELY( ctx->state>=SNAPMK_STATE_START && ctx->state<=SNAPMK_STATE_EOF_MARKER &&
-                   fd_accdb_snapshot_sync_state( ctx->accdb_snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_ABORT ) ) {
-    snapmk_abort_enter( ctx );
+     past its budget).  Every production state stops here, and aborts
+     itself when the snapshots filesystem runs low. */
+  if( FD_UNLIKELY( ctx->state>=SNAPMK_STATE_START && ctx->state<=SNAPMK_STATE_EOF_MARKER ) ) {
+    if( FD_UNLIKELY( fd_accdb_snapshot_sync_state( ctx->accdb_snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_ABORT ) ) {
+      snapmk_abort_enter( ctx );
+    } else if( FD_UNLIKELY( ctx->write_err || snapzp_write_err( ctx ) ) ) {
+      snapmk_abort( ctx, FD_ACCDB_SNAP_FAIL_PRODUCER );
+    } else {
+      long now = fd_tickcount();
+      if( FD_UNLIKELY( now-ctx->free_check_ticks>=FREE_CHECK_TICKS ) ) {
+        ctx->free_check_ticks = now;
+        if( FD_UNLIKELY( snap_fs_low( ctx ) ) ) snapmk_abort( ctx, FD_ACCDB_SNAP_FAIL_PRODUCER );
+      }
+    }
   }
 
   if( FD_LIKELY( ctx->state!=SNAPMK_STATE_IDLE &&
@@ -1705,6 +1764,10 @@ after_credit( fd_snapmk_t *       ctx,
        snapshot after it.  Lost, the accdb tile aborted first. */
     *charge_busy = 1;
     snapmk_eof_marker( ctx );
+    if( FD_UNLIKELY( ctx->write_err ) ) {
+      snapmk_abort( ctx, FD_ACCDB_SNAP_FAIL_PRODUCER );
+      break;
+    }
     if( FD_UNLIKELY( !fd_accdb_snapshot_sync_cas( ctx->accdb_snapshot_sync, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE ) ) ) {
       snapmk_abort_enter( ctx );
       break;
@@ -1969,6 +2032,9 @@ snap_start( fd_snapmk_t *                  ctx,
                                : FD_ACCDB_SNAPSHOT_SYNC_START_FULL;
   ctx->zp_started = 0;
   ctx->rd_active  = 0;
+  ctx->write_err  = 0;
+  /* the snapzp tiles are idle: the last snapshot passed its barrier */
+  for( ulong i=0UL; i<ctx->zp_cnt; i++ ) __atomic_store_n( &ctx->stats->worker[ i ].write_err, 0UL, __ATOMIC_RELEASE );
   ctx->snap_idx   = UINT_MAX;
   ctx->snap_fd    = -1;
   ulong sync_ack = snapshot_sync_request( ctx, FD_ACCDB_SNAPSHOT_SYNC_IDLE, sync_req );
@@ -2029,6 +2095,13 @@ snap_start( fd_snapmk_t *                  ctx,
   ctx->pool_sz[ ctx->snap_idx ] = 0UL;
   if( FD_UNLIKELY( lseek( ctx->snap_fd, 0L, SEEK_SET )<0L ) ) {
     FD_LOG_ERR(( "lseek(%s) failed: %i-%s", ctx->pool[ ctx->snap_idx ].name, errno, fd_io_strerror( errno ) ));
+  }
+
+  /* after the recycled file is truncated, which frees its space */
+  ctx->free_check_ticks = fd_tickcount();
+  if( FD_UNLIKELY( snap_fs_low( ctx ) ) ) {
+    snapmk_abort( ctx, FD_ACCDB_SNAP_FAIL_PRODUCER );
+    return 1;
   }
 
   atomic_store_explicit( ctx->file_off_p,              0UL,               memory_order_relaxed );
