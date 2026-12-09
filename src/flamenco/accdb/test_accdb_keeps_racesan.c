@@ -162,37 +162,6 @@ fiber_background_exec( void * _f ) {
   drain( f->accdb );
 }
 
-/* rootread reads key at the root until it reads it at the new root
-   (generation new_gen), where the account is closed; at the old root
-   it holds old_lamports. */
-
-static ulong g_old_seen;
-static ulong g_new_seen;
-
-static void
-fiber_rootread_exec( void * _f ) {
-  fiber_t * f = _f;
-  uint  new_gen      = f->gen;
-  ulong old_lamports = f->lamports;
-  for(;;) {
-    uchar owner[ 32 ];
-    int   exec;
-    ulong data_len, lamports;
-    uint  gen;
-    int rc = fd_accdb_read_one_root( f->accdb, f->key, &lamports, &exec, owner, NULL, &data_len, &gen );
-    if( rc!=FD_ACCDB_READ_ONE_ROOT_BUSY ) {
-      if( gen==new_gen ) {
-        FD_TEST( rc==FD_ACCDB_READ_ONE_NOCACHE_MISS );
-        g_new_seen++;
-        break;
-      }
-      FD_TEST( rc!=FD_ACCDB_READ_ONE_NOCACHE_MISS && lamports==old_lamports );
-      g_old_seen++;
-    }
-    fd_racesan_hook( "keeps_test:reread" );
-  }
-}
-
 static void
 fiber_acquire_exec( void * _f ) {
   fiber_t * f = _f;
@@ -203,6 +172,44 @@ fiber_acquire_exec( void * _f ) {
   fd_accdb_acquire( f->accdb, f->fork_id, 1UL, pks, wr, acc );
   f->lamports = acc[ 0 ].lamports;
   fd_accdb_release( f->accdb, 1UL, acc );
+}
+
+/* snapread reads key at the snapshot's generation; with check_state,
+   only a read that saw RUNNING after it must be the snapshot's value */
+
+static uchar g_data[ 4UL<<20 ];
+
+static void
+fiber_snapread_exec( void * _f ) {
+  fiber_t * f = _f;
+  uchar owner[ 32 ];
+  int   exec;
+  ulong data_len;
+  ulong want = f->lamports;
+  f->rc  = fd_accdb_read_one_snap( f->accdb, f->gen, f->key, &f->lamports, &exec, owner, g_data, &data_len );
+  f->won = fd_accdb_snapshot_sync_state( sync_word() )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
+  if( f->won ) {
+    FD_TEST( f->rc!=FD_ACCDB_READ_ONE_NOCACHE_MISS && f->lamports==want );
+    for( ulong j=0UL; j<data_len; j++ ) FD_TEST( g_data[ j ]==0x5A );
+  }
+}
+
+/* snapmk's abort: one CAS from RUNNING to ABORT */
+
+static void
+fiber_abort_exec( void * _f ) {
+  fiber_t * f = _f;
+  fd_racesan_hook( "keeps_test:pre_abort" );
+  f->won = fd_accdb_snapshot_sync_cas( sync_word(), FD_ACCDB_SNAPSHOT_SYNC_RUNNING,
+                                       FD_ACCDB_SNAPSHOT_SYNC_WORD( FD_ACCDB_SNAPSHOT_SYNC_ABORT, FD_ACCDB_SNAP_FAIL_PRODUCER ) );
+}
+
+/* the accdb tile, steps calls */
+
+static void
+fiber_steps_exec( void * _f ) {
+  fiber_t * f = _f;
+  for( ulong k=0UL; k<f->lamports; k++ ) { drain( f->accdb ); fd_racesan_hook( "keeps_test:step" ); }
 }
 
 /* replay's advance_root, published while the others run, and an
@@ -279,43 +286,6 @@ weave2( fd_racesan_async_t * a,
   fd_racesan_weave_delete( w );
   fd_racesan_async_delete( a );
   fd_racesan_async_delete( b );
-}
-
-/* race_rootread_vs_keep: a read at the root against the root pass that
-   closes the account while the snapshot keeps its version.  The read
-   may return BUSY, the old value at the old root, or the account
-   closed at the new root; never the kept value at the new root. */
-
-static void
-race_rootread_vs_keep( void ) {
-  shmem_new();
-  fd_accdb_t * ctl = join_new();
-  fd_accdb_t * jr  = join_new();
-  fd_accdb_t * jb  = join_new();
-  fd_accdb_snapshot_keep_init( jb, g_keep_log, ITER, 1UL<<30 );
-  fd_accdb_fork_id_t root = trunk( ctl, jb, ITER );
-  g_old_seen = g_new_seen = 0UL;
-  FD_TEST( g_shmem->snap_gen!=UINT_MAX );
-  for( ulong i=0UL; i<ITER; i++ ) {
-    fd_accdb_fork_id_t a     = fd_accdb_attach_child( ctl, root );
-    uint               a_gen = g_shmem->generation-1U;
-    fiber_t * r = &g_fiber[ 0 ];
-    key_of( r->key, i );
-    write_one( ctl, a, r->key, 0UL );
-    g_published = 0;
-    g_fiber[ 2 ].fork_id = a;
-    fd_racesan_async_t * ra = fiber_new( r, jr, fiber_rootread_exec );
-    r->gen      = a_gen;
-    r->lamports = 10UL+i;
-    weave3( ra, fiber_new( &g_fiber[ 1 ], jb, fiber_apply_exec ), fiber_new( &g_fiber[ 2 ], ctl, fiber_publish_exec ), i );
-    while( fd_accdb_requests_pending( ctl ) ) drain( jb );
-    root = a;
-  }
-  FD_LOG_NOTICE(( "race_rootread_vs_keep: %lu old root reads, %lu new root reads", g_old_seen, g_new_seen ));
-  FD_TEST( g_old_seen && g_new_seen==ITER );
-  FD_TEST( fd_accdb_metrics( jb )->snapshot_keep_live==ITER );
-  free( ctl ); free( jr ); free( jb );
-  shmem_delete();
 }
 
 /* snap_cycle_start roots key with lamports on a new child of *root,
@@ -463,6 +433,172 @@ race_commit_vs_abort( void ) {
   shmem_delete();
 }
 
+/* race_snapread_vs_root: a read at the snapshot's generation against
+   the root pass that supersedes the account: always the value at the
+   snapshot's slot, never the new one, never MISS. */
+
+static void
+race_snapread_vs_root( void ) {
+  shmem_new();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jr  = join_new();
+  fd_accdb_t * jb  = join_new();
+  fd_accdb_snapshot_keep_init( jb, g_keep_log, ITER, 1UL<<30 );
+  fd_accdb_fork_id_t root = trunk( ctl, jb, ITER );
+  uint g = g_shmem->snap_gen;
+  for( ulong i=0UL; i<ITER; i++ ) {
+    fd_accdb_fork_id_t a = fd_accdb_attach_child( ctl, root );
+    fiber_t * r = &g_fiber[ 0 ];
+    key_of( r->key, i );
+    write_one( ctl, a, r->key, i&1UL ? 0UL : 1000UL+i );
+    g_published = 0;
+    g_fiber[ 2 ].fork_id = a;
+    fd_racesan_async_t * ra = fiber_new( r, jr, fiber_snapread_exec );
+    r->gen      = g;
+    r->lamports = 10UL+i;
+    weave3( ra, fiber_new( &g_fiber[ 1 ], jb, fiber_apply_exec ), fiber_new( &g_fiber[ 2 ], ctl, fiber_publish_exec ), i );
+    FD_TEST( r->won==1 );
+    while( fd_accdb_requests_pending( ctl ) ) drain( jb );
+    root = a;
+  }
+  FD_TEST( fd_accdb_metrics( jb )->snapshot_keep_live==ITER );
+  free( ctl ); free( jr ); free( jb );
+  shmem_delete();
+}
+
+/* race_abort_vs_reader: snapmk aborts the snapshot and the accdb tile
+   sweeps its keeps while a reader reads a kept version.  No crash, and
+   a read that still saw RUNNING after it is the snapshot's value. */
+
+static void
+race_abort_vs_reader( void ) {
+  shmem_new();
+  fd_accdb_t * ctl = join_new();
+  fd_accdb_t * jr  = join_new();
+  fd_accdb_t * jb  = join_new();
+  fd_accdb_snapshot_keep_init( jb, g_keep_log, ITER, 1UL<<30 );
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+  ulong running = 0UL;
+  for( ulong i=0UL; i<ITER; i++ ) {
+    fiber_t * r = &g_fiber[ 0 ];
+    key_of( r->key, i );
+    snap_cycle_start( ctl, jb, &root, r->key, 1UL, 10UL );
+    uint g = g_shmem->snap_gen;
+    fd_accdb_fork_id_t a = fd_accdb_attach_child( ctl, root );
+    write_one( ctl, a, r->key, 20UL );
+    fd_accdb_advance_root( ctl, a );
+    while( fd_accdb_requests_pending( ctl ) ) drain( jb );
+    root = a;
+    fd_racesan_async_t * ra = fiber_new( r, jr, fiber_snapread_exec );
+    r->gen      = g;
+    r->lamports = 10UL;
+    fiber_t * s = &g_fiber[ 2 ];
+    fd_racesan_async_t * sa = fiber_new( s, jb, fiber_steps_exec );
+    s->lamports = 3UL;
+    weave3( ra, fiber_new( &g_fiber[ 1 ], ctl, fiber_abort_exec ), sa, i );
+    running += (ulong)r->won;
+    FD_TEST( g_fiber[ 1 ].won==1 );
+    FD_TEST( fd_accdb_snapshot_sync_cas( sync_word(), FD_ACCDB_SNAPSHOT_SYNC_WORD( FD_ACCDB_SNAPSHOT_SYNC_ABORT, FD_ACCDB_SNAP_FAIL_PRODUCER ),
+                                         FD_ACCDB_SNAPSHOT_SYNC_WORD( FD_ACCDB_SNAPSHOT_SYNC_ABORT_ACK, FD_ACCDB_SNAP_FAIL_PRODUCER ) ) );
+    while( !fd_accdb_snapshot_idle( jb ) ) drain( jb );
+  }
+  FD_LOG_NOTICE(( "race_abort_vs_reader: %lu of %lu reads saw RUNNING after them", running, ITER ));
+  FD_TEST( running && running<ITER );
+  FD_TEST( fd_accdb_shmetrics( jb )->accounts_total==ITER );
+  free( ctl ); free( jr ); free( jb );
+  shmem_delete();
+}
+
+/* snap_load writes one account the way a snapshot load does: its record
+   (data bytes 0x5A) in the file and an index entry at the root. */
+
+static void
+snap_load( fd_accdb_t *  accdb,
+           uchar const * pubkey,
+           ulong         lamports,
+           ulong         data_len ) {
+  ulong sz  = sizeof(fd_accdb_disk_meta_t)+data_len;
+  FD_TEST( sz<=sizeof(g_data) );
+  ulong off = fd_accdb_snapshot_reserve_write( accdb, sz, 0UL );
+  fd_accdb_disk_meta_t * meta = (fd_accdb_disk_meta_t *)g_data;
+  memset( g_data, 0x5A, sz );
+  memcpy( meta->pubkey, pubkey, 32UL );
+  meta->size       = (uint)data_len;
+  meta->generation = g_shmem->generation-1U;
+  memcpy( meta->owner, g_owner, 32UL );
+  FD_TEST( pwrite( g_fd, g_data, sz, (long)off )==(long)sz );
+  uchar const * pks[ 1 ] = { pubkey };
+  ulong slots[ 1 ] = { 1UL }, lams[ 1 ] = { lamports }, lens[ 1 ] = { data_len }, offs[ 1 ] = { off };
+  int   execs[ 1 ] = { 0 };
+  ulong ignored, replaced, loaded, rl, il;
+  uchar results[ 1 ];
+  FD_TEST( !fd_accdb_snapshot_write_batch( accdb, SENTINEL, 1UL, pks, slots, lams, lens, execs, offs, &ignored, &replaced, &loaded, &rl, &il, results ) );
+  FD_TEST( loaded==1UL );
+}
+
+/* race_snapread_vs_compact: an incremental holds no partition, so the
+   kept version's record may be relocated while it is read at the
+   snapshot's generation.  The read returns the record's bytes. */
+
+#define COMPACT_ITER (32UL)
+
+static void
+race_snapread_vs_compact( void ) {
+  ulong moved = 0UL;
+  for( ulong i=0UL; i<COMPACT_ITER; i++ ) {
+    g_fd = memfd_create( "accdb_keeps_racesan", 0 );
+    FD_TEST( g_fd>=0 );
+    ulong psz = 11UL<<20;
+    ulong fp  = fd_accdb_shmem_footprint( T_MAX_ACCOUNTS, T_MAX_LIVE_SLOTS, T_WRITES_PER_SLOT, T_PARTITION_CNT, tiny_cache_footprint(), T_CACHE_RESERVED, T_JOINER_CNT, 64UL );
+    g_shmem_mem = aligned_alloc( fd_accdb_shmem_align(), fp );
+    g_shmem = fd_accdb_shmem_join( fd_accdb_shmem_new( g_shmem_mem, T_MAX_ACCOUNTS, T_MAX_LIVE_SLOTS, T_WRITES_PER_SLOT, T_PARTITION_CNT,
+                                                       psz, tiny_cache_footprint(), T_CACHE_RESERVED, 0, 42UL, T_JOINER_CNT, 64UL ) );
+    FD_TEST( g_shmem );
+    fd_accdb_t * ctl = join_new();
+    fd_accdb_t * jr  = join_new();
+    fd_accdb_t * jb  = join_new();
+    fd_accdb_snapshot_keep_init( jb, g_keep_log, ITER, 1UL<<30 );
+    fd_accdb_fork_id_t root = fd_accdb_attach_child( ctl, SENTINEL );
+    ulong data_len = (4UL<<20)-sizeof(fd_accdb_disk_meta_t);
+    uchar key[ 4 ][ 32 ];
+    fd_accdb_snapshot_load_begin( ctl );
+    for( ulong k=0UL; k<4UL; k++ ) { key_of( key[ k ], k ); snap_load( ctl, key[ k ], 10UL, data_len ); }
+    fd_accdb_snapshot_load_end( ctl );
+    /* key 1 shares key 0's partition: closing it queues the partition */
+    fd_accdb_fork_id_t a = fd_accdb_attach_child( ctl, root );
+    write_one( ctl, a, key[ 1 ], 0UL );
+    fd_accdb_advance_root( ctl, a );
+    drain( jb );
+    root = a;
+    fd_accdb_snapshot_sync_advance( sync_word(), FD_ACCDB_SNAPSHOT_SYNC_START_INCR );
+    drain( jb );
+    FD_TEST( fd_accdb_snapshot_sync_state( sync_word() )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+    uint g = g_shmem->snap_gen;
+    fd_accdb_fork_id_t b = fd_accdb_attach_child( ctl, root );
+    write_one( ctl, b, key[ 0 ], 20UL );
+    fd_accdb_advance_root( ctl, b );
+    drain( jb );
+    FD_TEST( fd_accdb_metrics( jb )->snapshot_keep_live==1UL );
+    fiber_t * r = &g_fiber[ 0 ];
+    memcpy( r->key, key[ 0 ], 32UL );
+    fd_racesan_async_t * ra = fiber_new( r, jr, fiber_snapread_exec );
+    r->gen      = g;
+    r->lamports = 10UL;
+    fiber_t * s = &g_fiber[ 1 ];
+    fd_racesan_async_t * sa = fiber_new( s, jb, fiber_steps_exec );
+    s->lamports = 4UL;
+    weave2( ra, sa, i );
+    FD_TEST( r->won==1 );
+    moved += fd_accdb_shmetrics( jb )->compactions_completed;
+    FD_TEST( fd_accdb_snapshot_sync_cas( sync_word(), FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE ) );
+    while( !fd_accdb_snapshot_idle( jb ) ) drain( jb );
+    free( ctl ); free( jr ); free( jb );
+    shmem_delete();
+  }
+  FD_LOG_NOTICE(( "race_snapread_vs_compact: %lu compactions in %lu runs", moved, COMPACT_ITER ));
+  FD_TEST( moved==COMPACT_ITER );
+}
+
 struct test_case { char const * name; void (*fn)( void ); };
 
 int
@@ -473,10 +609,12 @@ main( int     argc,
 
 # define TEST( name ) { #name, name }
   struct test_case cases[] = {
-    TEST( race_rootread_vs_keep ),
     TEST( race_acquire_vs_sweep ),
     TEST( race_keep_vs_purge ),
     TEST( race_commit_vs_abort ),
+    TEST( race_snapread_vs_root ),
+    TEST( race_abort_vs_reader ),
+    TEST( race_snapread_vs_compact ),
     {0}
   };
 # undef TEST

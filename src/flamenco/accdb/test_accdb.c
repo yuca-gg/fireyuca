@@ -3373,6 +3373,113 @@ test_snap_hold_outside_running( void ) {
   test_teardown( accdb, fd );
 }
 
+/* fd_accdb_read_one_snap returns each account as it was at the
+   snapshot's slot: unchanged, changed or closed after the start, not
+   created after it, not closed before it. */
+
+static int
+snap_read( fd_accdb_t *  accdb,
+           uint          snap_gen,
+           uchar const * pubkey,
+           ulong *       lamports ) {
+  uchar owner[ 32 ]; int exec; ulong data_len;
+  static uchar data[ 1024 ];
+  return fd_accdb_read_one_snap( accdb, snap_gen, pubkey, lamports, &exec, owner, data, &data_len );
+}
+
+static void
+test_read_one_snap_cases( void ) {
+  int fd;
+  fd_accdb_t * accdb = keep_setup( &fd, 4096UL, 16UL, 1UL<<30, 16UL, 1UL<<30 );
+  uchar same[ 32 ], changed[ 32 ], deleted[ 32 ], created[ 32 ], gone[ 32 ];
+  key_of( same, 1 ); key_of( changed, 2 ); key_of( deleted, 3 ); key_of( created, 4 ); key_of( gone, 5 );
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_fork_id_t f    = fd_accdb_attach_child( accdb, root );
+  accdb_write( accdb, f, same,    11UL, NULL, 0UL, owner2 );
+  accdb_write( accdb, f, changed, 12UL, NULL, 0UL, owner2 );
+  accdb_write( accdb, f, deleted, 13UL, NULL, 0UL, owner2 );
+  accdb_write( accdb, f, gone,    15UL, NULL, 0UL, owner2 );
+  fd_accdb_advance_root( accdb, f );
+  drain_background( accdb );
+  root = f;
+  root_write( accdb, &root, gone, 0UL ); /* closed before the snapshot */
+
+  snap_request( accdb, FD_ACCDB_SNAPSHOT_SYNC_START_FULL, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  uint g = test_shmem_mem->snap_gen;
+  f = fd_accdb_attach_child( accdb, root );
+  accdb_write( accdb, f, changed, 22UL, NULL, 0UL, owner2 );
+  accdb_write( accdb, f, deleted,  0UL, NULL, 0UL, owner2 );
+  accdb_write( accdb, f, created, 24UL, NULL, 0UL, owner2 );
+  fd_accdb_advance_root( accdb, f );
+  drain_background( accdb );
+  root = f;
+  /* an unrooted fork's version is never the snapshot's */
+  fd_accdb_fork_id_t c = fd_accdb_attach_child( accdb, root );
+  accdb_write( accdb, c, same, 31UL, NULL, 0UL, owner2 );
+
+  ulong lamports;
+  FD_TEST( snap_read( accdb, g, same,    &lamports )!=FD_ACCDB_READ_ONE_NOCACHE_MISS && lamports==11UL );
+  FD_TEST( snap_read( accdb, g, changed, &lamports )!=FD_ACCDB_READ_ONE_NOCACHE_MISS && lamports==12UL );
+  FD_TEST( snap_read( accdb, g, deleted, &lamports )!=FD_ACCDB_READ_ONE_NOCACHE_MISS && lamports==13UL );
+  FD_TEST( snap_read( accdb, g, created, &lamports )==FD_ACCDB_READ_ONE_NOCACHE_MISS && !lamports );
+  FD_TEST( snap_read( accdb, g, gone,    &lamports )==FD_ACCDB_READ_ONE_NOCACHE_MISS && !lamports );
+  /* the root sees the new state */
+  FD_TEST( accdb_read( accdb, root, changed, &lamports, NULL, NULL, NULL ) && lamports==22UL );
+  FD_TEST( !accdb_read( accdb, root, deleted, &lamports, NULL, NULL, NULL ) );
+  FD_TEST( accdb_read( accdb, root, created, &lamports, NULL, NULL, NULL ) && lamports==24UL );
+  snap_commit( accdb );
+  test_teardown( accdb, fd );
+}
+
+/* delta_walk returns 1 if pubkey's delta entry is reachable from its
+   chain head and sets *idx to its pool index. */
+
+static int
+delta_walk( uchar const * pubkey,
+            ulong *       idx ) {
+  fd_accdb_shmem_t const * sh    = test_shmem_mem;
+  uint const *             chain = (uint const *)( (uchar const *)sh + sh->delta.chain_off );
+  fd_accdb_delta_t const * pool  = (fd_accdb_delta_t const *)( (uchar const *)sh + sh->delta.ele_off );
+  uint head = chain[ (uint)fd_hash32( pubkey, sh->delta.seed ) & sh->delta.chain_mask ];
+  for( uint cur=head; cur!=UINT_MAX; cur=pool[ cur ].next ) {
+    if( !memcmp( pool[ cur ].pubkey, pubkey, 32UL ) ) { *idx = cur; return 1; }
+  }
+  return 0;
+}
+
+/* An incremental's accounts are the delta entries below snap_delta_head,
+   the delta's size when it started; roots after that add entries at or
+   above it, reachable from the chain heads.  A full restarts the delta. */
+
+static void
+test_delta_cut( void ) {
+  int fd;
+  fd_accdb_t * accdb = keep_setup( &fd, 4096UL, 16UL, 1UL<<30, 16UL, 1UL<<30 );
+  uchar a[ 32 ], b[ 32 ], c[ 32 ];
+  key_of( a, 1 ); key_of( b, 2 ); key_of( c, 3 );
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  snap_request( accdb, FD_ACCDB_SNAPSHOT_SYNC_START_FULL, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  FD_TEST( !test_shmem_mem->snap_delta_head );
+  snap_commit( accdb );
+  root_write( accdb, &root, a, 1UL );
+  root_write( accdb, &root, b, 1UL );
+  snap_request( accdb, FD_ACCDB_SNAPSHOT_SYNC_START_INCR, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  FD_TEST( test_shmem_mem->snap_delta_head==2UL );
+  FD_TEST( test_shmem_mem->snap_hold==FD_ACCDB_SNAP_HOLD_NONE );
+  root_write( accdb, &root, c, 1UL );
+  root_write( accdb, &root, a, 2UL );
+  FD_TEST( test_shmem_mem->delta.head==3UL );
+  ulong idx;
+  FD_TEST( delta_walk( a, &idx ) && idx<2UL );
+  FD_TEST( delta_walk( b, &idx ) && idx<2UL );
+  FD_TEST( delta_walk( c, &idx ) && idx==2UL );
+  snap_commit( accdb );
+  snap_request( accdb, FD_ACCDB_SNAPSHOT_SYNC_START_FULL, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  FD_TEST( !test_shmem_mem->snap_delta_head && !test_shmem_mem->delta.head );
+  snap_commit( accdb );
+  test_teardown( accdb, fd );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3524,6 +3631,8 @@ main( int     argc,
   FD_LOG_NOTICE(( "test_sync_commit_vs_abort ..." ));   test_sync_commit_vs_abort();
   FD_LOG_NOTICE(( "test_snap_hold ..." ));              test_snap_hold();
   FD_LOG_NOTICE(( "test_snap_hold_outside_running ..." )); test_snap_hold_outside_running();
+  FD_LOG_NOTICE(( "test_read_one_snap_cases ..." ));    test_read_one_snap_cases();
+  FD_LOG_NOTICE(( "test_delta_cut ..." ));              test_delta_cut();
 
   FD_LOG_NOTICE(( "success" ));
 
