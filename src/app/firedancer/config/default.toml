@@ -536,7 +536,8 @@ telemetry = true
 
     # Blocks before a failed full snapshot is tried again, doubled for
     # each failure in a row, at most full_snapshot_interval_blocks.  No
-    # incremental snapshot is produced until a full one succeeds.
+    # incremental snapshot is produced until a full one succeeds.  Must
+    # be at least 1.
     retry_blocks = 1000
 
     # A snapshot is aborted, instead of filling the filesystem of the
