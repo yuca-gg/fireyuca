@@ -469,6 +469,17 @@
         "stake_delegation_delta_spilled":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Stake delegation fork deltas written to disk because the in-memory delta pool was full" },
         "stake_delegation_disk_read":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Reads from the stake delegation spill file by all tiles" },
         "stake_delegation_disk_written":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Writes to the stake delegation spill file by all tiles" },
-        "stake_delegation_disk_duration_nanos":    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time all tiles spent in stake delegation spill file reads and writes" }
+        "stake_delegation_disk_duration_nanos":    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time all tiles spent in stake delegation spill file reads and writes" },
+        "snapshot_failed": {
+            "type": "Tuple",
+            "description": "Snapshot creation jobs the snapshot producer reported failed or aborted, by snapshot type",
+            "aliases": {
+                "all": ["full", "incremental"]
+            },
+            "fields": {
+                "full":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Full snapshot" },
+                "incremental": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Incremental snapshot" }
+            }
+        }
     }
 }

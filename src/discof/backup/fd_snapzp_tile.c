@@ -42,6 +42,7 @@ struct fd_snapzp {
   fd_backup_stats_t *   stats;
   fd_accdb_t *       accdb;
   fd_accdb_fork_id_t fork_id;
+  ulong const *      snapshot_sync; /* accdb snapshot sync word */
 
   /* compression buffer */
   ZSTD_CCtx *    zst;
@@ -220,6 +221,7 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_TEST( epoch_fseq );
   ctx->accdb = fd_accdb_join_readonly( _accdb, accdb_shmem_ro, epoch_fseq, FD_ACCDB_FD_RO );
   FD_TEST( ctx->accdb );
+  ctx->snapshot_sync = fd_accdb_shmem_snapshot_sync( accdb_shmem_ro );
   FD_TEST( fd_backup_cache_join( ctx->acc_cache, accdb_shmem_ro, epoch_fseq ) );
   fd_histf_join( fd_metrics_histf_new_ns( ctx->metrics.disk_write_hist, FD_MHIST_EDGES_NS( SNAPZP, DISK_WRITE_DURATION_NANOS ) ) );
   ctx->overrun = fd_backup_overrun( fd_topo_obj_laddr( topo, tile->snapzp.visited_set_obj_id ) );
@@ -355,6 +357,10 @@ zip_work( fd_snapzp_t * ctx ) {
 static void
 zip_flush( fd_snapzp_t * ctx ) {
   FD_CHECK_CRIT( !ctx->disk.active, "attempted to flush with active defrag op" );
+  /* A blocking write inside an epoch section would hold the accdb
+     tile's root passes, which wait for this tile's epoch. */
+  FD_DCHECK_CRIT( !ctx->acc_cache->idx.epoch_slot || FD_VOLATILE_CONST( *ctx->acc_cache->idx.epoch_slot )==ULONG_MAX,
+                  "snapshot write inside an accdb epoch section" );
 
   /* Nothing buffered */
   if( FD_UNLIKELY( !ctx->raw_buf.size ) ) return;
@@ -449,6 +455,27 @@ zip_flush( fd_snapzp_t * ctx ) {
   ctx->comp_buf.pos = 0UL;
 }
 
+/* snap_running returns 1 while the snapshot being produced runs. */
+
+static inline int
+snap_running( fd_snapzp_t const * ctx ) {
+  return fd_accdb_snapshot_sync_state( ctx->snapshot_sync )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
+}
+
+/* snap_lost is called when an account a job names is not the one the
+   snapshot holds.  While the snapshot runs that is a bug (the accdb
+   keeps every version of the snapshot linked), so it is fatal.  Once
+   the snapshot is aborted the version may be gone: returns 1, and the
+   job is dropped (snapmk discards the file). */
+
+static int
+snap_lost( fd_snapzp_t const * ctx,
+           char const *        what ) {
+  ulong state = fd_accdb_snapshot_sync_state( ctx->snapshot_sync );
+  if( FD_LIKELY( state==FD_ACCDB_SNAPSHOT_SYNC_ABORT || state==FD_ACCDB_SNAPSHOT_SYNC_ABORT_ACK ) ) return 1;
+  FD_LOG_CRIT(( "bug in snapshot producer: %s (snapshot sync state %lu)", what, state ));
+}
+
 /* accmeta_await_evict waits until the account data belonging to the
    given index entry is evicted from cache to disk.  This is used to
    fallback to disk reads when a cache read is torn by eviction. */
@@ -472,6 +499,8 @@ accmeta_await_evict( fd_snapzp_t * ctx,
     FD_VOLATILE( *idx->epoch_slot ) = ULONG_MAX;
 
     if( FD_LIKELY( done ) ) break;
+    /* a version released after an abort is DEAD, never clean */
+    if( FD_UNLIKELY( !snap_running( ctx ) ) ) return;
     FD_SPIN_PAUSE(); /* FIXME yield to OS instead? */
   }
 
@@ -647,7 +676,9 @@ msg_acc_disk_start( fd_snapzp_t *                ctx,
   ctx->disk.acc_idx = frag->acc_idx;
 
   fd_accdb_accmeta_t const * accmeta = accmeta_disk( ctx, &ctx->disk.pubkey, ctx->disk.size, ctx->disk.acc_idx );
-  FD_CHECK_CRIT( accmeta, "bug in snapshot producer: rooted account disappeared from index" );
+  if( FD_UNLIKELY( !accmeta ) ) {
+    if( snap_lost( ctx, "rooted account disappeared from index" ) ) { ctx->disk.active = 0; return ULONG_MAX; }
+  }
 
   snap_acc_hdr_t * hdr = (snap_acc_hdr_t *)( ctx->raw + ctx->raw_buf.size );
   memset( hdr, 0, sizeof(snap_acc_hdr_t) );
@@ -683,6 +714,7 @@ msg_acc_disk( fd_snapzp_t * ctx,
                    "input frag bounds check failed: fd_backup_disk_msg_t(som=1)" );
     fd_backup_disk_msg_t const * frag = fd_chunk_to_laddr_const( ctx->snapmk_zp_mem, chunk );
     frag_sz = msg_acc_disk_start( ctx, frag );
+    if( FD_UNLIKELY( frag_sz==ULONG_MAX ) ) return; /* aborted: the job is dropped */
     if( FD_UNLIKELY( tspub!=frag_sz ) ) {
       FD_LOG_CRIT(( "invalid accdb disk frag stream: size mismatch (%lu != %lu)", tspub, frag_sz ));
     }
@@ -778,8 +810,10 @@ msg_acc_disk_batch( fd_snapzp_t *                      ctx,
     FD_CHECK_CRIT( (ulong)(dm+1)+data_len <= (ulong)ctx->snaprd_data1, "account data bounds check fail" );
 
     /* validate that disk data matches index */
-    FD_CHECK_CRIT( FD_ACCDB_SIZE_DATA( exec_sz[ i ] )==data_len, "account query corruption detected" );
-    FD_CHECK_CRIT( !memcmp( gather[ i ]->key.pubkey, dm->pubkey, sizeof(fd_pubkey_t) ), "account query corruption detected" );
+    if( FD_UNLIKELY( FD_ACCDB_SIZE_DATA( exec_sz[ i ] )!=data_len ||
+                     memcmp( gather[ i ]->key.pubkey, dm->pubkey, sizeof(fd_pubkey_t) ) ) ) {
+      if( snap_lost( ctx, "account query corruption detected" ) ) return;
+    }
 
     ulong rec_sz   = sizeof(snap_acc_hdr_t) + fd_ulong_align_up( data_len, 8UL );
     ulong data_pad = fd_ulong_align_up( data_len, 8UL ) - data_len;
@@ -838,6 +872,15 @@ returnable_frag( fd_snapzp_t *       ctx,
   (void)in_idx; (void)stem;
   ctx->idle_cnt = 0UL;
   ulong orig = fd_frag_meta_ctl_orig( ctl );
+
+  /* Account jobs and flushes of an aborted snapshot are dropped (also
+     the continuation frags of an account whose first frag was): snapmk
+     discards the file, and the state does not return to RUNNING before
+     snapmk's next START, which resets the defrag state. */
+  if( FD_UNLIKELY( orig!=FD_BACKUP_ORIG_START && orig!=FD_BACKUP_ORIG_DONE && !snap_running( ctx ) ) ) {
+    ctx->disk.active = 0;
+    return 0;
+  }
 
 # define MSG_TRANSLATE( msg_type ) __extension__({ \
     FD_CHECK_CRIT( chunk >= ctx->snapmk_zp_chunk0 && chunk <= ctx->snapmk_zp_wmark && sz==sizeof(msg_type), "input frag bounds check failed: " #msg_type ); \

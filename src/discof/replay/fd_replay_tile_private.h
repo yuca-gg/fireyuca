@@ -629,6 +629,8 @@ struct fd_replay_tile {
     ulong snap_finished_full;
     ulong snap_finished_incr;
     ulong snap_produced_incr_cnt;
+    ulong retry_blocks;  /* blocks before the first retry of a failed full */
+    ulong fail_streak;   /* fulls failed in a row */
     fd_epoch_credits_view_t epoch_credits_view[1];
   } snapmk;
 
@@ -652,6 +654,7 @@ struct fd_replay_tile {
     ulong leader_window_superseded;
     ulong fec_rooted_past;
     ulong storage_root_behind;
+    ulong snapshot_failed[ 2 ];    /* by FD_METRICS_ENUM_SNAP_TYPE_V_*_IDX */
 
     ulong voted_slot; /* monotone, ULONG_MAX if none */
   } metrics;

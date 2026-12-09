@@ -87,7 +87,7 @@
         "timer_irq":                    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Local timer interrupts (LOC) on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
         "job_state": {
             "type": "LowCardinality(String)",
-            "description": "Snapshot creation job state: 0=idle (Idle, waiting for a job), 1=start (Starting), 2=tar_headers (Writing tar headers), 3=manifest (Writing manifest), 4=accdb_cache (Writing cached accounts), 5=accdb_cache_flush (Flushing cached accounts), 6=accdb_cache_finish (Waiting for cached account flush), 7=accdb_disk (Writing on-disk accounts), 8=accdb_disk_flush (Flushing on-disk accounts), 9=accdb_disk_finish (Waiting for on-disk account flush), 10=accdb_delta (Writing incremental accounts), 11=accdb_delta_flush (Flushing incremental accounts), 12=accdb_delta_finish (Waiting for incremental account flush), 13=status_cache (Writing status cache), 14=eof_marker (Writing tar EOF marker), 15=done (Done, notifying replay), 16=fail (Failed, cleaning up), 17=sleep (Sleeping), 18=startup (Waiting for startup), 19=startup_burst (Publishing pre-existing snapshots)",
+            "description": "Snapshot creation job state: 0=idle (Idle, waiting for a job), 1=start (Starting), 2=tar_headers (Writing tar headers), 3=manifest (Writing manifest), 4=accdb_cache (Writing cached accounts), 5=accdb_cache_flush (Flushing cached accounts), 6=accdb_cache_finish (Waiting for cached account flush), 7=accdb_disk (Writing on-disk accounts), 8=accdb_disk_flush (Flushing on-disk accounts), 9=accdb_disk_finish (Waiting for on-disk account flush), 10=accdb_delta (Writing incremental accounts), 11=accdb_delta_flush (Flushing incremental accounts), 12=accdb_delta_finish (Waiting for incremental account flush), 13=status_cache (Writing status cache), 14=eof_marker (Writing tar EOF marker), 15=done (Done, notifying replay), 16=fail (Failed, cleaning up), 17=sleep (Sleeping), 18=startup (Waiting for startup), 19=startup_burst (Publishing pre-existing snapshots), 20=abort (Aborted, stopping the pipeline)",
             "variants": {
                 "idle":               { "description": "Idle, waiting for a job" },
                 "start":              { "description": "Starting" },
@@ -108,7 +108,8 @@
                 "fail":               { "description": "Failed, cleaning up" },
                 "sleep":              { "description": "Sleeping" },
                 "startup":            { "description": "Waiting for startup" },
-                "startup_burst":      { "description": "Publishing pre-existing snapshots" }
+                "startup_burst":      { "description": "Publishing pre-existing snapshots" },
+                "abort":              { "description": "Aborted, stopping the pipeline" }
             }
         },
         "snapshot_started": {
@@ -181,6 +182,22 @@
                 "b14": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "[3727595642, 10000000000) nanos" },
                 "b15": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "[10000000000, inf) nanos" },
                 "sum": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Sum of samples (nanos)" }
+            }
+        },
+        "snapshot_aborted": {
+            "type": "Tuple",
+            "description": "Snapshot creation jobs that failed to start or were aborted, file discarded, by reason",
+            "aliases": {
+                "all": ["none", "delta_full", "keep_accounts", "keep_bytes", "index_full", "gen_mismatch", "producer"]
+            },
+            "fields": {
+                "none":          { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "No reason" },
+                "delta_full":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Too many accounts changed since the full snapshot" },
+                "keep_accounts": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Kept account versions over budget" },
+                "keep_bytes":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Kept account bytes over budget" },
+                "index_full":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Account index lacks room for the keeps" },
+                "gen_mismatch":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Snapshot generation does not match the bank" },
+                "producer":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Snapshot producer failure" }
             }
         }
     }
