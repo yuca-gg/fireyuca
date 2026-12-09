@@ -1698,7 +1698,7 @@ static fd_metrics_sample_field_t const fields_accdb[ 150 ] = {
   { FD_METRICS_COUNTER_ACCDB_COMPACTION_HELD_BY_SNAPSHOT_OFF, 58U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
 };
 
-static fd_metrics_sample_field_t const fields_replay[ 311 ] = {
+static fd_metrics_sample_field_t const fields_replay[ 313 ] = {
   { FD_METRICS_GAUGE_TILE_PID_OFF, 8U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_TID_OFF, 9U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_GAUGE_TILE_LAST_CPU_INDEX_OFF, 10U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -1922,6 +1922,8 @@ static fd_metrics_sample_field_t const fields_replay[ 311 ] = {
   { FD_METRICS_COUNTER_REPLAY_SNAPSHOT_FAILED_FULL_OFF, 1U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_REPLAY_SNAPSHOT_FAILED_INCREMENTAL_OFF, 2U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { 0, 0U, FD_METRICS_SAMPLE_CLOSE, NULL, 0UL },
+  { FD_METRICS_COUNTER_REPLAY_SNAPSHOT_ROOT_HELD_NANOS_OFF, 165U, FD_METRICS_SAMPLE_NS, NULL, 0UL },
+  { FD_METRICS_GAUGE_REPLAY_IS_SNAPSHOT_ROOT_HELD_OFF, 166U, FD_METRICS_SAMPLE_BOOL, NULL, 0UL },
   { FD_METRICS_COUNTER_REPLAY_LEADER_WINDOW_ALREADY_PRODUCED_OFF, 118U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_REPLAY_LEADER_WINDOW_SUPERSEDED_OFF, 119U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
   { FD_METRICS_COUNTER_REPLAY_PROGCACHE_ROOTED_OFF, 99U, FD_METRICS_SAMPLE_U64, NULL, 0UL },
@@ -4787,7 +4789,7 @@ fd_metrics_sample_schema_t const fd_metrics_sample_tiles[] = {
   { "execle", 31U, fields_execle, 247UL, 2599UL },
   { "shred", 32U, fields_shred, 177UL, 1962UL },
   { "accdb", 33U, fields_accdb, 150UL, 1553UL },
-  { "replay", 34U, fields_replay, 311UL, 3325UL },
+  { "replay", 34U, fields_replay, 313UL, 3340UL },
   { "rotor", 35U, fields_rotor, 158UL, 1769UL },
   { "rserve", 36U, fields_rserve, 145UL, 1593UL },
   { "gossip", 37U, fields_gossip, 184UL, 1952UL },

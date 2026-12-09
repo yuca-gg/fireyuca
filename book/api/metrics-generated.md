@@ -1237,6 +1237,8 @@
 | <span class="metrics-name">replay_&#8203;root_&#8203;advance_&#8203;deferred</span> | counter | Times the storage root could not advance to the consensus root yet |
 | <span class="metrics-name">replay_&#8203;snapshot_&#8203;failed</span><br/>{snap_&#8203;type="<span class="metrics-enum">full</span>"} | counter | Snapshot creation jobs the snapshot producer reported failed or aborted, by snapshot type (Full snapshot) |
 | <span class="metrics-name">replay_&#8203;snapshot_&#8203;failed</span><br/>{snap_&#8203;type="<span class="metrics-enum">incremental</span>"} | counter | Snapshot creation jobs the snapshot producer reported failed or aborted, by snapshot type (Incremental snapshot) |
+| <span class="metrics-name">replay_&#8203;snapshot_&#8203;root_&#8203;held_&#8203;nanos</span> | counter | Time a snapshot in production held the bank of its slot, which keeps the root from passing it |
+| <span class="metrics-name">replay_&#8203;is_&#8203;snapshot_&#8203;root_&#8203;held</span> | gauge | Whether a snapshot in production holds the bank of its slot now |
 | <span class="metrics-name">replay_&#8203;leader_&#8203;window_&#8203;already_&#8203;produced</span> | counter | Leader windows given up because the cluster already produced one of their slots, eg. our own past slots replayed after a restart (Alpenglow) |
 | <span class="metrics-name">replay_&#8203;leader_&#8203;window_&#8203;superseded</span> | counter | Leader windows given up after votor sent them because certificates already let a later window start (Alpenglow) |
 | <span class="metrics-name">replay_&#8203;progcache_&#8203;rooted</span> | counter | Program cache entries rooted |

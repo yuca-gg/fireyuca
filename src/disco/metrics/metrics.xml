@@ -1457,6 +1457,8 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="FecRootedPastSkipped" summary="Rotor FEC sets of a slot at or below the published root, or of a block whose parent is below it, skipped rather than dropped: no redelivery can replay them" />
     <counter name="RootAdvanceDeferred" summary="Times the storage root could not advance to the consensus root yet" />
     <counter name="SnapshotFailed" enum="SnapType" summary="Snapshot creation jobs the snapshot producer reported failed or aborted, by snapshot type" />
+    <counter name="SnapshotRootHeldNanos" source="ticks" summary="Time a snapshot in production held the bank of its slot, which keeps the root from passing it" />
+    <bool name="IsSnapshotRootHeld" summary="Whether a snapshot in production holds the bank of its slot now" />
     <counter name="LeaderWindowAlreadyProduced" summary="Leader windows given up because the cluster already produced one of their slots, eg. our own past slots replayed after a restart (Alpenglow)" />
     <counter name="LeaderWindowSuperseded" summary="Leader windows given up after votor sent them because certificates already let a later window start (Alpenglow)" />
 

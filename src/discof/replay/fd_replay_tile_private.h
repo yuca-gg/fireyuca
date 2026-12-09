@@ -617,9 +617,14 @@ struct fd_replay_tile {
   /* snapshot producer */
   struct {
     uint  supported:1;
-    uint  active:1;
+    uint  active:1;      /* a snapshot is in production */
+    uint  bank_held:1;   /* its bank is pinned: the root cannot pass it */
     uint  incremental:1;
+    uint  hold_warned:1;
     ulong bank_idx;
+    ulong slot;          /* of the snapshot in production */
+    ulong block_height;  /* of its bank */
+    long  hold_start;    /* tickcount when the bank was pinned */
     ulong scheduled_at_slot;
     ulong full_interval_blocks;
     ulong next_full_block_height;
@@ -655,6 +660,7 @@ struct fd_replay_tile {
     ulong fec_rooted_past;
     ulong storage_root_behind;
     ulong snapshot_failed[ 2 ];    /* by FD_METRICS_ENUM_SNAP_TYPE_V_*_IDX */
+    ulong snapshot_root_hold_ticks;
 
     ulong voted_slot; /* monotone, ULONG_MAX if none */
   } metrics;

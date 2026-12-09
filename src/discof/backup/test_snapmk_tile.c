@@ -10,6 +10,9 @@
 #define _GNU_SOURCE
 #define FD_TILE_TEST
 #pragma GCC diagnostic ignored "-Wunused-function"
+/* an empty status cache: the state machine around it is under test */
+#include "fd_txncache_writer.h"
+#define fd_txncache_writer_serialize( w, buf, buf_sz ) ( (void)(w), (void)(buf), (void)(buf_sz), 0UL )
 #include "fd_snapmk_tile.c"
 
 #include <stdlib.h>
@@ -116,7 +119,8 @@ setup( void ) {
   memset( bank, 0, sizeof(fd_bank_t) );
   bank->f.slot         = 1234UL;
   bank->f.block_height = 1000UL;
-  ctx->bank = bank;
+  ctx->bank     = bank;
+  ctx->snap.slot = bank->f.slot;
 
   FD_TEST( mkdtemp( dir ) );
   ctx->snap_dir_fd = open( dir, O_RDONLY|O_DIRECTORY );
@@ -342,6 +346,46 @@ test_commit( int won ) {
   shmem->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
 }
 
+/* The status cache is written before the accounts.  Once it is, a full
+   releases the bank (RELEASED, then ctx->bank is NULL) before its first
+   account job, and the snapzp tiles write from the aligned end of the
+   file. */
+
+static void
+test_release_order( int incremental ) {
+  ctx->snap_fd = g_snap_fd;
+  FD_TEST( !ftruncate( ctx->snap_fd, 0L ) );
+  FD_TEST( !lseek( ctx->snap_fd, 0L, SEEK_SET ) );
+  static uchar hdr[ 1536 ];
+  FD_TEST( write( ctx->snap_fd, hdr, sizeof(hdr) )==(long)sizeof(hdr) ); /* tar headers and manifest */
+  ctx->snap_idx    = 0U;
+  ctx->incremental = incremental;
+  ctx->bank        = bank;
+  ctx->raw_buf.size = ctx->raw_buf.pos = 0UL;
+  ctx->comp_buf.pos = 0UL;
+  ctx->status_cache_sz = ctx->status_cache_expected_sz = 0UL;
+  FD_TEST( !ZSTD_isError( ZSTD_CCtx_reset( ctx->zst, ZSTD_reset_session_only ) ) );
+  shmem->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
+  out_seq0   = seqs[ OUT_IDX ];
+  ctx->state = SNAPMK_STATE_STATUS_CACHE;
+  int busy = 0, poll_in = 1;
+  after_credit( ctx, stem, &poll_in, &busy );
+  ulong off = atomic_load( &file_off );
+  FD_TEST( off>=file_sz() && fd_ulong_is_aligned( off, 4096UL ) );
+  fd_frag_meta_t const * m = last_out();
+  if( incremental ) {
+    /* it reads the delta at the bank's fork: no release */
+    FD_TEST( ctx->state==SNAPMK_STATE_ACCDB_DELTA && ctx->bank && !m );
+  } else {
+    FD_TEST( ctx->state==SNAPMK_STATE_ACCDB_CACHE && !ctx->bank );
+    FD_TEST( m && m->sig==FD_SNAPMK_MSG_RELEASED );
+    FD_TEST( ((fd_snapmk_msg_released_t const *)fd_chunk_to_laddr_const( ctx->out.mem, m->chunk ))->slot==bank->f.slot );
+  }
+  ctx->bank  = bank;
+  ctx->state = SNAPMK_STATE_SLEEP;
+  shmem->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -359,6 +403,8 @@ main( int     argc,
   test_abort_keeps_accdb_reason();
   test_commit( 1 );
   test_commit( 0 );
+  test_release_order( 0 );
+  test_release_order( 1 );
 
   close( ctx->snap_fd );
   FD_TEST( !unlinkat( ctx->snap_dir_fd, ".snapshot-x0.partial", 0 ) );

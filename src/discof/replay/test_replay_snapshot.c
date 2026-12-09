@@ -1,7 +1,8 @@
 /* test_replay_snapshot covers replay's side of a snapshot in
-   production (snapmk_done and snapshot_due_for_root) on a heap workspace at small capacities:
-   no gigantic pages and nothing locked past the 8 MiB the Hexis CI
-   gives (CLAUDE.md, Tests).  The rest of the tile is test_replay_tile's. */
+   production (snapmk_start, FD_SNAPMK_MSG_RELEASED, snapmk_done and
+   snapshot_due_for_root) on a heap workspace at small capacities: no
+   gigantic pages and nothing locked past 8 MiB.  The rest of the tile
+   is test_replay_tile's. */
 
 #define _GNU_SOURCE
 #include "fd_replay_tile.c"
@@ -49,6 +50,8 @@ test_snapmk_failed_full_retry( fd_wksp_t * wksp ) {
   root->f.slot         = 700UL;
   root->f.block_height = 50000UL;
   ctx->snapmk.bank_idx             = root->idx;
+  ctx->snapmk.slot                 = root->f.slot;
+  ctx->snapmk.block_height         = root->f.block_height;
   ctx->snapmk.base_slot            = 500UL;
   ctx->snapmk.full_interval_blocks = 5000UL;
   ctx->snapmk.retry_blocks         = 1000UL;
@@ -59,6 +62,7 @@ test_snapmk_failed_full_retry( fd_wksp_t * wksp ) {
     root->refcnt++;
     FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
     ctx->snapmk.active      = 1;
+    ctx->snapmk.bank_held   = 1;
     ctx->snapmk.incremental = 0;
     snapmk_done( ctx, NULL, 0 );
     FD_TEST( ctx->snapmk.base_slot==ULONG_MAX );
@@ -78,10 +82,64 @@ test_snapmk_failed_full_retry( fd_wksp_t * wksp ) {
 
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
-  ctx->snapmk.active = 1;
+  ctx->snapmk.active    = 1;
+  ctx->snapmk.bank_held = 1;
   snapmk_done( ctx, NULL, 1 );
   FD_TEST( ctx->snapmk.base_slot==700UL && !ctx->snapmk.fail_streak );
   FD_LOG_NOTICE(( "pass: test_snapmk_failed_full_retry" ));
+}
+
+/* RELEASED drops the snapshot's bank while it is still in production
+   (the root may pass it); the end does not drop it again.  A FAILED
+   without RELEASED drops it. */
+
+static void
+test_snapmk_released( fd_wksp_t * wksp ) {
+  ulong  data_sz = fd_dcache_req_data_sz( sizeof(fd_snapmk_msg_t), 4UL, 1UL, 1 );
+  void * dcache  = fd_dcache_join( fd_dcache_new( fd_wksp_alloc_laddr( wksp,
+                     fd_dcache_align(), fd_dcache_footprint( data_sz, 0UL ), 1UL ), data_sz, 0UL ) );
+  FD_TEST( dcache );
+  static fd_replay_tile_t ctx[ 1 ];
+  fd_memset( ctx, 0, sizeof(fd_replay_tile_t) );
+  ulong in_idx = 0UL;
+  ctx->in[ in_idx ].mem = fd_wksp_containing( dcache );
+  ulong chunk0 = fd_dcache_compact_chunk0( ctx->in[ in_idx ].mem, dcache );
+  void * banks_mem = fd_wksp_alloc_laddr( wksp, fd_banks_align(), fd_banks_footprint( 4UL, 8UL, 8UL, 8UL ), 1UL );
+  ctx->banks = fd_banks_join( fd_banks_new( banks_mem, FD_STAKE_DELEGATIONS_FD, 4UL, 8UL, 8UL, 128UL, 8UL, 0, 43UL ) );
+  FD_TEST( ctx->banks );
+  fd_bank_t * root = fd_banks_init_bank( ctx->banks );
+  root->f.slot = 900UL;
+  fd_snapmk_msg_t * msg = fd_chunk_to_laddr( ctx->in[ in_idx ].mem, chunk0 );
+
+  for( int fail=0; fail<2; fail++ ) {
+    ulong refcnt0 = root->refcnt;
+    root->refcnt++;
+    FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
+    ctx->snapmk.bank_idx    = root->idx;
+    ctx->snapmk.slot        = root->f.slot;
+    ctx->snapmk.active      = 1;
+    ctx->snapmk.bank_held   = 1;
+    ctx->snapmk.incremental = 0;
+    ctx->snapmk.hold_start  = fd_tickcount();
+    msg->released.slot = root->f.slot;
+    msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_RELEASED, in_idx, chunk0 );
+    FD_TEST( root->refcnt==refcnt0 && !ctx->snapmk.bank_held && ctx->snapmk.active );
+    FD_TEST( !ctx->snapmk.epoch_credits_view->credits );
+    msg_snapmk( ctx, NULL, fail ? FD_SNAPMK_MSG_FAILED : FD_SNAPMK_MSG_CREATED, in_idx, chunk0 );
+    FD_TEST( root->refcnt==refcnt0 && !ctx->snapmk.active );
+    FD_TEST( ctx->snapmk.base_slot==( fail ? ULONG_MAX : 900UL ) );
+  }
+
+  /* failed before the release */
+  ulong refcnt0 = root->refcnt;
+  root->refcnt++;
+  FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
+  ctx->snapmk.active    = 1;
+  ctx->snapmk.bank_held = 1;
+  msg_snapmk( ctx, NULL, FD_SNAPMK_MSG_FAILED, in_idx, chunk0 );
+  FD_TEST( root->refcnt==refcnt0 && !ctx->snapmk.bank_held && !ctx->snapmk.active );
+  FD_TEST( ctx->metrics.snapshot_root_hold_ticks );
+  FD_LOG_NOTICE(( "pass: test_snapmk_released" ));
 }
 
 /* No snapshot starts while the accdb is not IDLE (a sweep of the last
@@ -123,6 +181,7 @@ main( int     argc,
   accdb_new();
 
   test_snapmk_failed_full_retry( wksp );  fd_wksp_reset( wksp, 42U );
+  test_snapmk_released( wksp );           fd_wksp_reset( wksp, 42U );
   test_snapshot_waits_accdb_idle();
 
   free( g_accdb ); free( g_shmem_mem ); close( g_fd );

@@ -366,6 +366,17 @@ metrics_write( fd_replay_tile_t * ctx ) {
   FD_MCNT_SET( REPLAY, FEC_ROOTED_PAST_SKIPPED,              ctx->metrics.fec_rooted_past    );
   FD_MCNT_SET( REPLAY, ROOT_ADVANCE_DEFERRED,               ctx->metrics.storage_root_behind );
   FD_MCNT_ENUM_COPY( REPLAY, SNAPSHOT_FAILED,               ctx->metrics.snapshot_failed     );
+  ulong hold_ticks = ctx->metrics.snapshot_root_hold_ticks;
+  if( FD_UNLIKELY( ctx->snapmk.bank_held ) ) {
+    long held = fd_tickcount()-ctx->snapmk.hold_start;
+    hold_ticks += (ulong)fd_long_max( held, 0L );
+    if( FD_UNLIKELY( !ctx->snapmk.hold_warned && (double)held>10e9*fd_tempo_tick_per_ns( NULL ) ) ) {
+      FD_LOG_WARNING(( "snapshot of slot %lu has held the root for more than 10 s", ctx->snapmk.slot ));
+      ctx->snapmk.hold_warned = 1;
+    }
+  }
+  FD_MCNT_SET( REPLAY, SNAPSHOT_ROOT_HELD_NANOS,            hold_ticks                       );
+  FD_MGAUGE_SET( REPLAY, IS_SNAPSHOT_ROOT_HELD,              ctx->snapmk.bank_held            );
 
   fd_progcache_admin_metrics_t const * pcm = &fd_progcache_admin_metrics_g;
   FD_MCNT_SET( REPLAY, PROGCACHE_ROOTED, pcm->root_cnt );
@@ -3249,7 +3260,7 @@ can_process_rotor_fec( fd_replay_tile_t       * ctx,
     int is_new_block = fec->fec_set_idx==0U && !fec->is_leader;
     if( FD_UNLIKELY( is_new_block ) ) {
       ctx->metrics.banks_full++;
-      if( FD_UNLIKELY( fd_sched_is_drained( ctx->sched ) && !ctx->snapmk.active ) ) *evict_banks_out = 1; /* see can_process_fec */
+      if( FD_UNLIKELY( fd_sched_is_drained( ctx->sched ) && !ctx->snapmk.bank_held ) ) *evict_banks_out = 1; /* see can_process_fec */
       return PROCESS_FEC_WAIT;
     }
   }
@@ -3369,8 +3380,9 @@ try_advance_published_root( fd_replay_tile_t *  ctx,
 
   if( FD_LIKELY( ctx->published_root_slot==ctx->consensus_root_slot ) ) return 0;
 
-  /* accdb does not root while producing a snapshot. */
-  if( FD_UNLIKELY( ctx->snapmk.active ) ) return 0;
+  /* The snapshot in production holds the bank of its slot until it
+     wrote the manifest and status cache. */
+  if( FD_UNLIKELY( ctx->snapmk.bank_held ) ) return 0;
 
   /* If the new root is not available because the bank is/has been
      evicted, we can't advance the root.  Try again later. */
@@ -4075,8 +4087,13 @@ snapmk_start( fd_replay_tile_t *  ctx,
   }
 
   bank->refcnt++;
-  ctx->snapmk.bank_idx    = bank->idx;
-  ctx->snapmk.incremental = !!incremental;
+  ctx->snapmk.bank_idx     = bank->idx;
+  ctx->snapmk.incremental  = !!incremental;
+  ctx->snapmk.slot         = bank->f.slot;
+  ctx->snapmk.block_height = bank->f.block_height;
+  ctx->snapmk.bank_held    = 1;
+  ctx->snapmk.hold_warned  = 0;
+  ctx->snapmk.hold_start   = fd_tickcount();
 
   /* Snapmk reads the bank's epoch credits in place, so they stay
      pinned in memory until snapmk_done. */
@@ -4111,7 +4128,25 @@ snapmk_start( fd_replay_tile_t *  ctx,
   ctx->snapmk.active = 1;
 }
 
-/* snapmk_done reacts to the snapmk tile reporting completion. */
+/* snapmk_bank_release drops the snapshot's pin of its bank (on
+   FD_SNAPMK_MSG_RELEASED, or at the end if snapmk did not release it
+   before).  Idempotent. */
+
+static void
+snapmk_bank_release( fd_replay_tile_t * ctx ) {
+  if( FD_UNLIKELY( !ctx->snapmk.bank_held ) ) return;
+  fd_bank_t * bank = fd_banks_bank_query( ctx->banks, ctx->snapmk.bank_idx );
+  FD_CHECK_CRIT( bank, "invalid snapmk.bank_idx" );
+  FD_CHECK_CRIT( bank->refcnt > 0UL, "invalid snapmk.bank_idx refcnt" );
+  fd_epoch_credits_view_fini( ctx->snapmk.epoch_credits_view );
+  bank->refcnt--;
+  ctx->snapmk.bank_held = 0;
+  ctx->metrics.snapshot_root_hold_ticks += (ulong)fd_long_max( fd_tickcount()-ctx->snapmk.hold_start, 0L );
+}
+
+/* snapmk_done reacts to the snapmk tile reporting completion.  The
+   bank may be gone (released earlier and rooted past): the slot and
+   block height were recorded at the start. */
 
 static void
 snapmk_done( fd_replay_tile_t *  ctx,
@@ -4120,11 +4155,7 @@ snapmk_done( fd_replay_tile_t *  ctx,
   (void)stem;
 
   FD_CHECK_CRIT( ctx->snapmk.active, "spurious snap complete msg (not creating snapshot)" );
-
-  /* release bank */
-  fd_bank_t * bank = fd_banks_bank_query( ctx->banks, ctx->snapmk.bank_idx );
-  FD_CHECK_CRIT( bank, "invalid snapmk.bank_idx" );
-  FD_CHECK_CRIT( bank->refcnt > 0UL, "invalid snapmk.bank_idx refcnt" );
+  snapmk_bank_release( ctx );
 
   /* A completed full snapshot becomes the base of later incrementals.
      A failed one may have reset the delta of accounts changed since the
@@ -4133,7 +4164,7 @@ snapmk_done( fd_replay_tile_t *  ctx,
      row, at most the full interval. */
   if( FD_LIKELY( !ctx->snapmk.incremental ) ) {
     if( FD_LIKELY( success ) ) {
-      ctx->snapmk.base_slot   = bank->f.slot;
+      ctx->snapmk.base_slot   = ctx->snapmk.slot;
       ctx->snapmk.fail_streak = 0UL;
     } else {
       ctx->snapmk.base_slot = ULONG_MAX;
@@ -4142,7 +4173,7 @@ snapmk_done( fd_replay_tile_t *  ctx,
       if( FD_LIKELY( interval ) ) {
         ulong shift = fd_ulong_min( ctx->snapmk.fail_streak-1UL, 63UL );
         ulong delay = ctx->snapmk.retry_blocks>( interval>>shift ) ? interval : ctx->snapmk.retry_blocks<<shift;
-        ctx->snapmk.next_full_block_height = bank->f.block_height+fd_ulong_max( delay, 1UL );
+        ctx->snapmk.next_full_block_height = ctx->snapmk.block_height+fd_ulong_max( delay, 1UL );
       }
     }
   }
@@ -4150,15 +4181,13 @@ snapmk_done( fd_replay_tile_t *  ctx,
 
   if( FD_LIKELY( success ) ) {
     if( FD_UNLIKELY( ctx->snapmk.incremental ) ) {
-      ctx->snapmk.snap_finished_incr = bank->f.slot;
+      ctx->snapmk.snap_finished_incr = ctx->snapmk.slot;
       ctx->snapmk.snap_produced_incr_cnt++;
     } else {
-      ctx->snapmk.snap_finished_full = bank->f.slot;
+      ctx->snapmk.snap_finished_full = ctx->snapmk.slot;
     }
   }
 
-  fd_epoch_credits_view_fini( ctx->snapmk.epoch_credits_view );
-  bank->refcnt--;
   ctx->snapmk.active = 0;
 }
 
@@ -4189,6 +4218,10 @@ msg_snapmk( fd_replay_tile_t *  ctx,
     }
     break;
   }
+  case FD_SNAPMK_MSG_RELEASED:
+    FD_CHECK_CRIT( ctx->snapmk.active, "spurious snapshot bank release (not creating snapshot)" );
+    snapmk_bank_release( ctx );
+    break;
   case FD_SNAPMK_MSG_CREATED:
     snapmk_done( ctx, stem, 1 );
     break;

@@ -10857,6 +10857,10 @@ message MetricsReplay {
   uint64 stake_delegation_disk_duration_nanos = 163;
   // Snapshot creation jobs the snapshot producer reported failed or aborted, by snapshot type
   MetricsReplaySnapshotFailed snapshot_failed = 164;
+  // Time a snapshot in production held the bank of its slot, which keeps the root from passing it
+  uint64 snapshot_root_held_nanos = 165;
+  // Whether a snapshot in production holds the bank of its slot now
+  bool is_snapshot_root_held = 166;
 }
 
 // Metrics of one rotor tile instance, one row per sweep
