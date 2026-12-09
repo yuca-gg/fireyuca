@@ -662,15 +662,17 @@ struct fd_accdb_shmem_private {
 
   /* Snapshot keeps (fd_accdb.c "Snapshot keeps").  snap_gen is the
      generation G of the snapshot whose versions root_level keeps
-     linked, UINT_MAX when none are kept.  It is written only by the
-     accdb tile, before it publishes RUNNING, and stays set until its
-     sweep of the kept versions ends.
+     linked, UINT_MAX when none are kept; snap_delta_head is delta.head
+     when that snapshot started, the end of an incremental's set.  Both
+     are written only by the accdb tile, before it publishes RUNNING,
+     and snap_gen stays set until its sweep of the kept versions ends.
      snap_hold (FD_ACCDB_SNAP_HOLD_*) and snap_held (bit p: partition p
      was captured by the snapshot and is not resolved yet) are set by
      the accdb tile when the snapshot starts, then changed by snapmk
      while RUNNING; compaction reads them.  A stale read only holds
      more, as snapmk only ever releases. */
   uint  snap_gen;
+  ulong snap_delta_head;
   ulong snap_hold __attribute__((aligned(64)));
   ulong snap_held[ FD_ACCDB_PARTITION_CNT_MAX/64UL ] __attribute__((aligned(64)));
 

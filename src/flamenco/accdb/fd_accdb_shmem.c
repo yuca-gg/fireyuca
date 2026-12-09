@@ -401,6 +401,7 @@ fd_accdb_shmem_new( void * shmem,
   accdb->epoch          = 1UL;
   accdb->snapshot_sync  = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
   accdb->snap_gen       = UINT_MAX;
+  accdb->snap_delta_head = 0UL;
   accdb->snap_hold      = FD_ACCDB_SNAP_HOLD_NONE;
   memset( accdb->snap_held, 0, sizeof(accdb->snap_held) );
   accdb->joiner_cnt     = 0UL;

@@ -510,6 +510,25 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
                            uchar *            out_data,
                            ulong *            out_data_len );
 
+/* fd_accdb_read_one_snap is fd_accdb_read_one_nocache of the account's
+   version in the snapshot of generation snap_gen, the first version on
+   its chain with a generation at or below snap_gen.  For the snapshot
+   producer while that snapshot runs: rooting keeps the version linked
+   (fd_accdb.c "Snapshot keeps"), so the read returns the account as it
+   was at the snapshot's slot, or MISS if it had no funded version
+   there.  Works on a read-only join.  Once the snapshot is aborted, a
+   released version reads as MISS. */
+
+int
+fd_accdb_read_one_snap( fd_accdb_t *  accdb,
+                        uint          snap_gen,
+                        uchar const * pubkey,
+                        ulong *       out_lamports,
+                        int *         out_executable,
+                        uchar *       out_owner,
+                        uchar *       out_data,
+                        ulong *       out_data_len );
+
 /* Reads owner (32 bytes) and data length without acquiring account data.
    Uses cache when available, otherwise reads only the owner from disk.
    Returns FD_ACCDB_READ_ONE_NOCACHE_*; outputs are undefined on MISS. */

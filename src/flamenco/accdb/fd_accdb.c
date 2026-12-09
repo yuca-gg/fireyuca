@@ -620,11 +620,16 @@ delta_insert( fd_accdb_t * accdb,
     if( FD_UNLIKELY( !memcmp( pool[ cur ].pubkey, pubkey, 32UL ) ) ) return 1;
   }
 
-  ulong idx = shmem->delta.head++;
+  /* snapmk walks the chains while roots insert (an incremental reads
+     entries [0,snap_delta_head)): the entry is filled before the chain
+     head names it, and head counts it after. */
+  ulong idx = shmem->delta.head;
   fd_accdb_delta_t * delta = &pool[ idx ];
   delta->next = head;
   memcpy( delta->pubkey, pubkey, 32UL );
-  *chain = (uint)idx;
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *chain ) = (uint)idx;
+  FD_VOLATILE( shmem->delta.head ) = idx+1UL;
   return 1;
 }
 
@@ -2180,6 +2185,7 @@ snap_begin( fd_accdb_t * accdb,
   fd_accdb_shmem_t * shmem = accdb->shmem;
   FD_TEST( shmem->snap_gen==UINT_MAX && !accdb->keep.cnt && !accdb->keep.swept );
   uint root_gen = accdb->fork_pool[ shmem->root_fork_id.val ].shmem->generation;
+  shmem->snap_delta_head = shmem->delta.head;
   memset( shmem->snap_held, 0, sizeof(shmem->snap_held) );
   FD_VOLATILE( shmem->snap_hold ) = full ? FD_ACCDB_SNAP_HOLD_ALL : FD_ACCDB_SNAP_HOLD_NONE;
   accdb->keep.bytes = 0UL;
@@ -3350,6 +3356,50 @@ fd_accdb_read_one_nocache( fd_accdb_t *       accdb,
   FD_HW_MFENCE();
 
   int rc = read_copy( accdb, nocache_find( accdb, fork_id, pubkey ), out_lamports, out_executable, out_owner, out_data, out_data_len );
+
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
+  return rc;
+}
+
+/* snap_find walks the hash chain of pubkey and returns the first
+   version with a generation at or below snap_gen, NULL for none.  While
+   a snapshot of snap_gen keeps, that is the account's version in the
+   snapshot (or the newer version that superseded it, once the snapshot
+   is over and the sweep released the keep).  The caller holds its
+   epoch. */
+
+static fd_accdb_accmeta_t const *
+snap_find( fd_accdb_t *  accdb,
+           uint          snap_gen,
+           uchar const * pubkey ) {
+  ulong hash    = fd_hash32( pubkey, accdb->shmem->seed )&(accdb->shmem->chain_cnt-1UL);
+  uint  acc_idx = FD_VOLATILE_CONST( accdb->acc_map[ hash ] );
+  while( acc_idx!=UINT_MAX ) {
+    fd_accdb_accmeta_t const * candidate = &accdb->acc_pool[ acc_idx ];
+    uint next_idx = FD_VOLATILE_CONST( candidate->map.next );
+    fd_racesan_hook( "accdb_snapfind:post_next" );
+    if( FD_LIKELY( candidate->key.generation<=snap_gen && !memcmp( pubkey, candidate->key.pubkey, 32UL ) ) ) return candidate;
+    if( FD_UNLIKELY( fd_accdb_acc_unlinked( candidate ) ) ) { acc_idx = FD_VOLATILE_CONST( accdb->acc_map[ hash ] ); continue; }
+    acc_idx = next_idx;
+  }
+  return NULL;
+}
+
+int
+fd_accdb_read_one_snap( fd_accdb_t *  accdb,
+                        uint          snap_gen,
+                        uchar const * pubkey,
+                        ulong *       out_lamports,
+                        int *         out_executable,
+                        uchar *       out_owner,
+                        uchar *       out_data,
+                        ulong *       out_data_len ) {
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( *accdb->my_epoch_slot ) = FD_VOLATILE_CONST( accdb->shmem->epoch );
+  FD_HW_MFENCE();
+
+  int rc = read_copy( accdb, snap_find( accdb, snap_gen, pubkey ), out_lamports, out_executable, out_owner, out_data, out_data_len );
 
   FD_COMPILER_MFENCE();
   FD_VOLATILE( *accdb->my_epoch_slot ) = ULONG_MAX;
