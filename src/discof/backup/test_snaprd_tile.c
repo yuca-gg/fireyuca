@@ -120,8 +120,8 @@ setup( void ) {
 /* run_read reads ctx->part[] to the end, one frag per after_credit
    like stem does with STEM_BURST 1, checking each frag against the
    file as snapmk would see it: first the DISK_CAPTURE frag naming the
-   partitions, then the bytes, eom on the last frag.  Returns the number
-   of data frags. */
+   partitions, then each partition's bytes with eom on its last frag,
+   then DISK_END(sig 0).  Returns the number of data frags. */
 
 static ulong
 run_read( void ) {
@@ -143,46 +143,42 @@ run_read( void ) {
   fd_backup_capture_msg_t const * cap = fd_chunk_to_laddr_const( ctx->out.mem, m->chunk );
   FD_TEST( m->tspub==offsetof( fd_backup_capture_msg_t, part )+ctx->part_cnt*sizeof(ushort) && cap->cnt==ctx->part_cnt );
   for( ulong i=0UL; i<ctx->part_cnt; i++ ) FD_TEST( cap->part[ i ]==ctx->part[ i ].file_off/PART_FULL_SZ );
-  seq0++;
 
   ulong expect_idx  = 0UL;
   ulong expect_cur  = 0UL;
   ulong expect_read = 0UL;
   ulong frag_cnt    = 0UL;
-  for(;;) {
-    while( expect_idx<ctx->part_cnt && expect_cur==ctx->part[ expect_idx ].sz ) {
-      expect_idx++;
-      expect_cur = 0UL;
-    }
-    ulong expect_sz = expect_idx<ctx->part_cnt ? ctx->part[ expect_idx ].sz : 0UL;
-    ulong frag_sz   = fd_ulong_min( MTU, expect_sz-expect_cur );
-
+  ulong seq         = seq0+1UL;
+  for(;; seq++ ) {
+    while( expect_idx<ctx->part_cnt && !ctx->part[ expect_idx ].sz ) expect_idx++;
     cr_avail[0] = 1UL;
     poll_in = 1; busy = 0;
     after_credit( ctx, stem, &poll_in, &busy );
-    FD_TEST( busy && !poll_in && !cr_avail[0] );
-
-    m = mcache + fd_mcache_line_idx( seq0+frag_cnt, DEPTH );
-    FD_TEST( m->seq==seq0+frag_cnt );
-    FD_TEST( m->tspub==frag_sz );
+    FD_TEST( busy && !cr_avail[0] );
+    m = mcache + fd_mcache_line_idx( seq, DEPTH );
+    FD_TEST( m->seq==seq );
+    if( fd_frag_meta_ctl_orig( m->ctl )==FD_BACKUP_ORIG_DISK_END ) {
+      FD_TEST( !m->sig && !m->sz );
+      break;
+    }
+    FD_TEST( expect_idx<ctx->part_cnt );
+    ulong part_sz = ctx->part[ expect_idx ].sz;
+    ulong frag_sz = fd_ulong_min( MTU, part_sz-expect_cur );
+    FD_TEST( !poll_in );
+    FD_TEST( m->tspub==frag_sz && frag_sz );
     FD_TEST( m->sz==fd_ulong_min( frag_sz, USHORT_MAX ) );
     FD_TEST( fd_frag_meta_ctl_orig( m->ctl )==FD_BACKUP_ORIG_DISK_FRAG );
     FD_TEST( m->chunk>=ctx->out.chunk0 && m->chunk<=ctx->out.wmark );
-    if( frag_sz ) {
-      FD_TEST( m->sig==ctx->part[ expect_idx ].file_off+expect_cur );
-      image_check( fd_chunk_to_laddr_const( ctx->out.mem, m->chunk ), m->sig, frag_sz );
-      expect_read += fd_ulong_align_up( frag_sz, 4096UL );
-    }
-    expect_cur += frag_sz;
+    FD_TEST( m->sig==ctx->part[ expect_idx ].file_off+expect_cur );
+    image_check( fd_chunk_to_laddr_const( ctx->out.mem, m->chunk ), m->sig, frag_sz );
+    expect_read += fd_ulong_align_up( frag_sz, 4096UL );
+    expect_cur  += frag_sz;
+    FD_TEST( fd_frag_meta_ctl_eom( m->ctl )==( expect_cur==part_sz ) );
+    if( expect_cur==part_sz ) { expect_idx++; expect_cur = 0UL; }
     frag_cnt++;
-
-    if( fd_frag_meta_ctl_eom( m->ctl ) ) break;
   }
 
-  while( expect_idx<ctx->part_cnt && expect_cur==ctx->part[ expect_idx ].sz ) {
-    expect_idx++;
-    expect_cur = 0UL;
-  }
+  while( expect_idx<ctx->part_cnt && !ctx->part[ expect_idx ].sz ) expect_idx++;
   FD_TEST( expect_idx==ctx->part_cnt );
   FD_TEST( ctx->state==SNAPRD_STATE_DONE );
   FD_TEST( ctx->metrics.bytes_read==expect_read );
@@ -216,11 +212,10 @@ main( int     argc,
   /* 7 full frags take 4 short reads each, the two tails one each */
   FD_TEST( read_cnt==7UL*4UL+2UL );
 
-  /* no data on disk: the capture, then one empty frag carrying eom, no
-     read */
+  /* no data on disk: the capture, then DISK_END, no read */
   ctx->part_cnt = 0UL;
   ulong read_cnt0 = read_cnt;
-  FD_TEST( run_read()==1UL );
+  FD_TEST( run_read()==0UL );
   FD_TEST( read_cnt==read_cnt0 );
 
   /* aborted mid-read: the frag whose read ended after the abort is not

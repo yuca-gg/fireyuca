@@ -382,12 +382,14 @@ test_release_order( int incremental ) {
 }
 
 /* A full's disk pass: snaprd's capture narrows the compaction hold to
-   the captured partitions (bits, then MAP). */
+   the captured partitions (bits, then MAP); a partition's last frag
+   (eom) releases it; DISK_END(sig 0) ends the pass. */
 
 static void
 test_capture_release( void ) {
   /* a snaprd dcache region: frags are read through their full type */
-  static uchar rd_mem[ 64UL+sizeof(fd_backup_capture_msg_t) ] __attribute__((aligned(64)));
+  static uchar rd_mem[ 128UL+2UL*sizeof(fd_backup_capture_msg_t) ] __attribute__((aligned(64)));
+  ulong dm_off = fd_ulong_align_up( 64UL+sizeof(fd_backup_capture_msg_t), 64UL );
   ctx->rd_in_mem = (fd_wksp_t *)rd_mem;
   memset( ctx->accparse, 0, sizeof(fd_snapmk_accparse_t) );
   memset( shmem->snap_held, 0, sizeof(shmem->snap_held) );
@@ -407,7 +409,20 @@ test_capture_release( void ) {
   FD_TEST( shmem->snap_hold==FD_ACCDB_SNAP_HOLD_MAP );
   FD_TEST( shmem->snap_held[ 0 ]==( 1UL<<3 ) && shmem->snap_held[ 1 ]==( 1UL<<6 ) );
 
+  /* partition 3's one frag: a record of a later generation, eom */
+  fd_accdb_disk_meta_t * dm = (fd_accdb_disk_meta_t *)( rd_mem+dm_off );
+  memset( dm, 0, sizeof(fd_accdb_disk_meta_t) );
+  dm->generation = UINT_MAX;
+  ulong sig = 3UL*shmem->partition_sz;
+  FD_TEST( !returnable_frag( ctx, RD_IN, 11UL, sig, dm_off/64UL, 0UL, fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_FRAG, 0, 1, 0 ), 0UL, sizeof(fd_accdb_disk_meta_t), stem ) );
+  FD_TEST( shmem->snap_held[ 0 ]==0UL && shmem->snap_held[ 1 ]==( 1UL<<6 ) );
+  FD_TEST( ctx->state==SNAPMK_STATE_ACCDB_DISK && ctx->rd_active );
+
+  FD_TEST( !returnable_frag( ctx, RD_IN, 12UL, 0UL, 0UL, 0UL, fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_END, 0, 1, 0 ), 0UL, 0UL, stem ) );
+  FD_TEST( ctx->state==SNAPMK_STATE_ACCDB_DISK_FLUSH && !ctx->rd_active );
+
   /* DISK_END(sig 1): wait for check_credit to see the abort */
+  ctx->state = SNAPMK_STATE_ACCDB_DISK;
   FD_TEST( returnable_frag( ctx, RD_IN, 13UL, 1UL, 0UL, 0UL, fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_END, 0, 1, 0 ), 0UL, 0UL, stem )==1 );
   ctx->state = SNAPMK_STATE_SLEEP;
   shmem->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_IDLE;

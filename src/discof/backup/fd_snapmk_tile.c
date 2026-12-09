@@ -2187,17 +2187,19 @@ snaprd_frag( fd_snapmk_t *       ctx,
           returns 0 only once the prestage is empty). */
       FD_CHECK_ERR( !parse->ps_cnt, "prestaged batch outlived its frag" );
       if( FD_UNLIKELY( fd_frag_meta_ctl_eom( ctl ) ) ) {
+        /* A partition's last frag: its records are resolved (claimed
+           by index entry, the bytes are in snaprd's buffers), so
+           compaction may move them now. */
         if( FD_UNLIKELY( parse->meta_sz || parse->acc_active || parse->pub_pending ) ) {
-          FD_LOG_CRIT(( "snaprd stream ended mid-account record at accdb offset %lu "
+          FD_LOG_CRIT(( "snaprd partition ended mid-account record at accdb offset %lu "
                         "(meta_sz=%u acc_active=%i acc_off=%u acc_sz=%u pub_pending=%i)",
                         parse->src_off, parse->meta_sz, parse->acc_active,
                         parse->acc_off, parse->acc_sz, parse->pub_pending ));
         }
-        ctx->rd_active    = 0;
+        ulong p = ( sig+frag_sz-1UL )/ctx->accdb_shmem->partition_sz;
+        FD_CHECK_CRIT( p<FD_ACCDB_PARTITION_CNT_MAX, "snaprd frag past the accdb" );
+        FD_ATOMIC_FETCH_AND_AND( &ctx->accdb_shmem->snap_held[ p>>6 ], ~( 1UL<<( p&63UL ) ) );
         ctx->disk_out_idx = -1;
-        barrier_install( ctx, stem );
-        broadcast_prepare( ctx );
-        ctx->state = SNAPMK_STATE_ACCDB_DISK_FLUSH;
       }
       return 0;
     }
@@ -2260,8 +2262,7 @@ snaprd_frag_discard( fd_snapmk_t * ctx,
                      ulong         seq,
                      ulong         ctl ) {
   if( FD_UNLIKELY( ctx->abort_step<SNAPMK_ABORT_RD ) ) return 1;
-  ulong orig = fd_frag_meta_ctl_orig( ctl );
-  if( orig==FD_BACKUP_ORIG_DISK_END || ( orig==FD_BACKUP_ORIG_DISK_FRAG && fd_frag_meta_ctl_eom( ctl ) ) ) ctx->rd_active = 0;
+  if( fd_frag_meta_ctl_orig( ctl )==FD_BACKUP_ORIG_DISK_END ) ctx->rd_active = 0;
   ctx->rd_seq       = fd_seq_inc( seq, 1UL );
   ctx->rd_seq_cache = ctx->rd_seq;
   atomic_store_explicit( ctx->rd_fseq, ctx->rd_seq, memory_order_release );
@@ -2301,9 +2302,17 @@ returnable_frag( fd_snapmk_t *       ctx,
     if( FD_UNLIKELY( ctx->state==SNAPMK_STATE_ABORT ) ) return snaprd_frag_discard( ctx, seq, ctl );
     switch( fd_frag_meta_ctl_orig( ctl ) ) {
     case FD_BACKUP_ORIG_DISK_END:
-      /* snaprd saw the snapshot aborted first, wait for check_credit to
-         see it too */
-      return 1;
+      /* sig 1: snaprd saw the snapshot aborted first, wait for
+         check_credit to see it too */
+      if( FD_UNLIKELY( sig ) ) return 1;
+      FD_CHECK_CRIT( ctx->state==SNAPMK_STATE_ACCDB_DISK && !ctx->accparse->input_active, "lifecycle bug" );
+      ctx->rd_seq       = seq;
+      ctx->rd_active    = 0;
+      ctx->disk_out_idx = -1;
+      barrier_install( ctx, stem );
+      broadcast_prepare( ctx );
+      ctx->state = SNAPMK_STATE_ACCDB_DISK_FLUSH;
+      return 0;
     case FD_BACKUP_ORIG_DISK_CAPTURE:
       ctx->rd_seq = seq;
       snaprd_capture( ctx, chunk, tspub );

@@ -23,6 +23,7 @@
 #define SNAPRD_STATE_DRAIN   4 /* waiting for in-flight accdb writes to land */
 #define SNAPRD_STATE_ABORT   5 /* snapshot aborted, DISK_END(sig 1) to publish */
 #define SNAPRD_STATE_CAPTURE_PUB 6 /* DISK_CAPTURE to publish, then READ */
+#define SNAPRD_STATE_END     7 /* read done, DISK_END(sig 0) to publish */
 
 #define STEM_BURST 1UL
 #define SNAPRD_PART_MAX (1UL<<13)
@@ -210,6 +211,10 @@ backup_disk_capture( fd_snaprd_t * ctx ) {
 
   ctx->part_cnt = 0UL;
   ulong export_total_bytes = 0UL;
+  /* The partitions that are write heads keep taking writes after the
+     capture, and once they rotate they stay held until read: read them
+     first.  Two passes, heads then the rest. */
+  for( ulong pass=0UL; pass<2UL; pass++ )
   for( ulong i=0UL; i<part_max; i++ ) {
     /* the accdb partitions might grow after we save offsets into
        ctx->part, but we can safely ignore any future data (newly added
@@ -219,6 +224,7 @@ backup_disk_capture( fd_snaprd_t * ctx ) {
     fd_accdb_shmem_partition_info_t info[ 1 ];
     fd_accdb_shmem_partition_info( ctx->accdb, i, info );
 
+    if( pass==0UL ? !info->is_write_head : !!info->is_write_head ) continue;
     ulong sz = info->write_offset_raw;
     if( FD_UNLIKELY( info->is_write_head && sz>part_sz ) ) return 0; /* mid-rotation, retry */
     FD_CHECK_CRIT( sz<=part_sz, "accdb partition write_offset exceeds partition size" );
@@ -245,8 +251,6 @@ static void
 backup_disk_drain( fd_snaprd_t * ctx ) {
   if( FD_UNLIKELY( fd_accdb_shmem_writer_barrier_poll( ctx->accdb, ctx->barrier ) ) ) return;
 
-  /* An accdb with no data on disk yields an empty stream, which snapmk
-     still has to see terminated (a zero size frag carrying eom). */
   ctx->part_idx = 0UL;
   next_partition( ctx );
   ctx->state = SNAPRD_STATE_CAPTURE_PUB;
@@ -300,7 +304,7 @@ after_credit( fd_snaprd_t *       ctx,
               int *               opt_poll_in,
               int *               charge_busy ) {
   if( FD_UNLIKELY( ( ctx->state==SNAPRD_STATE_CAPTURE || ctx->state==SNAPRD_STATE_DRAIN || ctx->state==SNAPRD_STATE_READ ||
-                     ctx->state==SNAPRD_STATE_CAPTURE_PUB ) &&
+                     ctx->state==SNAPRD_STATE_CAPTURE_PUB || ctx->state==SNAPRD_STATE_END ) &&
                    !snap_running( ctx ) ) ) {
     ctx->state = SNAPRD_STATE_ABORT;
   }
@@ -330,7 +334,16 @@ after_credit( fd_snaprd_t *       ctx,
 
   if( FD_UNLIKELY( ctx->state==SNAPRD_STATE_CAPTURE_PUB ) ) {
     *charge_busy = 1;
-    if( FD_LIKELY( publish_capture( ctx, stem ) ) ) ctx->state = SNAPRD_STATE_READ;
+    if( FD_LIKELY( publish_capture( ctx, stem ) ) ) ctx->state = ctx->part_sz ? SNAPRD_STATE_READ : SNAPRD_STATE_END;
+    return;
+  }
+
+  /* the stream ends with DISK_END(sig 0), no data */
+  if( FD_UNLIKELY( ctx->state==SNAPRD_STATE_END ) ) {
+    *charge_busy = 1;
+    if( FD_UNLIKELY( !stem->cr_avail[ 0 ] ) ) return;
+    fd_stem_publish( stem, 0UL, 0UL, ctx->out.chunk, 0UL, fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_END, 0, 1, 0 ), 0UL, 0UL );
+    ctx->state = SNAPRD_STATE_DONE;
     return;
   }
 
@@ -378,10 +391,12 @@ after_credit( fd_snaprd_t *       ctx,
 
     ctx->part_cur += frag_sz;
 
+    /* eom on a partition's last frag: snapmk has resolved its records
+       once it parsed this frag, and lets compaction run on it */
     int eom = 0;
-    if( FD_UNLIKELY( ctx->part_cur==ctx->part_sz && !next_partition( ctx ) ) ) {
-      ctx->state = SNAPRD_STATE_DONE;
+    if( FD_UNLIKELY( ctx->part_cur==ctx->part_sz ) ) {
       eom = 1;
+      if( FD_UNLIKELY( !next_partition( ctx ) ) ) ctx->state = SNAPRD_STATE_END;
     }
 
     ulong sz    = fd_ulong_min( frag_sz, (ulong)USHORT_MAX );
