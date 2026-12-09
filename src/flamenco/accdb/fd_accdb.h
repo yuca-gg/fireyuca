@@ -651,14 +651,35 @@ fd_accdb_snapshot_write_batch( fd_accdb_t *        accdb,
    BEHAVIOR
 
    Applies pending root / purge requests and snapshot state changes
-   first.  During
-   snapshot production, pre-evicts cache lines without compacting.  Otherwise
+   first.  While a snapshot runs, rooting keeps the snapshot's versions
+   that a new root supersedes (fd_accdb.c "Snapshot keeps"); once it is
+   over, each call releases a batch of them until none is left.  Then
    pre-evicts, grows the file if needed, and attempts compaction at each
-   layer.  Sets *charge_busy when work is done. */
+   layer, skipping the partitions the snapshot holds.  Sets *charge_busy
+   when work is done, and while keeps wait to be released. */
 
 void
 fd_accdb_background( fd_accdb_t * accdb,
                      int *        charge_busy );
+
+/* fd_accdb_snapshot_keep_init gives the T2 join the memory of its keep
+   log, max_cnt entries (4 bytes each), and the budgets of one snapshot:
+   at most max_cnt kept versions and max_bytes of their records.  A keep
+   past either aborts the snapshot.  A T2 join that never calls this
+   aborts a snapshot at its first keep. */
+
+void
+fd_accdb_snapshot_keep_init( fd_accdb_t * accdb,
+                             uint *       log,
+                             ulong        max_cnt,
+                             ulong        max_bytes );
+
+/* fd_accdb_snapshot_idle returns 1 if snapshot_sync is IDLE: no
+   snapshot runs and the last one's keeps are released, so a new one
+   can start without waiting for the accdb tile. */
+
+int
+fd_accdb_snapshot_idle( fd_accdb_t const * accdb );
 
 /* fd_accdb_shmetrics returns a pointer to the shared metrics counters
    for the given accdb instance.  The returned pointer remains valid

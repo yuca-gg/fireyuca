@@ -18,4 +18,5 @@ endif # FD_HAS_HOSTED
 
 ifdef FD_HAS_RACESAN
 $(call make-unit-test,test_accdb_racesan,test_accdb_racesan,fd_flamenco fd_ballet fd_util)
+$(call make-unit-test,test_accdb_keeps_racesan,test_accdb_keeps_racesan,fd_flamenco fd_ballet fd_util)
 endif

@@ -73,7 +73,7 @@ fd_accdb_shmem_footprint( ulong max_accounts,
      invalidity in the offset bits (partition_offset==partition_sz),
      not the index, so it remains distinguishable even when no spare
      index value is left. */
-  if( FD_UNLIKELY( partition_cnt>(1UL<<13) ) ) return 0UL;
+  if( FD_UNLIKELY( partition_cnt>FD_ACCDB_PARTITION_CNT_MAX ) ) return 0UL;
   if( FD_UNLIKELY( !joiner_cnt || joiner_cnt>FD_ACCDB_MAX_JOINERS ) ) return 0UL;
 
   if( FD_UNLIKELY( max_accounts>=UINT_MAX ) ) return 0UL;
@@ -173,8 +173,8 @@ fd_accdb_shmem_new( void * shmem,
     return NULL;
   }
 
-  if( FD_UNLIKELY( partition_cnt>(1UL<<13) ) ) {
-    FD_LOG_WARNING(( "partition_cnt must be at most %lu", 1UL<<13 ));
+  if( FD_UNLIKELY( partition_cnt>FD_ACCDB_PARTITION_CNT_MAX ) ) {
+    FD_LOG_WARNING(( "partition_cnt must be at most %lu", FD_ACCDB_PARTITION_CNT_MAX ));
     return NULL;
   }
 
@@ -400,6 +400,9 @@ fd_accdb_shmem_new( void * shmem,
 
   accdb->epoch          = 1UL;
   accdb->snapshot_sync  = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
+  accdb->snap_gen       = UINT_MAX;
+  accdb->snap_hold      = FD_ACCDB_SNAP_HOLD_NONE;
+  memset( accdb->snap_held, 0, sizeof(accdb->snap_held) );
   accdb->joiner_cnt     = 0UL;
   for( ulong i=0UL; i<FD_ACCDB_MAX_JOINERS; i++ ) accdb->joiner_epochs[ i ].val = ULONG_MAX;
 

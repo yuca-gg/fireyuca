@@ -2881,6 +2881,498 @@ test_reservation_credits( void ) {
   test_teardown( a, fd );
 }
 
+/* Snapshot keeps (fd_accdb.c "Snapshot keeps").  The test plays snapmk
+   on the sync word; drain_background is the accdb tile. */
+
+#define KEEP_LOG_MAX (4096UL)
+static uint keep_log[ KEEP_LOG_MAX ];
+
+static ulong *
+snap_sync( void ) {
+  return &test_shmem_mem->snapshot_sync;
+}
+
+/* keep_setup builds an accdb whose keep reserve fits: 32 slots of
+   writes_per_slot accmetas stay free below max_accounts. */
+
+static fd_accdb_t *
+keep_setup( int * fd,
+            ulong max_accounts,
+            ulong writes_per_slot,
+            ulong partition_sz,
+            ulong keep_max,
+            ulong keep_bytes_max ) {
+  fd_accdb_t * accdb = test_setup_ex( fd, max_accounts, 16UL, writes_per_slot, 64UL, partition_sz,
+                                      TEST_CACHE_FOOTPRINT, TEST_CACHE_MIN_RESERVED, 1UL, 4096UL );
+  FD_TEST( keep_max<=KEEP_LOG_MAX );
+  fd_accdb_snapshot_keep_init( accdb, keep_log, keep_max, keep_bytes_max );
+  return accdb;
+}
+
+static void
+snap_request( fd_accdb_t * accdb,
+              ulong        start,
+              ulong        expect ) {
+  FD_TEST( fd_accdb_snapshot_sync_state( snap_sync() )==FD_ACCDB_SNAPSHOT_SYNC_IDLE );
+  fd_accdb_snapshot_sync_advance( snap_sync(), start );
+  drain_background( accdb );
+  FD_TEST( fd_accdb_snapshot_sync_state( snap_sync() )==expect );
+}
+
+/* snap_drain_idle (DONE) the running snapshot and drains the accdb
+   tile until the sync word is IDLE.  Returns the drain calls. */
+
+static ulong
+snap_drain_idle( fd_accdb_t * accdb ) {
+  ulong calls = 0UL;
+  while( fd_accdb_snapshot_sync_state( snap_sync() )!=FD_ACCDB_SNAPSHOT_SYNC_IDLE ) {
+    drain_background( accdb );
+    FD_TEST( ++calls<100000UL );
+  }
+  FD_TEST( test_shmem_mem->snap_gen==UINT_MAX );
+  return calls;
+}
+
+static void
+snap_commit( fd_accdb_t * accdb ) {
+  FD_TEST( fd_accdb_snapshot_sync_cas( snap_sync(), FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE ) );
+  snap_drain_idle( accdb );
+}
+
+/* linked_versions counts the accmetas of pubkey linked in the index:
+   the pool's elements with that key and no unlinked mark (a released
+   accmeta keeps the mark until it is reused). */
+
+static ulong
+linked_versions( uchar const *               pubkey,
+                 fd_accdb_accmeta_t const ** out_oldest ) {
+  ulong max_accounts = test_shmem_mem->max_accounts;
+  fd_accdb_accmeta_t const * pool = par_acc_ele( max_accounts );
+  ulong cnt = 0UL;
+  fd_accdb_accmeta_t const * oldest = NULL;
+  for( ulong i=0UL; i<max_accounts; i++ ) {
+    fd_accdb_accmeta_t const * m = &pool[ i ];
+    if( memcmp( m->key.pubkey, pubkey, 32UL ) || FD_ACCDB_SIZE_UNLINKED( m->executable_size ) ) continue;
+    if( !oldest || m->key.generation<oldest->key.generation ) oldest = m;
+    cnt++;
+  }
+  if( out_oldest ) *out_oldest = oldest;
+  return cnt;
+}
+
+static void
+key_of( uchar out[ 32 ],
+        ulong i ) {
+  memset( out, 0, 32UL );
+  out[ 0 ] = 0xAB;
+  FD_STORE( ulong, out+1, i );
+}
+
+/* root_write writes pubkey on a new child of *root and roots it. */
+
+static void
+root_write( fd_accdb_t *         accdb,
+            fd_accdb_fork_id_t * root,
+            uchar const *        pubkey,
+            ulong                lamports ) {
+  fd_accdb_fork_id_t f = fd_accdb_attach_child( accdb, *root );
+  accdb_write( accdb, f, pubkey, lamports, NULL, 0UL, owner2 );
+  fd_accdb_advance_root( accdb, f );
+  drain_background( accdb );
+  *root = f;
+}
+
+static void
+test_keep_supersede( void ) {
+  int fd;
+  fd_accdb_t * accdb = keep_setup( &fd, 4096UL, 16UL, 1UL<<30, 16UL, 1UL<<30 );
+  uchar const * x = pubkey1;
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_fork_id_t s    = fd_accdb_attach_child( accdb, root );
+  accdb_write( accdb, s, x, 10UL, NULL, 0UL, owner2 );
+  fd_accdb_advance_root( accdb, s );
+  drain_background( accdb );
+  root = s;
+
+  snap_request( accdb, FD_ACCDB_SNAPSHOT_SYNC_START_FULL, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  uint snap_gen = test_shmem_mem->snap_gen;
+  FD_TEST( snap_gen!=UINT_MAX && test_shmem_mem->snap_hold==FD_ACCDB_SNAP_HOLD_ALL );
+
+  root_write( accdb, &root, x, 20UL );
+  ulong lamports;
+  FD_TEST( accdb_read( accdb, root, x, &lamports, NULL, NULL, NULL ) && lamports==20UL );
+  fd_accdb_accmeta_t const * old;
+  FD_TEST( linked_versions( x, &old )==2UL );
+  FD_TEST( old->key.generation<=snap_gen && old->lamports==10UL );
+  FD_TEST( fd_accdb_acc_offset( old )!=FD_ACCDB_OFF_DEAD );
+  FD_TEST( fd_accdb_metrics( accdb )->snapshot_keep_live==1UL );
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==2UL );
+
+  snap_commit( accdb );
+  FD_TEST( linked_versions( x, NULL )==1UL );
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==1UL );
+  FD_TEST( fd_accdb_metrics( accdb )->snapshot_keep_live==0UL );
+  FD_TEST( accdb_read( accdb, root, x, &lamports, NULL, NULL, NULL ) && lamports==20UL );
+  test_teardown( accdb, fd );
+}
+
+/* Rooting the same account three times keeps one version: the snapshot's. */
+
+static void
+test_keep_once( void ) {
+  int fd;
+  fd_accdb_t * accdb = keep_setup( &fd, 4096UL, 16UL, 1UL<<30, 16UL, 1UL<<30 );
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  root_write( accdb, &root, pubkey1, 10UL );
+  snap_request( accdb, FD_ACCDB_SNAPSHOT_SYNC_START_FULL, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  for( ulong i=0UL; i<3UL; i++ ) root_write( accdb, &root, pubkey1, 20UL+i );
+  fd_accdb_accmeta_t const * old;
+  FD_TEST( linked_versions( pubkey1, &old )==2UL );
+  FD_TEST( old->lamports==10UL );
+  FD_TEST( fd_accdb_metrics( accdb )->snapshot_keep_total==1UL );
+  FD_TEST( fd_accdb_metrics( accdb )->snapshot_keep_unexpected==0UL );
+  snap_commit( accdb );
+  FD_TEST( linked_versions( pubkey1, NULL )==1UL );
+  test_teardown( accdb, fd );
+}
+
+/* Closing an account while the snapshot runs keeps its tombstone in
+   front of the kept version: every reader sees the account closed. */
+
+static void
+test_keep_tombstone_shadow( void ) {
+  int fd;
+  fd_accdb_t * accdb = keep_setup( &fd, 4096UL, 16UL, 1UL<<30, 16UL, 1UL<<30 );
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  root_write( accdb, &root, pubkey1, 10UL );
+  snap_request( accdb, FD_ACCDB_SNAPSHOT_SYNC_START_FULL, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  root_write( accdb, &root, pubkey1, 0UL );
+  fd_accdb_fork_id_t child = fd_accdb_attach_child( accdb, root );
+  ulong lamports;
+  FD_TEST( !accdb_read( accdb, root,  pubkey1, &lamports, NULL, NULL, NULL ) );
+  FD_TEST( !accdb_read( accdb, child, pubkey1, &lamports, NULL, NULL, NULL ) );
+  FD_TEST( !fd_accdb_exists( accdb, child, pubkey1 ) );
+  uchar owner[ 32 ]; int exec; ulong data_len;
+  FD_TEST( fd_accdb_read_one_nocache( accdb, child, pubkey1, &lamports, &exec, owner, NULL, &data_len )==FD_ACCDB_READ_ONE_NOCACHE_MISS );
+  fd_accdb_accmeta_t const * old;
+  FD_TEST( linked_versions( pubkey1, &old )==2UL );
+  FD_TEST( old->lamports==10UL );
+
+  snap_commit( accdb );
+  FD_TEST( linked_versions( pubkey1, NULL )==0UL );
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==0UL );
+  FD_TEST( !accdb_read( accdb, child, pubkey1, &lamports, NULL, NULL, NULL ) );
+  test_teardown( accdb, fd );
+}
+
+/* After DONE the keeps go FD_ACCDB_SWEEP_BATCH per call, and the sync
+   word stays DONE until the last batch is released. */
+
+#define SWEEP_ACCS (1500UL)
+
+static void
+test_keep_sweep( void ) {
+  int fd;
+  fd_accdb_t * accdb = keep_setup( &fd, 1UL<<17, 2048UL, 1UL<<30, KEEP_LOG_MAX, 1UL<<30 );
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_fork_id_t f    = fd_accdb_attach_child( accdb, root );
+  uchar pk[ 32 ];
+  for( ulong i=0UL; i<SWEEP_ACCS; i++ ) { key_of( pk, i ); accdb_write( accdb, f, pk, 1UL+i, NULL, 0UL, owner2 ); }
+  fd_accdb_advance_root( accdb, f );
+  drain_background( accdb );
+  root = f;
+  ulong base = fd_accdb_shmetrics( accdb )->accounts_total;
+  FD_TEST( base==SWEEP_ACCS );
+
+  snap_request( accdb, FD_ACCDB_SNAPSHOT_SYNC_START_FULL, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  f = fd_accdb_attach_child( accdb, root );
+  for( ulong i=0UL; i<SWEEP_ACCS; i++ ) { key_of( pk, i ); accdb_write( accdb, f, pk, 100000UL+i, NULL, 0UL, owner2 ); }
+  fd_accdb_advance_root( accdb, f );
+  drain_background( accdb );
+  root = f;
+  FD_TEST( fd_accdb_metrics( accdb )->snapshot_keep_live==SWEEP_ACCS );
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==2UL*SWEEP_ACCS );
+
+  FD_TEST( fd_accdb_snapshot_sync_cas( snap_sync(), FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE ) );
+  drain_background( accdb );
+  FD_TEST( fd_accdb_metrics( accdb )->snapshot_sweep_pending==SWEEP_ACCS-FD_ACCDB_SWEEP_BATCH );
+  FD_TEST( fd_accdb_snapshot_sync_state( snap_sync() )==FD_ACCDB_SNAPSHOT_SYNC_DONE );
+  FD_TEST( test_shmem_mem->snap_gen!=UINT_MAX );
+  drain_background( accdb );
+  FD_TEST( fd_accdb_metrics( accdb )->snapshot_sweep_pending==0UL );
+  FD_TEST( test_shmem_mem->snap_gen==UINT_MAX );
+  FD_TEST( fd_accdb_snapshot_sync_state( snap_sync() )==FD_ACCDB_SNAPSHOT_SYNC_DONE );
+  drain_background( accdb );
+  FD_TEST( fd_accdb_snapshot_idle( accdb ) );
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==base );
+  for( ulong i=0UL; i<SWEEP_ACCS; i+=97UL ) {
+    key_of( pk, i );
+    ulong lamports;
+    FD_TEST( accdb_read( accdb, root, pk, &lamports, NULL, NULL, NULL ) && lamports==100000UL+i );
+    FD_TEST( linked_versions( pk, NULL )==1UL );
+  }
+  test_teardown( accdb, fd );
+}
+
+/* A root applied after the commit but before the sweep skips the keep
+   behind the version it supersedes, and does not keep new ones: the
+   sweep releases each keep once. */
+
+static void
+test_keep_root_during_sweep( void ) {
+  int fd;
+  uchar pk2[ 32 ]; key_of( pk2, 2UL );
+  fd_accdb_t * accdb = keep_setup( &fd, 4096UL, 16UL, 1UL<<30, 16UL, 1UL<<30 );
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_fork_id_t f    = fd_accdb_attach_child( accdb, root );
+  accdb_write( accdb, f, pk2, 1UL, NULL, 0UL, owner2 );
+  accdb_write( accdb, f, pubkey1, 2UL, NULL, 0UL, owner2 );
+  fd_accdb_advance_root( accdb, f );
+  drain_background( accdb );
+  root = f;
+
+  snap_request( accdb, FD_ACCDB_SNAPSHOT_SYNC_START_FULL, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  root_write( accdb, &root, pubkey1, 20UL );
+  FD_TEST( fd_accdb_metrics( accdb )->snapshot_keep_total==1UL );
+
+  FD_TEST( fd_accdb_snapshot_sync_cas( snap_sync(), FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE ) );
+  f = fd_accdb_attach_child( accdb, root );
+  accdb_write( accdb, f, pubkey1, 30UL, NULL, 0UL, owner2 );
+  accdb_write( accdb, f, pk2, 10UL, NULL, 0UL, owner2 );
+  fd_accdb_advance_root( accdb, f );
+  drain_background( accdb ); /* applies the root: no new keep, the old one stays */
+  root = f;
+  FD_TEST( fd_accdb_metrics( accdb )->snapshot_keep_total==1UL );
+  FD_TEST( linked_versions( pubkey1, NULL )==2UL );
+  FD_TEST( linked_versions( pk2, NULL )==1UL );
+  snap_drain_idle( accdb );
+  FD_TEST( linked_versions( pubkey1, NULL )==1UL );
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==2UL );
+  FD_TEST( fd_accdb_metrics( accdb )->snapshot_keep_unexpected==0UL );
+  ulong lamports;
+  FD_TEST( accdb_read( accdb, root, pubkey1, &lamports, NULL, NULL, NULL ) && lamports==30UL );
+  FD_TEST( accdb_read( accdb, root, pk2, &lamports, NULL, NULL, NULL ) && lamports==10UL );
+  test_teardown( accdb, fd );
+}
+
+/* A keep past a budget aborts the snapshot with its reason; the root
+   still advances and the version goes as without a snapshot. */
+
+static void
+keep_budget( ulong keep_max,
+             ulong bytes_max,
+             ulong reason ) {
+  int fd;
+  fd_accdb_t * accdb = keep_setup( &fd, 4096UL, 16UL, 1UL<<30, keep_max, bytes_max );
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  fd_accdb_fork_id_t f    = fd_accdb_attach_child( accdb, root );
+  uchar pk[ 3 ][ 32 ];
+  for( ulong i=0UL; i<3UL; i++ ) { key_of( pk[ i ], i ); accdb_write( accdb, f, pk[ i ], 1UL, NULL, 100UL, owner2 ); }
+  fd_accdb_advance_root( accdb, f );
+  drain_background( accdb );
+  root = f;
+  snap_request( accdb, FD_ACCDB_SNAPSHOT_SYNC_START_FULL, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  for( ulong i=0UL; i<2UL; i++ ) root_write( accdb, &root, pk[ i ], 2UL );
+  FD_TEST( fd_accdb_snapshot_sync_state( snap_sync() )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  root_write( accdb, &root, pk[ 2 ], 2UL );
+  FD_TEST( fd_accdb_snapshot_sync_state ( snap_sync() )==FD_ACCDB_SNAPSHOT_SYNC_ABORT );
+  FD_TEST( fd_accdb_snapshot_sync_reason( snap_sync() )==reason );
+  FD_TEST( fd_accdb_metrics( accdb )->snapshot_keep_refused[ reason ]==1UL );
+  FD_TEST( linked_versions( pk[ 2 ], NULL )==1UL );
+  /* the accdb tile releases the keeps without waiting for the ack */
+  for( ulong i=0UL; i<4UL; i++ ) drain_background( accdb );
+  FD_TEST( test_shmem_mem->snap_gen==UINT_MAX );
+  for( ulong i=0UL; i<3UL; i++ ) FD_TEST( linked_versions( pk[ i ], NULL )==1UL );
+  FD_TEST( fd_accdb_snapshot_sync_state( snap_sync() )==FD_ACCDB_SNAPSHOT_SYNC_ABORT );
+  FD_TEST( fd_accdb_snapshot_sync_cas( snap_sync(), FD_ACCDB_SNAPSHOT_SYNC_WORD( FD_ACCDB_SNAPSHOT_SYNC_ABORT, reason ),
+                                       FD_ACCDB_SNAPSHOT_SYNC_WORD( FD_ACCDB_SNAPSHOT_SYNC_ABORT_ACK, reason ) ) );
+  snap_drain_idle( accdb );
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==3UL );
+  test_teardown( accdb, fd );
+}
+
+static void
+test_keep_budget_accounts( void ) {
+  keep_budget( 2UL, 1UL<<30, FD_ACCDB_SNAP_FAIL_KEEP_ACCOUNTS );
+}
+
+static void
+test_keep_budget_bytes( void ) {
+  keep_budget( 16UL, 2UL*(sizeof(fd_accdb_disk_meta_t)+100UL), FD_ACCDB_SNAP_FAIL_KEEP_BYTES );
+}
+
+/* Without FD_ACCDB_KEEP_RESERVE_SLOTS slots of accmetas free, a
+   snapshot does not start (and a full keeps its delta), and a running
+   one aborts before a keep would take the reserve. */
+
+static void
+test_keep_index_reserve( void ) {
+  int fd;
+  ulong wps     = 16UL;
+  ulong reserve = 32UL*wps;
+  ulong max     = reserve+8UL;
+  fd_accdb_t * accdb = keep_setup( &fd, max, wps, 1UL<<30, 16UL, 1UL<<30 );
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  uchar pk[ 32 ];
+  for( ulong i=0UL; i<9UL; i++ ) { key_of( pk, i ); root_write( accdb, &root, pk, 1UL ); }
+  ulong delta_head = test_shmem_mem->delta.head;
+  FD_TEST( delta_head==9UL );
+  snap_request( accdb, FD_ACCDB_SNAPSHOT_SYNC_START_FULL, FD_ACCDB_SNAPSHOT_SYNC_FAIL );
+  FD_TEST( fd_accdb_snapshot_sync_reason( snap_sync() )==FD_ACCDB_SNAP_FAIL_INDEX_FULL );
+  FD_TEST( test_shmem_mem->delta.head==delta_head );
+  FD_TEST( test_shmem_mem->snap_gen==UINT_MAX );
+  fd_accdb_snapshot_sync_advance( snap_sync(), FD_ACCDB_SNAPSHOT_SYNC_DONE );
+  snap_drain_idle( accdb );
+
+  /* 7 accounts leave room to start; a keep would make it 8 + 1 */
+  key_of( pk, 8UL ); root_write( accdb, &root, pk, 0UL );
+  key_of( pk, 7UL ); root_write( accdb, &root, pk, 0UL );
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==7UL );
+  snap_request( accdb, FD_ACCDB_SNAPSHOT_SYNC_START_FULL, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  key_of( pk, 0UL ); root_write( accdb, &root, pk, 2UL );
+  FD_TEST( fd_accdb_snapshot_sync_state( snap_sync() )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  key_of( pk, 1UL ); root_write( accdb, &root, pk, 2UL );
+  FD_TEST( fd_accdb_snapshot_sync_state ( snap_sync() )==FD_ACCDB_SNAPSHOT_SYNC_ABORT );
+  FD_TEST( fd_accdb_snapshot_sync_reason( snap_sync() )==FD_ACCDB_SNAP_FAIL_INDEX_FULL );
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==8UL );
+  for( ulong i=0UL; i<4UL; i++ ) drain_background( accdb );
+  FD_TEST( fd_accdb_shmetrics( accdb )->accounts_total==7UL );
+  test_teardown( accdb, fd );
+}
+
+/* DONE and ABORT both leave RUNNING by a CAS: one wins, in both orders,
+   and the loser leaves the word as the winner set it. */
+
+static void
+test_sync_commit_vs_abort( void ) {
+  ulong w = FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
+  ulong abort_w = FD_ACCDB_SNAPSHOT_SYNC_WORD( FD_ACCDB_SNAPSHOT_SYNC_ABORT, FD_ACCDB_SNAP_FAIL_KEEP_BYTES );
+  FD_TEST(  fd_accdb_snapshot_sync_cas( &w, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE ) );
+  FD_TEST( !fd_accdb_snapshot_sync_cas( &w, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, abort_w ) );
+  FD_TEST( fd_accdb_snapshot_sync_state( &w )==FD_ACCDB_SNAPSHOT_SYNC_DONE );
+  w = FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
+  FD_TEST(  fd_accdb_snapshot_sync_cas( &w, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, abort_w ) );
+  FD_TEST( !fd_accdb_snapshot_sync_cas( &w, FD_ACCDB_SNAPSHOT_SYNC_RUNNING, FD_ACCDB_SNAPSHOT_SYNC_DONE ) );
+  FD_TEST( fd_accdb_snapshot_sync_state ( &w )==FD_ACCDB_SNAPSHOT_SYNC_ABORT );
+  FD_TEST( fd_accdb_snapshot_sync_reason( &w )==FD_ACCDB_SNAP_FAIL_KEEP_BYTES );
+}
+
+/* snap_load writes one account the way a snapshot load does: a record
+   in the file and an index entry at the root.  Returns its offset. */
+
+static ulong
+snap_load( fd_accdb_t *  accdb,
+           int           fd,
+           uchar const * pubkey,
+           ulong         lamports,
+           ulong         data_len ) {
+  static uchar buf[ 4UL<<20 ];
+  FD_TEST( data_len+sizeof(fd_accdb_disk_meta_t)<=sizeof(buf) );
+  ulong sz  = sizeof(fd_accdb_disk_meta_t)+data_len;
+  ulong off = fd_accdb_snapshot_reserve_write( accdb, sz, 0UL );
+  fd_accdb_disk_meta_t * meta = (fd_accdb_disk_meta_t *)buf;
+  memset( buf, 0x5A, sz );
+  memcpy( meta->pubkey, pubkey, 32UL );
+  meta->size       = (uint)data_len;
+  meta->generation = test_shmem_mem->generation-1U;
+  memcpy( meta->owner, owner2, 32UL );
+  FD_TEST( pwrite( fd, buf, sz, (long)off )==(long)sz );
+  uchar const * pks[ 1 ] = { pubkey };
+  ulong slots[ 1 ] = { 1UL }, lams[ 1 ] = { lamports }, lens[ 1 ] = { data_len }, offs[ 1 ] = { off };
+  int   execs[ 1 ] = { 0 };
+  ulong ignored, replaced, loaded, rl, il;
+  uchar results[ 1 ];
+  FD_TEST( !fd_accdb_snapshot_write_batch( accdb, SENTINEL, 1UL, pks, slots, lams, lens, execs, offs, &ignored, &replaced, &loaded, &rl, &il, results ) );
+  FD_TEST( loaded==1UL );
+  return off;
+}
+
+static fd_accdb_partition_t const *
+partition( ulong idx ) {
+  return (fd_accdb_partition_t const *)( (uchar const *)test_shmem_mem + test_shmem_mem->partition_pool_off ) + idx;
+}
+
+/* A running snapshot holds partitions from compaction: all of them
+   (ALL), or those with their bit set (MAP).  A held partition at the
+   head of the queue does not hold back the ones behind it. */
+
+static void
+test_snap_hold( void ) {
+  int fd;
+  ulong psz = 11UL<<20;
+  fd_accdb_t * accdb = keep_setup( &fd, 4096UL, 16UL, psz, 16UL, 1UL<<30 );
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  ulong data_len = (4UL<<20)-sizeof(fd_accdb_disk_meta_t);
+  uchar pk[ 6 ][ 32 ];
+  ulong off[ 6 ];
+  fd_accdb_snapshot_load_begin( accdb );
+  for( ulong i=0UL; i<6UL; i++ ) { key_of( pk[ i ], i ); off[ i ] = snap_load( accdb, fd, pk[ i ], 1UL, data_len ); }
+  fd_accdb_snapshot_load_end( accdb );
+  ulong p0 = off[ 0 ]/psz, p1 = off[ 2 ]/psz;
+  FD_TEST( off[ 1 ]/psz==p0 && off[ 3 ]/psz==p1 && p0!=p1 );
+
+  /* free a record in p0 and one in p1: both cross the threshold.  The
+     root walks the fork's writes newest first, so p0 is queued first. */
+  fd_accdb_fork_id_t f = fd_accdb_attach_child( accdb, root );
+  accdb_write( accdb, f, pk[ 2 ], 2UL, NULL, 0UL, owner2 );
+  accdb_write( accdb, f, pk[ 0 ], 2UL, NULL, 0UL, owner2 );
+  fd_accdb_advance_root( accdb, f );
+  drain_background( accdb ); /* applies the root only */
+  root = f;
+  FD_TEST( partition( p0 )->queued && partition( p1 )->queued );
+
+  snap_request( accdb, FD_ACCDB_SNAPSHOT_SYNC_START_FULL, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  for( ulong i=0UL; i<8UL; i++ ) drain_background( accdb );
+  FD_TEST( !partition( p0 )->compaction_offset && !partition( p1 )->compaction_offset );
+  FD_TEST( fd_accdb_metrics( accdb )->snapshot_compaction_held );
+
+  /* MAP with p0 held: p1, behind it in the queue, compacts */
+  test_shmem_mem->snap_held[ p0>>6 ] |= 1UL<<(p0&63UL);
+  FD_VOLATILE( test_shmem_mem->snap_hold ) = FD_ACCDB_SNAP_HOLD_MAP;
+  for( ulong i=0UL; i<8UL; i++ ) drain_background( accdb );
+  FD_TEST( !partition( p0 )->compaction_offset );
+  FD_TEST( fd_accdb_shmetrics( accdb )->compactions_completed==1UL );
+
+  /* the bit cleared: p0 compacts while the snapshot still runs */
+  test_shmem_mem->snap_held[ p0>>6 ] &= ~(1UL<<(p0&63UL));
+  for( ulong i=0UL; i<8UL; i++ ) drain_background( accdb );
+  FD_TEST( fd_accdb_shmetrics( accdb )->compactions_completed==2UL );
+  FD_TEST( fd_accdb_snapshot_sync_state( snap_sync() )==FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  snap_commit( accdb );
+
+  /* the relocated records read back */
+  for( ulong i=0UL; i<6UL; i++ ) {
+    ulong lamports;
+    FD_TEST( accdb_read( accdb, root, pk[ i ], &lamports, NULL, NULL, NULL ) );
+  }
+  test_teardown( accdb, fd );
+}
+
+/* A held partition outside RUNNING (DONE before the sweep, or with ALL
+   left over) compacts. */
+
+static void
+test_snap_hold_outside_running( void ) {
+  int fd;
+  ulong psz = 11UL<<20;
+  fd_accdb_t * accdb = keep_setup( &fd, 4096UL, 16UL, psz, 16UL, 1UL<<30 );
+  fd_accdb_fork_id_t root = fd_accdb_attach_child( accdb, SENTINEL );
+  ulong data_len = (4UL<<20)-sizeof(fd_accdb_disk_meta_t);
+  uchar pk[ 4 ][ 32 ];
+  fd_accdb_snapshot_load_begin( accdb );
+  for( ulong i=0UL; i<4UL; i++ ) { key_of( pk[ i ], i ); snap_load( accdb, fd, pk[ i ], 1UL, data_len ); }
+  fd_accdb_snapshot_load_end( accdb );
+  snap_request( accdb, FD_ACCDB_SNAPSHOT_SYNC_START_FULL, FD_ACCDB_SNAPSHOT_SYNC_RUNNING );
+  root_write( accdb, &root, pk[ 0 ], 2UL ); /* kept: nothing freed */
+  for( ulong i=0UL; i<8UL; i++ ) drain_background( accdb );
+  FD_TEST( !fd_accdb_shmetrics( accdb )->compactions_requested );
+  snap_commit( accdb ); /* the sweep frees the kept record */
+  FD_TEST( test_shmem_mem->snap_hold==FD_ACCDB_SNAP_HOLD_ALL );
+  for( ulong i=0UL; i<8UL; i++ ) drain_background( accdb );
+  FD_TEST( fd_accdb_shmetrics( accdb )->compactions_completed==1UL );
+  test_teardown( accdb, fd );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -3020,6 +3512,18 @@ main( int     argc,
 
   FD_LOG_NOTICE(( "test_release_alloc ..." ));
   test_release_alloc();
+
+  FD_LOG_NOTICE(( "test_keep_supersede ..." ));         test_keep_supersede();
+  FD_LOG_NOTICE(( "test_keep_once ..." ));              test_keep_once();
+  FD_LOG_NOTICE(( "test_keep_tombstone_shadow ..." ));  test_keep_tombstone_shadow();
+  FD_LOG_NOTICE(( "test_keep_sweep ..." ));             test_keep_sweep();
+  FD_LOG_NOTICE(( "test_keep_root_during_sweep ..." )); test_keep_root_during_sweep();
+  FD_LOG_NOTICE(( "test_keep_budget_accounts ..." ));   test_keep_budget_accounts();
+  FD_LOG_NOTICE(( "test_keep_budget_bytes ..." ));      test_keep_budget_bytes();
+  FD_LOG_NOTICE(( "test_keep_index_reserve ..." ));     test_keep_index_reserve();
+  FD_LOG_NOTICE(( "test_sync_commit_vs_abort ..." ));   test_sync_commit_vs_abort();
+  FD_LOG_NOTICE(( "test_snap_hold ..." ));              test_snap_hold();
+  FD_LOG_NOTICE(( "test_snap_hold_outside_running ..." )); test_snap_hold_outside_running();
 
   FD_LOG_NOTICE(( "success" ));
 

@@ -1239,6 +1239,17 @@ deliberate exception with lint-allow="<rule id>")
 
     <counter name="ProgcachePreevictedBytes" summary="Bytes reclaimed from the program cache by the background preevict pass" />
     <counter name="ProgcachePreevicted" enum="ProgcacheClass" summary="Program cache slots reclaimed by the background preevict pass, by size class" />
+
+    <gauge name="SnapshotKeepUsed" summary="Account versions a newer root superseded that stay in the index for the snapshot being created or just finished, not yet released" />
+    <gauge name="SnapshotKeepCapacity" summary="Account versions one snapshot may keep in the index before it is aborted" />
+    <gauge name="SnapshotKeepUsedBytes" summary="Record bytes of the account versions counted in SnapshotKeepUsed" />
+    <gauge name="SnapshotKeepCapacityBytes" summary="Record bytes one snapshot may keep before it is aborted" />
+    <counter name="SnapshotAccountRetained" summary="Account versions kept in the index for a snapshot since boot" />
+    <counter name="SnapshotKeepRefused" enum="SnapshotAbortReason" summary="Snapshots the account database refused to start or aborted, by reason" />
+    <gauge name="SnapshotSweepPending" summary="Kept account versions of a finished or aborted snapshot the account database has yet to release" />
+    <gauge name="SnapshotSweepPeakNanos" summary="Longest single batch that released kept account versions since boot" />
+    <counter name="SnapshotExtraVersionRemoved" summary="Older rooted account versions found behind a snapshot's current one and removed; expected to stay 0" />
+    <counter name="CompactionHeldBySnapshot" summary="Compaction steps that skipped a partition a running snapshot has yet to read" />
 </tile>
 
 <enum name="ProgcacheClass">
@@ -2435,6 +2446,16 @@ deliberate exception with lint-allow="<rule id>")
 <enum name="SnapType">
     <int value="0" name="Full" label="Full snapshot" />
     <int value="1" name="Incremental" label="Incremental snapshot" />
+</enum>
+
+<enum name="SnapshotAbortReason">
+    <int value="0" name="None" label="No reason" />
+    <int value="1" name="DeltaFull" label="Too many accounts changed since the full snapshot" />
+    <int value="2" name="KeepAccounts" label="Kept account versions over budget" />
+    <int value="3" name="KeepBytes" label="Kept account bytes over budget" />
+    <int value="4" name="IndexFull" label="Account index lacks room for the keeps" />
+    <int value="5" name="GenMismatch" label="Snapshot generation does not match the bank" />
+    <int value="6" name="Producer" label="Snapshot producer failure" />
 </enum>
 
 <enum name="SnapmkJobState">

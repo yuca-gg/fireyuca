@@ -25,6 +25,11 @@
    (optional). */
 #define FD_ACCDB_TILE_MAX_EXTERNAL_EPOCHS (128UL)
 
+/* The budgets of one snapshot's keeps (fd_accdb_snapshot_keep_init):
+   kept versions, and bytes of their records. */
+#define FD_ACCDB_TILE_KEEP_ACCOUNTS (4000000UL)
+#define FD_ACCDB_TILE_KEEP_BYTES    (32UL<<30)
+
 struct fd_accdb_tile_ctx {
   fd_accdb_t * accdb;
 
@@ -37,6 +42,9 @@ struct fd_accdb_tile_ctx {
   int busy;
 
   ulong seed;
+
+  ulong keep_capacity;        /* snapshot keeps budget, versions */
+  ulong keep_capacity_bytes;  /* snapshot keeps budget, record bytes */
 };
 
 typedef struct fd_accdb_tile_ctx fd_accdb_tile_ctx_t;
@@ -51,6 +59,7 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
   ulong l = FD_LAYOUT_INIT;
   l = FD_LAYOUT_APPEND( l, alignof( fd_accdb_tile_ctx_t ), sizeof( fd_accdb_tile_ctx_t )                    );
   l = FD_LAYOUT_APPEND( l, fd_accdb_align(),               fd_accdb_footprint( tile->accdb.max_live_slots, 1 ) );
+  l = FD_LAYOUT_APPEND( l, alignof(uint),                  FD_ACCDB_TILE_KEEP_ACCOUNTS*sizeof(uint)          );
   return FD_LAYOUT_FINI( l, scratch_align() );
 }
 
@@ -78,6 +87,17 @@ metrics_write( fd_accdb_tile_ctx_t * ctx ) {
   FD_MCNT_SET( ACCDB, WRITEBACK_WRITTEN,         rt->write_ops         );
   FD_MCNT_SET( ACCDB, COMPACTION_WRITTEN,        rt->copy_ops          );
   FD_MCNT_SET( ACCDB, ACCOUNT_VERSION_REMOVED,   rt->accounts_deleted  );
+
+  FD_MGAUGE_SET    ( ACCDB, SNAPSHOT_KEEP_USED,             rt->snapshot_keep_live             );
+  FD_MGAUGE_SET    ( ACCDB, SNAPSHOT_KEEP_CAPACITY,         ctx->keep_capacity                 );
+  FD_MGAUGE_SET    ( ACCDB, SNAPSHOT_KEEP_USED_BYTES,       rt->snapshot_keep_bytes            );
+  FD_MGAUGE_SET    ( ACCDB, SNAPSHOT_KEEP_CAPACITY_BYTES,   ctx->keep_capacity_bytes           );
+  FD_MCNT_SET      ( ACCDB, SNAPSHOT_ACCOUNT_RETAINED,      rt->snapshot_keep_total            );
+  FD_MCNT_ENUM_COPY( ACCDB, SNAPSHOT_KEEP_REFUSED,          rt->snapshot_keep_refused          );
+  FD_MGAUGE_SET    ( ACCDB, SNAPSHOT_SWEEP_PENDING,         rt->snapshot_sweep_pending         );
+  FD_MGAUGE_SET    ( ACCDB, SNAPSHOT_SWEEP_PEAK_NANOS,      fd_metrics_convert_ticks_to_nanoseconds( rt->snapshot_sweep_batch_max_ticks ) );
+  FD_MCNT_SET      ( ACCDB, SNAPSHOT_EXTRA_VERSION_REMOVED, rt->snapshot_keep_unexpected       );
+  FD_MCNT_SET      ( ACCDB, COMPACTION_HELD_BY_SNAPSHOT,    rt->snapshot_compaction_held       );
 
   ulong cache_used    [ FD_ACCDB_CACHE_CLASS_CNT ];
   ulong cache_max     [ FD_ACCDB_CACHE_CLASS_CNT ];
@@ -139,6 +159,7 @@ unprivileged_init( fd_topo_t const *      topo,
   FD_SCRATCH_ALLOC_INIT( l, scratch );
   fd_accdb_tile_ctx_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof( fd_accdb_tile_ctx_t ), sizeof( fd_accdb_tile_ctx_t ) );
   void * _accdb             = FD_SCRATCH_ALLOC_APPEND( l, fd_accdb_align(),               fd_accdb_footprint( tile->accdb.max_live_slots, 1 ) );
+  uint * keep_log           = FD_SCRATCH_ALLOC_APPEND( l, alignof(uint),                  FD_ACCDB_TILE_KEEP_ACCOUNTS*sizeof(uint)          );
 
   void * _accdb_shmem = fd_topo_obj_laddr( topo, tile->accdb.accdb_obj_id );
   fd_accdb_shmem_t * accdb_shmem = fd_accdb_shmem_join( _accdb_shmem );
@@ -179,6 +200,9 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ctx->accdb = fd_accdb_join( fd_accdb_new( _accdb, accdb_shmem, FD_ACCDB_FD_RW, external_epoch_cnt, external_epoch_slots, NULL, 0UL, 1 ) );
   FD_TEST( ctx->accdb );
+  fd_accdb_snapshot_keep_init( ctx->accdb, keep_log, FD_ACCDB_TILE_KEEP_ACCOUNTS, FD_ACCDB_TILE_KEEP_BYTES );
+  ctx->keep_capacity       = FD_ACCDB_TILE_KEEP_ACCOUNTS;
+  ctx->keep_capacity_bytes = FD_ACCDB_TILE_KEEP_BYTES;
 
   ulong progcache_obj_id = fd_pod_query_ulong( topo->props, "progcache", ULONG_MAX );
   ctx->progcache_enabled = ( progcache_obj_id!=ULONG_MAX );
