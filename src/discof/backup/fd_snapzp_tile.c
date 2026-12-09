@@ -41,7 +41,7 @@ struct fd_snapzp {
   fd_backup_overrun_t * overrun;
   fd_backup_stats_t *   stats;
   fd_accdb_t *       accdb;
-  fd_accdb_fork_id_t fork_id;
+  uint               root_gen;      /* generation of the snapshot in production */
   ulong const *      snapshot_sync; /* accdb snapshot sync word */
 
   /* compression buffer */
@@ -294,7 +294,7 @@ msg_start( fd_snapzp_t *                 ctx,
            fd_backup_start_msg_t const * frag ) {
   FD_CHECK_CRIT( frag->snap_idx < ctx->snap_fd_cnt, "invalid snapshot pool slot" );
   ctx->snap_fd       = FD_SNAP_DIO_FD( frag->snap_idx );
-  ctx->fork_id       = (fd_accdb_fork_id_t){ .val = frag->fork_id };
+  ctx->root_gen      = frag->root_gen;
   ctx->snapshot_slot = frag->slot;
   ctx->slot_lo       = frag->slot_lo;
 
@@ -594,7 +594,7 @@ msg_acc_delta( fd_snapzp_t *                 ctx,
     ulong lamports   = 0UL;
     ulong data_len   = 0UL;
     int   executable = 0;
-    int source = fd_accdb_read_one_nocache( ctx->accdb, ctx->fork_id, batch->pubkey[ i ].uc,
+    int source = fd_accdb_read_one_snap( ctx->accdb, ctx->root_gen, batch->pubkey[ i ].uc,
                                             &lamports, &executable, hdr->owner.uc,
                                             ctx->raw + start + sizeof(snap_acc_hdr_t), &data_len );
     FD_CHECK_CRIT( data_len<=FD_RUNTIME_ACC_SZ_MAX, "accdb returned oversized account" );

@@ -248,7 +248,7 @@ struct fd_snapmk {
     ulong                    chain_idx;
     uint                     ele_idx;
     ulong                    ele_cnt;
-    ulong                    ele_total;
+    ulong                    ele_total; /* snap_delta_head: entries [0,ele_total) are this incremental's */
   } delta;
 
   /* replay in link */
@@ -1341,8 +1341,13 @@ snapmk_accdb_delta( fd_snapmk_t *       ctx,
       ctx->delta.ele_idx = __atomic_load_n( &ctx->delta.chain[ ctx->delta.chain_idx++ ], __ATOMIC_ACQUIRE );
       continue;
     }
-    fd_accdb_delta_t const * cur = &ctx->delta.pool[ ctx->delta.ele_idx ];
+    /* Roots insert at the chain heads while the walk runs; an entry at or
+       above ele_total came after the snapshot's slot and belongs to the
+       next incremental.  Its next leads back to this one's entries. */
+    uint                     idx = ctx->delta.ele_idx;
+    fd_accdb_delta_t const * cur = &ctx->delta.pool[ idx ];
     ctx->delta.ele_idx = __atomic_load_n( &cur->next, __ATOMIC_RELAXED );
+    if( FD_UNLIKELY( (ulong)idx>=ctx->delta.ele_total ) ) continue;
     fd_memcpy( &batch.pubkey[ batch.cnt ], cur->pubkey, sizeof(fd_pubkey_t) );
     batch.cnt++;
   }
@@ -1587,7 +1592,7 @@ after_credit( fd_snapmk_t *       ctx,
       frag->slot     = ctx->snap.slot;
       frag->slot_lo  = ctx->incremental ? ctx->base_slot+1UL : 0UL;
       frag->snap_idx = ctx->snap_idx;
-      frag->fork_id  = ctx->bank->accdb_fork_id.val;
+      frag->root_gen = ctx->root_gen;
       ulong ctl = fd_frag_meta_ctl( FD_BACKUP_ORIG_START, 0, 0, 0 );
       zp_publish( ctx, stem, i, 0UL, chunk, sizeof(fd_backup_start_msg_t), ctl, 0UL, 0UL );
       ctx->zp_started        = 1;
@@ -1688,9 +1693,7 @@ after_credit( fd_snapmk_t *       ctx,
     if( FD_UNLIKELY( !snapmk_status_cache( ctx ) ) ) {
       zip_align( ctx );
       ctx->accounts_start_time = fd_log_wallclock();
-      /* an incremental reads the delta's accounts at the bank's fork:
-         it keeps the bank to the end */
-      if( !ctx->incremental ) snapmk_release( ctx, stem );
+      snapmk_release( ctx, stem );
       ctx->state = ctx->incremental ? SNAPMK_STATE_ACCDB_DELTA : SNAPMK_STATE_ACCDB_CACHE;
     }
     break;
@@ -2064,7 +2067,7 @@ snap_start( fd_snapmk_t *                  ctx,
   ctx->delta.chain_idx = 0UL;
   ctx->delta.ele_idx   = UINT_MAX;
   ctx->delta.ele_cnt   = 0UL;
-  ctx->delta.ele_total = incremental ? __atomic_load_n( &ctx->accdb_shmem->delta.head, __ATOMIC_RELAXED ) : 0UL;
+  ctx->delta.ele_total = incremental ? FD_VOLATILE_CONST( ctx->accdb_shmem->snap_delta_head ) : 0UL;
 
   visited_set_null( ctx->visited_set );
 

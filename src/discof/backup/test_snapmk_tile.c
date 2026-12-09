@@ -346,10 +346,10 @@ test_commit( int won ) {
   shmem->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
 }
 
-/* The status cache is written before the accounts.  Once it is, a full
-   releases the bank (RELEASED, then ctx->bank is NULL) before its first
-   account job, and the snapzp tiles write from the aligned end of the
-   file. */
+/* The status cache is written before the accounts.  Once it is, the
+   snapshot releases the bank (RELEASED, then ctx->bank is NULL) before
+   its first account job, and the snapzp tiles write from the aligned
+   end of the file. */
 
 static void
 test_release_order( int incremental ) {
@@ -373,14 +373,9 @@ test_release_order( int incremental ) {
   ulong off = atomic_load( &file_off );
   FD_TEST( off>=file_sz() && fd_ulong_is_aligned( off, 4096UL ) );
   fd_frag_meta_t const * m = last_out();
-  if( incremental ) {
-    /* it reads the delta at the bank's fork: no release */
-    FD_TEST( ctx->state==SNAPMK_STATE_ACCDB_DELTA && ctx->bank && !m );
-  } else {
-    FD_TEST( ctx->state==SNAPMK_STATE_ACCDB_CACHE && !ctx->bank );
-    FD_TEST( m && m->sig==FD_SNAPMK_MSG_RELEASED );
-    FD_TEST( ((fd_snapmk_msg_released_t const *)fd_chunk_to_laddr_const( ctx->out.mem, m->chunk ))->slot==bank->f.slot );
-  }
+  FD_TEST( ctx->state==( incremental ? SNAPMK_STATE_ACCDB_DELTA : SNAPMK_STATE_ACCDB_CACHE ) && !ctx->bank );
+  FD_TEST( m && m->sig==FD_SNAPMK_MSG_RELEASED );
+  FD_TEST( ((fd_snapmk_msg_released_t const *)fd_chunk_to_laddr_const( ctx->out.mem, m->chunk ))->slot==bank->f.slot );
   ctx->bank  = bank;
   ctx->state = SNAPMK_STATE_SLEEP;
   shmem->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
