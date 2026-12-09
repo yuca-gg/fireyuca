@@ -22,6 +22,7 @@
 #define SNAPRD_STATE_CAPTURE 3 /* sampling accdb partition bounds */
 #define SNAPRD_STATE_DRAIN   4 /* waiting for in-flight accdb writes to land */
 #define SNAPRD_STATE_ABORT   5 /* snapshot aborted, DISK_END(sig 1) to publish */
+#define SNAPRD_STATE_CAPTURE_PUB 6 /* DISK_CAPTURE to publish, then READ */
 
 #define STEM_BURST 1UL
 #define SNAPRD_PART_MAX (1UL<<13)
@@ -248,7 +249,27 @@ backup_disk_drain( fd_snaprd_t * ctx ) {
      still has to see terminated (a zero size frag carrying eom). */
   ctx->part_idx = 0UL;
   next_partition( ctx );
-  ctx->state = SNAPRD_STATE_READ;
+  ctx->state = SNAPRD_STATE_CAPTURE_PUB;
+}
+
+/* publish_capture tells snapmk which partitions this snapshot reads
+   (fd_backup_capture_msg_t), so it can let compaction run on the rest.
+   Returns 1 once published. */
+
+static int
+publish_capture( fd_snaprd_t *       ctx,
+                 fd_stem_context_t * stem ) {
+  if( FD_UNLIKELY( !stem->cr_avail[ 0 ] ) ) return 0;
+  ulong   chunk = ctx->out.chunk;
+  fd_backup_capture_msg_t * msg = fd_chunk_to_laddr( ctx->out.mem, chunk );
+  ulong part_sz = fd_accdb_shmem_partition_sz( ctx->accdb );
+  msg->cnt = (uint)ctx->part_cnt;
+  for( ulong i=0UL; i<ctx->part_cnt; i++ ) msg->part[ i ] = (ushort)( ctx->part[ i ].file_off/part_sz );
+  ulong sz = offsetof( fd_backup_capture_msg_t, part )+ctx->part_cnt*sizeof(ushort);
+  fd_stem_publish( stem, 0UL, 0UL, chunk, fd_ulong_min( sz, (ulong)USHORT_MAX ), fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_CAPTURE, 0, 1, 0 ), 0UL, sz );
+  /* the next frag's buffer is an O_DIRECT read target: 4 KiB aligned */
+  ctx->out.chunk = fd_dcache_compact_next( chunk, fd_ulong_align_up( sz, 4096UL ), ctx->out.chunk0, ctx->out.wmark );
+  return 1;
 }
 
 static void
@@ -278,7 +299,8 @@ after_credit( fd_snaprd_t *       ctx,
               fd_stem_context_t * stem,
               int *               opt_poll_in,
               int *               charge_busy ) {
-  if( FD_UNLIKELY( ( ctx->state==SNAPRD_STATE_CAPTURE || ctx->state==SNAPRD_STATE_DRAIN || ctx->state==SNAPRD_STATE_READ ) &&
+  if( FD_UNLIKELY( ( ctx->state==SNAPRD_STATE_CAPTURE || ctx->state==SNAPRD_STATE_DRAIN || ctx->state==SNAPRD_STATE_READ ||
+                     ctx->state==SNAPRD_STATE_CAPTURE_PUB ) &&
                    !snap_running( ctx ) ) ) {
     ctx->state = SNAPRD_STATE_ABORT;
   }
@@ -303,6 +325,12 @@ after_credit( fd_snaprd_t *       ctx,
   if( FD_UNLIKELY( ctx->state==SNAPRD_STATE_DRAIN ) ) {
     *charge_busy = 1;
     backup_disk_drain( ctx );
+    return;
+  }
+
+  if( FD_UNLIKELY( ctx->state==SNAPRD_STATE_CAPTURE_PUB ) ) {
+    *charge_busy = 1;
+    if( FD_LIKELY( publish_capture( ctx, stem ) ) ) ctx->state = SNAPRD_STATE_READ;
     return;
   }
 
