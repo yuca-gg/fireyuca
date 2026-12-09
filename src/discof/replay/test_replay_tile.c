@@ -1276,6 +1276,7 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   FD_TEST( root );
   root->f.slot = 700UL;
   ctx->snapmk.bank_idx = root->idx;
+  ctx->snapmk.slot     = root->f.slot;
 
   /* Found on disk: watermarks move, count does not. */
 
@@ -1295,6 +1296,7 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
   ctx->snapmk.active      = 1;
+  ctx->snapmk.bank_held   = 1;
   ctx->snapmk.incremental = 1;
   snapmk_done( ctx, NULL, 1 );
   FD_TEST( !ctx->snapmk.epoch_credits_view->credits );
@@ -1306,6 +1308,7 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
   ctx->snapmk.active      = 1;
+  ctx->snapmk.bank_held   = 1;
   ctx->snapmk.incremental = 0;
   snapmk_done( ctx, NULL, 1 );
   FD_TEST( !ctx->snapmk.epoch_credits_view->credits );
@@ -1317,6 +1320,7 @@ test_wait_info_produced_incr_cnt( fd_wksp_t * wksp ) {
   root->refcnt++;
   FD_TEST( fd_epoch_credits_view_init( ctx->snapmk.epoch_credits_view, fd_bank_epoch_credits( root ), root->epoch_credits_fork_id ) );
   ctx->snapmk.active      = 1;
+  ctx->snapmk.bank_held   = 1;
   ctx->snapmk.incremental = 1;
   snapmk_done( ctx, NULL, 0 );
   FD_TEST( !ctx->snapmk.epoch_credits_view->credits );

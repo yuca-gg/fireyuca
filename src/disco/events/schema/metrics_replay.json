@@ -480,6 +480,8 @@
                 "full":        { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Full snapshot" },
                 "incremental": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Incremental snapshot" }
             }
-        }
+        },
+        "snapshot_root_held_nanos":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Time a snapshot in production held the bank of its slot, which keeps the root from passing it" },
+        "is_snapshot_root_held":                   { "type": "Bool",                                                           "description": "Whether a snapshot in production holds the bank of its slot now" }
     }
 }
