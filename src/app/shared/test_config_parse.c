@@ -243,6 +243,7 @@ main( int     argc,
   config->firedancer.snapshots.wait_for_peers_timeout_seconds = 1UL;
   config->firedancer.snapshots.max_keep_accounts              = 1UL;
   config->firedancer.snapshots.max_keep_gib                   = 1UL;
+  config->firedancer.snapshots.retry_blocks                   = 1UL;
   config->firedancer.snapshots.server.idle_timeout_millis      = 100UL;
   config->firedancer.snapshots.server.send_timeout_millis      = 100UL;
   config->firedancer.accounts.max_accounts                     = 1UL;
@@ -271,6 +272,8 @@ main( int     argc,
   FD_TEST(  ulong_config_is_valid( config, &config->firedancer.snapshots.max_keep_gib, 1UL ) );
   FD_TEST( !ulong_config_is_valid( config, &config->firedancer.snapshots.max_keep_gib, 0UL ) );
   FD_TEST( !ulong_config_is_valid( config, &config->firedancer.snapshots.max_keep_gib, (FD_ACCDB_FILE_SZ_MAX>>30)+1UL ) );
+  FD_TEST(  ulong_config_is_valid( config, &config->firedancer.snapshots.retry_blocks, 1UL ) );
+  FD_TEST( !ulong_config_is_valid( config, &config->firedancer.snapshots.retry_blocks, 0UL ) );
   FD_TEST(  ulong_config_is_valid( config, &config->firedancer.snapshots.min_free_gib, 0UL ) );
   FD_TEST( !ulong_config_is_valid( config, &config->firedancer.snapshots.min_free_gib, (1UL<<30)+1UL ) );
 
