@@ -532,6 +532,7 @@ struct fd_topo_tile {
       ulong genesis_max_message_size;
       ulong full_snapshot_interval_blocks;
       ulong incremental_snapshot_interval_blocks;
+      ulong snapshot_retry_blocks;
 
       /* not specified in TOML */
 
@@ -669,6 +670,8 @@ struct fd_topo_tile {
       ulong snapmk_epoch_obj_id;
       ulong snapzp_epoch_obj_ids[ 64 ];
       ulong snapzp_epoch_obj_cnt;
+      ulong max_keep_accounts;   /* snapshot keeps budget, versions */
+      ulong max_keep_bytes;      /* snapshot keeps budget, record bytes */
     } accdb;
 
     struct {

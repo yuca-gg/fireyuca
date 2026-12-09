@@ -502,6 +502,13 @@ fd_config_validatef( fd_configf_t const * config ) {
     FD_LOG_ERR(( "layout.sign_tile_count must be >= 2" ));
   }
 
+  CFG_HAS_NON_ZERO( snapshots.max_keep_accounts );
+  CFG_HAS_NON_ZERO( snapshots.max_keep_gib );
+  if( FD_UNLIKELY( config->snapshots.max_keep_accounts>UINT_MAX ) ) FD_LOG_ERR(( "`snapshots.max_keep_accounts` must be below 2^32" ));
+  if( FD_UNLIKELY( config->snapshots.max_keep_gib>(FD_ACCDB_FILE_SZ_MAX>>30) ) ) {
+    FD_LOG_ERR(( "`snapshots.max_keep_gib` must be at most %lu", FD_ACCDB_FILE_SZ_MAX>>30 ));
+  }
+
   if( FD_UNLIKELY( config->snapshots.sources.gossip.allow_any && config->snapshots.sources.gossip.allow_list_cnt>0UL ) ) {
     FD_LOG_ERR(( "`snapshots.sources.gossip` has an explicit list of %lu allowed peer(s) in `allow_list` "
                  "but also allows any peer with `allow_any=true`. `allow_list` has no effect and may "

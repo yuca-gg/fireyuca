@@ -521,6 +521,24 @@ telemetry = true
     # production pauses until the next full snapshot resets it.
     max_incremental_snapshot_accounts = 20_000_000
 
+    # While a snapshot is produced the root keeps advancing.  The
+    # version of each account in the snapshot that a newer root
+    # supersedes stays in the accounts database until the snapshot is
+    # done (a keep), so the snapshot reads the state of its slot.
+    # These bound one snapshot's keeps: at most max_keep_accounts
+    # account versions (4 bytes of memory each in the accdb tile) and
+    # max_keep_gib GiB of their records in the accounts database file.
+    # A snapshot that would pass either is aborted, the root never
+    # waits.  Size the accounts database file for its normal use plus
+    # max_keep_gib.
+    max_keep_accounts = 4_000_000
+    max_keep_gib = 32
+
+    # Blocks before a failed full snapshot is tried again, doubled for
+    # each failure in a row, at most full_snapshot_interval_blocks.  No
+    # incremental snapshot is produced until a full one succeeds.
+    retry_blocks = 1000
+
     # At startup we must choose which full/incremental snapshots to use
     # to initiate catchup.  Snapshots may come from the local disk, from
     # gossip peers that advertise RPC server addresses, or from external

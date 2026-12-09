@@ -4886,7 +4886,7 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->snapmk.snap_finished_full            = 0UL;
   ctx->snapmk.snap_finished_incr            = 0UL;
   ctx->snapmk.snap_produced_incr_cnt        = 0UL;
-  ctx->snapmk.retry_blocks                  = 1000UL;
+  ctx->snapmk.retry_blocks                  = tile->replay.snapshot_retry_blocks;
   ctx->snapmk.fail_streak                   = 0UL;
   if( FD_UNLIKELY( !ctx->snapmk.supported ) ) {
     ctx->snapmk.full_interval_blocks        = 0UL;

@@ -1824,6 +1824,7 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
     tile->replay.genesis_max_message_size = config->firedancer.development.genesis.max_file_size_mib << 20;
     tile->replay.full_snapshot_interval_blocks        = config->firedancer.snapshots.full_snapshot_interval_blocks;
     tile->replay.incremental_snapshot_interval_blocks = config->firedancer.snapshots.incremental_snapshot_interval_blocks;
+    tile->replay.snapshot_retry_blocks                = config->firedancer.snapshots.retry_blocks;
 
     fd_cstr_ncpy( tile->replay.genesis_path, config->paths.genesis, sizeof(tile->replay.genesis_path) );
 
@@ -1887,6 +1888,9 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
 
     tile->accdb.accdb_obj_id = fd_pod_query_ulong( config->topo.props, "accdb", ULONG_MAX );
     tile->accdb.max_live_slots = config->firedancer.runtime.max_live_slots;
+    /* no snapshot producer, no keeps: no keep log */
+    tile->accdb.max_keep_accounts = fd_topo_find_tile( &config->topo, "snapmk", 0UL )!=ULONG_MAX ? config->firedancer.snapshots.max_keep_accounts : 0UL;
+    tile->accdb.max_keep_bytes    = config->firedancer.snapshots.max_keep_gib<<30;
 
     tile->accdb.rpc_epoch_obj_id = fd_pod_query_ulong( config->topo.props, "accdb_epoch.rpc", ULONG_MAX );
 
