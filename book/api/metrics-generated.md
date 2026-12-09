@@ -1545,6 +1545,22 @@
 | <span class="metrics-name">accdb_&#8203;progcache_&#8203;preevicted</span><br/>{progcache_&#8203;class="<span class="metrics-enum">le2_&#8203;mib</span>"} | counter | Program cache slots reclaimed by the background preevict pass, by size class (1-2 MiB) |
 | <span class="metrics-name">accdb_&#8203;progcache_&#8203;preevicted</span><br/>{progcache_&#8203;class="<span class="metrics-enum">le4_&#8203;mib</span>"} | counter | Program cache slots reclaimed by the background preevict pass, by size class (2-4 MiB) |
 | <span class="metrics-name">accdb_&#8203;progcache_&#8203;preevicted</span><br/>{progcache_&#8203;class="<span class="metrics-enum">le11_&#8203;mib</span>"} | counter | Program cache slots reclaimed by the background preevict pass, by size class (4-11 MiB) |
+| <span class="metrics-name">accdb_&#8203;snapshot_&#8203;keep_&#8203;used</span> | gauge | Account versions a newer root superseded that stay in the index for the snapshot being created or just finished, not yet released |
+| <span class="metrics-name">accdb_&#8203;snapshot_&#8203;keep_&#8203;capacity</span> | gauge | Account versions one snapshot may keep in the index before it is aborted |
+| <span class="metrics-name">accdb_&#8203;snapshot_&#8203;keep_&#8203;used_&#8203;bytes</span> | gauge | Record bytes of the account versions counted in SnapshotKeepUsed |
+| <span class="metrics-name">accdb_&#8203;snapshot_&#8203;keep_&#8203;capacity_&#8203;bytes</span> | gauge | Record bytes one snapshot may keep before it is aborted |
+| <span class="metrics-name">accdb_&#8203;snapshot_&#8203;account_&#8203;retained</span> | counter | Account versions kept in the index for a snapshot since boot |
+| <span class="metrics-name">accdb_&#8203;snapshot_&#8203;keep_&#8203;refused</span><br/>{snapshot_&#8203;abort_&#8203;reason="<span class="metrics-enum">none</span>"} | counter | Snapshots the account database refused to start or aborted, by reason (No reason) |
+| <span class="metrics-name">accdb_&#8203;snapshot_&#8203;keep_&#8203;refused</span><br/>{snapshot_&#8203;abort_&#8203;reason="<span class="metrics-enum">delta_&#8203;full</span>"} | counter | Snapshots the account database refused to start or aborted, by reason (Too many accounts changed since the full snapshot) |
+| <span class="metrics-name">accdb_&#8203;snapshot_&#8203;keep_&#8203;refused</span><br/>{snapshot_&#8203;abort_&#8203;reason="<span class="metrics-enum">keep_&#8203;accounts</span>"} | counter | Snapshots the account database refused to start or aborted, by reason (Kept account versions over budget) |
+| <span class="metrics-name">accdb_&#8203;snapshot_&#8203;keep_&#8203;refused</span><br/>{snapshot_&#8203;abort_&#8203;reason="<span class="metrics-enum">keep_&#8203;bytes</span>"} | counter | Snapshots the account database refused to start or aborted, by reason (Kept account bytes over budget) |
+| <span class="metrics-name">accdb_&#8203;snapshot_&#8203;keep_&#8203;refused</span><br/>{snapshot_&#8203;abort_&#8203;reason="<span class="metrics-enum">index_&#8203;full</span>"} | counter | Snapshots the account database refused to start or aborted, by reason (Account index lacks room for the keeps) |
+| <span class="metrics-name">accdb_&#8203;snapshot_&#8203;keep_&#8203;refused</span><br/>{snapshot_&#8203;abort_&#8203;reason="<span class="metrics-enum">gen_&#8203;mismatch</span>"} | counter | Snapshots the account database refused to start or aborted, by reason (Snapshot generation does not match the bank) |
+| <span class="metrics-name">accdb_&#8203;snapshot_&#8203;keep_&#8203;refused</span><br/>{snapshot_&#8203;abort_&#8203;reason="<span class="metrics-enum">producer</span>"} | counter | Snapshots the account database refused to start or aborted, by reason (Snapshot producer failure) |
+| <span class="metrics-name">accdb_&#8203;snapshot_&#8203;sweep_&#8203;pending</span> | gauge | Kept account versions of a finished or aborted snapshot the account database has yet to release |
+| <span class="metrics-name">accdb_&#8203;snapshot_&#8203;sweep_&#8203;peak_&#8203;nanos</span> | gauge | Longest single batch that released kept account versions since boot |
+| <span class="metrics-name">accdb_&#8203;snapshot_&#8203;extra_&#8203;version_&#8203;removed</span> | counter | Older rooted account versions found behind a snapshot's current one and removed; expected to stay 0 |
+| <span class="metrics-name">accdb_&#8203;compaction_&#8203;held_&#8203;by_&#8203;snapshot</span> | counter | Compaction steps that skipped a partition a running snapshot has yet to read |
 
 </div>
 

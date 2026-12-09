@@ -3666,6 +3666,24 @@ message MetricsShredRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Snapshots the account database refused to start or aborted, by reason
+message MetricsAccdbSnapshotKeepRefused {
+  // No reason
+  uint64 none = 1;
+  // Too many accounts changed since the full snapshot
+  uint64 delta_full = 2;
+  // Kept account versions over budget
+  uint64 keep_accounts = 3;
+  // Kept account bytes over budget
+  uint64 keep_bytes = 4;
+  // Account index lacks room for the keeps
+  uint64 index_full = 5;
+  // Snapshot generation does not match the bank
+  uint64 gen_mismatch = 6;
+  // Snapshot producer failure
+  uint64 producer = 7;
+}
+
 // Program cache slots reclaimed by the background preevict pass, by size class
 message MetricsAccdbProgcachePreevicted {
   // 0-128 KiB
@@ -10460,6 +10478,26 @@ message MetricsAccdb {
   uint64 progcache_preevicted_bytes = 47;
   // Program cache slots reclaimed by the background preevict pass, by size class
   MetricsAccdbProgcachePreevicted progcache_preevicted = 48;
+  // Account versions a newer root superseded that stay in the index for the snapshot being created or just finished, not yet released
+  uint64 snapshot_keep_used = 49;
+  // Account versions one snapshot may keep in the index before it is aborted
+  uint64 snapshot_keep_capacity = 50;
+  // Record bytes of the account versions counted in SnapshotKeepUsed
+  uint64 snapshot_keep_used_bytes = 51;
+  // Record bytes one snapshot may keep before it is aborted
+  uint64 snapshot_keep_capacity_bytes = 52;
+  // Account versions kept in the index for a snapshot since boot
+  uint64 snapshot_account_retained = 53;
+  // Snapshots the account database refused to start or aborted, by reason
+  MetricsAccdbSnapshotKeepRefused snapshot_keep_refused = 54;
+  // Kept account versions of a finished or aborted snapshot the account database has yet to release
+  uint64 snapshot_sweep_pending = 55;
+  // Longest single batch that released kept account versions since boot
+  uint64 snapshot_sweep_peak_nanos = 56;
+  // Older rooted account versions found behind a snapshot's current one and removed; expected to stay 0
+  uint64 snapshot_extra_version_removed = 57;
+  // Compaction steps that skipped a partition a running snapshot has yet to read
+  uint64 compaction_held_by_snapshot = 58;
 }
 
 // Metrics of one replay tile instance, one row per sweep

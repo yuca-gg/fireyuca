@@ -4,20 +4,20 @@
     "description": "Metrics of one accdb tile instance, one row per sweep",
     "local": true,
     "fields": {
-        "sample_id":                  { "type": "UInt64",                                                         "description": "Identifier shared by every row of one sweep" },
-        "sample_reason":              { "type": "ref:MetricsSampleReason",                                        "description": "Why the sweep was taken" },
-        "sample_slot":                { "type": "UInt64",                                                         "description": "Slot that triggered the sweep, 0 for periodic sweeps" },
-        "sample_snapct_state":        { "type": "ref:MetricsSnapctLoadState",                                     "description": "Snapshot load state entered, for snapct_state sweeps; unknown otherwise" },
-        "sample_caught_up":           { "type": "Bool",                                                           "description": "Whether replay had caught up to the cluster tip when the sweep was taken (replay IsCaughtUp); set once per run, never cleared" },
-        "sample_tile_cnt":            { "type": "UInt64",                                                         "description": "Tile instances in the sweep, to detect partial sweeps" },
-        "kind_id":                    { "type": "UInt64",                                                         "description": "Index of this tile instance among tiles of its kind" },
-        "pid":                        { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Process ID of the tile" },
-        "tid":                        { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Thread ID of the tile. Same as Pid in production, but might differ in development" },
-        "last_cpu_index":             { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "CPU the tile last ran on" },
-        "context_switch_involuntary": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Involuntary context switches" },
-        "context_switch_voluntary":   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Voluntary context switches" },
-        "page_fault_major":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Major page faults" },
-        "page_fault_minor":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Minor page faults" },
+        "sample_id":                      { "type": "UInt64",                                                         "description": "Identifier shared by every row of one sweep" },
+        "sample_reason":                  { "type": "ref:MetricsSampleReason",                                        "description": "Why the sweep was taken" },
+        "sample_slot":                    { "type": "UInt64",                                                         "description": "Slot that triggered the sweep, 0 for periodic sweeps" },
+        "sample_snapct_state":            { "type": "ref:MetricsSnapctLoadState",                                     "description": "Snapshot load state entered, for snapct_state sweeps; unknown otherwise" },
+        "sample_caught_up":               { "type": "Bool",                                                           "description": "Whether replay had caught up to the cluster tip when the sweep was taken (replay IsCaughtUp); set once per run, never cleared" },
+        "sample_tile_cnt":                { "type": "UInt64",                                                         "description": "Tile instances in the sweep, to detect partial sweeps" },
+        "kind_id":                        { "type": "UInt64",                                                         "description": "Index of this tile instance among tiles of its kind" },
+        "pid":                            { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Process ID of the tile" },
+        "tid":                            { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Thread ID of the tile. Same as Pid in production, but might differ in development" },
+        "last_cpu_index":                 { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "CPU the tile last ran on" },
+        "context_switch_involuntary":     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Involuntary context switches" },
+        "context_switch_voluntary":       { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Voluntary context switches" },
+        "page_fault_major":               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Major page faults" },
+        "page_fault_minor":               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Minor page faults" },
         "state": {
             "type": "LowCardinality(String)",
             "description": "Tile lifecycle state: 0=booting, 1=running, 2=shutdown",
@@ -27,9 +27,9 @@
                 "shutdown": { "description": "Shutdown" }
             }
         },
-        "heartbeat_time":             { "type": "DateTime64(9)",              "compression": "Delta, ZSTD",       "description": "Last wall-clock time the tile heartbeated" },
-        "is_backpressured":           { "type": "Bool",                                                           "description": "Whether the tile is currently backpressured" },
-        "backpressure":               { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Times the tile waited for one or more consumers to catch up to resume publishing" },
+        "heartbeat_time":                 { "type": "DateTime64(9)",              "compression": "Delta, ZSTD",       "description": "Last wall-clock time the tile heartbeated" },
+        "is_backpressured":               { "type": "Bool",                                                           "description": "Whether the tile is currently backpressured" },
+        "backpressure":                   { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Times the tile waited for one or more consumers to catch up to resume publishing" },
         "regime_duration_nanos": {
             "type": "Tuple",
             "description": "Tile wall time, by regime; regimes are exhaustive and groups Busy, Idle, Backpressure and Housekeeping partition it",
@@ -82,19 +82,19 @@
                 "pending":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Pre-park recheck found work, did not park" }
             }
         },
-        "device_irq":                 { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Device IRQs on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
-        "tlb_shootdown":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. TLB shootdowns on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
-        "timer_irq":                  { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Local timer interrupts (LOC) on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
-        "account_used":               { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Account versions in the index; every unrooted fork version counts" },
-        "account_capacity":           { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Account versions the index can hold" },
-        "account_relocated":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Accounts moved in the account database during compaction" },
-        "disk_allocated_bytes":       { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Allocated size of the account database file" },
-        "disk_consumed_bytes":        { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "gauge: current value, do not sum over time. Bytes of the account database file written at least once, excluding never-written partition tail space" },
-        "disk_used_bytes":            { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Bytes of the account database file holding live data" },
-        "is_compacting":              { "type": "Bool",                                                           "description": "Whether a compaction is currently in progress" },
-        "compaction_requested":       { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Compactions requested on the account database" },
-        "compaction_completed":       { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Compactions fully completed on the account database, less than or equal to the requested amount" },
-        "account_relocated_bytes":    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes moved in the account database during compaction" },
+        "device_irq":                     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Device IRQs on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
+        "tlb_shootdown":                  { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. TLB shootdowns on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
+        "timer_irq":                      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "counter: cumulative since tile start, query deltas. Local timer interrupts (LOC) on the tile's dedicated CPU, 0 unless it is the only live tile pinned there" },
+        "account_used":                   { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Account versions in the index; every unrooted fork version counts" },
+        "account_capacity":               { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Account versions the index can hold" },
+        "account_relocated":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Accounts moved in the account database during compaction" },
+        "disk_allocated_bytes":           { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Allocated size of the account database file" },
+        "disk_consumed_bytes":            { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "gauge: current value, do not sum over time. Bytes of the account database file written at least once, excluding never-written partition tail space" },
+        "disk_used_bytes":                { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Bytes of the account database file holding live data" },
+        "is_compacting":                  { "type": "Bool",                                                           "description": "Whether a compaction is currently in progress" },
+        "compaction_requested":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Compactions requested on the account database" },
+        "compaction_completed":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Compactions fully completed on the account database, less than or equal to the requested amount" },
+        "account_relocated_bytes":        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes moved in the account database during compaction" },
         "account_preevicted": {
             "type": "Tuple",
             "description": "Dirty accounts written back and evicted by the background preevict pass, by size class; clean lines reclaimed are not counted",
@@ -112,11 +112,11 @@
                 "le10_mib":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "1-10 MiB" }
             }
         },
-        "disk_read_bytes":            { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes read from the account database file by compaction and writeback" },
-        "disk_written_bytes":         { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes written to the account database file by compaction and writeback" },
-        "writeback_written":          { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Write syscalls that wrote evicted cache lines back to the account database file" },
-        "compaction_written":         { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Writes that relocated a batch of records during compaction" },
-        "account_version_removed":    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account versions removed from the account database index" },
+        "disk_read_bytes":                { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes read from the account database file by compaction and writeback" },
+        "disk_written_bytes":             { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes written to the account database file by compaction and writeback" },
+        "writeback_written":              { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Write syscalls that wrote evicted cache lines back to the account database file" },
+        "compaction_written":             { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Writes that relocated a batch of records during compaction" },
+        "account_version_removed":        { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account versions removed from the account database index" },
         "cache_class_used": {
             "type": "Tuple",
             "description": "Cache lines in use, by size class",
@@ -201,7 +201,7 @@
                 "le10_mib":  { "type": "UInt64", "compression": "T64, ZSTD", "description": "1-10 MiB" }
             }
         },
-        "progcache_preevicted_bytes": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes reclaimed from the program cache by the background preevict pass" },
+        "progcache_preevicted_bytes":     { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Bytes reclaimed from the program cache by the background preevict pass" },
         "progcache_preevicted": {
             "type": "Tuple",
             "description": "Program cache slots reclaimed by the background preevict pass, by size class",
@@ -216,6 +216,31 @@
                 "le4_mib":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "2-4 MiB" },
                 "le11_mib":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "4-11 MiB" }
             }
-        }
+        },
+        "snapshot_keep_used":             { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Account versions a newer root superseded that stay in the index for the snapshot being created or just finished, not yet released" },
+        "snapshot_keep_capacity":         { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Account versions one snapshot may keep in the index before it is aborted" },
+        "snapshot_keep_used_bytes":       { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Record bytes of the account versions counted in SnapshotKeepUsed" },
+        "snapshot_keep_capacity_bytes":   { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Record bytes one snapshot may keep before it is aborted" },
+        "snapshot_account_retained":      { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Account versions kept in the index for a snapshot since boot" },
+        "snapshot_keep_refused": {
+            "type": "Tuple",
+            "description": "Snapshots the account database refused to start or aborted, by reason",
+            "aliases": {
+                "all": ["none", "delta_full", "keep_accounts", "keep_bytes", "index_full", "gen_mismatch", "producer"]
+            },
+            "fields": {
+                "none":          { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "No reason" },
+                "delta_full":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Too many accounts changed since the full snapshot" },
+                "keep_accounts": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Kept account versions over budget" },
+                "keep_bytes":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Kept account bytes over budget" },
+                "index_full":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Account index lacks room for the keeps" },
+                "gen_mismatch":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Snapshot generation does not match the bank" },
+                "producer":      { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Snapshot producer failure" }
+            }
+        },
+        "snapshot_sweep_pending":         { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Kept account versions of a finished or aborted snapshot the account database has yet to release" },
+        "snapshot_sweep_peak_nanos":      { "type": "UInt64",                     "compression": "T64, ZSTD",         "description": "Longest single batch that released kept account versions since boot" },
+        "snapshot_extra_version_removed": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Older rooted account versions found behind a snapshot's current one and removed; expected to stay 0" },
+        "compaction_held_by_snapshot":    { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Compaction steps that skipped a partition a running snapshot has yet to read" }
     }
 }

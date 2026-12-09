@@ -22,6 +22,17 @@
 
 #define FD_ACCDB_FILE_SZ_MAX (1UL<<47)
 
+/* FD_ACCDB_SNAP_FAIL_* name why a snapshot failed to start or was
+   aborted.  The values are the SnapshotAbortReason metric enum. */
+#define FD_ACCDB_SNAP_FAIL_NONE          (0UL)
+#define FD_ACCDB_SNAP_FAIL_DELTA_FULL    (1UL) /* incremental: delta ran out of space */
+#define FD_ACCDB_SNAP_FAIL_KEEP_ACCOUNTS (2UL) /* keep log full */
+#define FD_ACCDB_SNAP_FAIL_KEEP_BYTES    (3UL) /* kept record bytes over budget */
+#define FD_ACCDB_SNAP_FAIL_INDEX_FULL    (4UL) /* index lacks the keep reserve */
+#define FD_ACCDB_SNAP_FAIL_GEN_MISMATCH  (5UL) /* snapshot generation is not the bank's */
+#define FD_ACCDB_SNAP_FAIL_PRODUCER      (6UL) /* snapshot producer failure */
+#define FD_ACCDB_SNAP_FAIL_CNT           (7UL)
+
 typedef struct fd_accdb_shmem_private fd_accdb_shmem_t;
 
 struct fd_accdb_shmem_metrics {
@@ -63,6 +74,16 @@ struct fd_accdb_metrics {
   ulong copy_ops;
 
   ulong bytes_copied;
+
+  /* Snapshot keeps (accdb tile) */
+  ulong snapshot_keep_total;                              /* versions kept since boot */
+  ulong snapshot_keep_refused[ FD_ACCDB_SNAP_FAIL_CNT ];  /* snapshots the accdb failed or aborted, by reason */
+  ulong snapshot_keep_unexpected;                         /* extra rooted versions that were not keeps */
+  ulong snapshot_compaction_held;                         /* compaction steps that skipped a held partition */
+  ulong snapshot_sweep_batch_max_ticks;                   /* longest sweep batch since boot */
+  ulong snapshot_keep_live;                               /* gauge: kept versions not yet released */
+  ulong snapshot_keep_bytes;                              /* gauge: their record bytes */
+  ulong snapshot_sweep_pending;                           /* gauge: kept versions the sweep has yet to release */
 };
 
 typedef struct fd_accdb_metrics fd_accdb_metrics_t;
@@ -208,24 +229,52 @@ FD_STATIC_ASSERT( __builtin_offsetof(fd_accdb_delta_t, next)==32UL, delta_ele_ne
 
 /* Snapshot sync API */
 
-/* fd_accdb_shmem_private_t::snapshot_sync values
+/* fd_accdb_shmem_private_t::snapshot_sync holds a state in its low
+   byte (FD_ACCDB_SNAPSHOT_SYNC_*) and, for FAIL, ABORT and ABORT_ACK,
+   the reason in the bits above (FD_ACCDB_SNAP_FAIL_*), written by the
+   same store or CAS that sets the state.
    Legal transitions:
-   - IDLE -> {START_FULL,START_INCR}
-   - START_FULL -> RUNNING
-   - START_INCR -> {RUNNING,FAIL}
-   - RUNNING -> DONE
-   - FAIL -> DONE
-   - DONE -> IDLE */
+   - IDLE -> {START_FULL,START_INCR}      snapmk
+   - START_FULL -> {RUNNING,FAIL}         accdb tile
+   - START_INCR -> {RUNNING,FAIL}         accdb tile
+   - RUNNING -> DONE                      snapmk, CAS (the commit point)
+   - RUNNING -> ABORT                     accdb tile or snapmk, CAS
+   - ABORT -> ABORT_ACK                   snapmk, once its tiles stopped
+   - FAIL -> DONE                         snapmk
+   - {DONE,ABORT_ACK} -> IDLE             accdb tile, once its sweep of
+                                          the kept versions ended
+   Both transitions out of RUNNING are a CAS from RUNNING, so exactly
+   one of DONE and ABORT happens. */
 #define FD_ACCDB_SNAPSHOT_SYNC_IDLE       (0UL) /* accdb: steady state */
 #define FD_ACCDB_SNAPSHOT_SYNC_START_FULL (1UL) /* client: i want to create a full snapshot */
 #define FD_ACCDB_SNAPSHOT_SYNC_START_INCR (2UL) /* client: i want to create an incremental snapshot */
 #define FD_ACCDB_SNAPSHOT_SYNC_RUNNING    (3UL) /* accdb: ack, snapshot creation active */
 #define FD_ACCDB_SNAPSHOT_SYNC_DONE       (4UL) /* client: i am done snapshotting */
-#define FD_ACCDB_SNAPSHOT_SYNC_FAIL       (5UL) /* accdb: error during incremental creation */
+#define FD_ACCDB_SNAPSHOT_SYNC_FAIL       (5UL) /* accdb: snapshot cannot start (reason) */
+#define FD_ACCDB_SNAPSHOT_SYNC_ABORT      (6UL) /* accdb or client: snapshot abandoned (reason) */
+#define FD_ACCDB_SNAPSHOT_SYNC_ABORT_ACK  (7UL) /* client: its tiles stopped, file discarded */
+
+#define FD_ACCDB_SNAPSHOT_SYNC_WORD( state, reason ) ( (ulong)(state) | ( (ulong)(reason)<<8 ) )
+
+/* FD_ACCDB_SNAP_HOLD_* say which partitions compaction leaves alone
+   while snapshot_sync is RUNNING (fd_accdb_shmem_private_t::snap_hold):
+   none, all, or those whose bit is set in snap_held. */
+#define FD_ACCDB_SNAP_HOLD_NONE (0UL)
+#define FD_ACCDB_SNAP_HOLD_ALL  (1UL)
+#define FD_ACCDB_SNAP_HOLD_MAP  (2UL)
+
+/* FD_ACCDB_PARTITION_CNT_MAX bounds partition_cnt: a packed offset has
+   13 bits of partition index. */
+#define FD_ACCDB_PARTITION_CNT_MAX (1UL<<13)
 
 static inline ulong
 fd_accdb_snapshot_sync_state( ulong const * sync ) {
-  return __atomic_load_n( sync, __ATOMIC_ACQUIRE );
+  return __atomic_load_n( sync, __ATOMIC_ACQUIRE ) & 0xffUL;
+}
+
+static inline ulong
+fd_accdb_snapshot_sync_reason( ulong const * sync ) {
+  return __atomic_load_n( sync, __ATOMIC_ACQUIRE ) >> 8;
 }
 
 static inline void
@@ -236,6 +285,17 @@ fd_accdb_snapshot_sync_advance( ulong * sync,
     if( FD_LIKELY( __atomic_compare_exchange_n( sync, &old, next, 1, __ATOMIC_RELEASE, __ATOMIC_RELAXED ) ) ) return;
     FD_SPIN_PAUSE();
   }
+}
+
+/* fd_accdb_snapshot_sync_cas replaces the whole word from with to and
+   returns 1, or returns 0 and leaves it if it was not from.  A locked
+   instruction: a full barrier on x86. */
+
+static inline int
+fd_accdb_snapshot_sync_cas( ulong * sync,
+                            ulong   from,
+                            ulong   to ) {
+  return __atomic_compare_exchange_n( sync, &from, to, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST );
 }
 
 #endif /* HEADER_fd_src_flamenco_accdb_fd_accdb_shmem_h */

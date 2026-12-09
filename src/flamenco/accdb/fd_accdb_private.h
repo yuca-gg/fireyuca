@@ -479,6 +479,12 @@ packed_partition_file_offset( accdb_offset_t const * offset,
    return (packed_partition_idx( offset )*partition_sz + packed_partition_offset( offset ));
 }
 
+/* Snapshot keeps (fd_accdb.c "Snapshot keeps"): accmeta slots of
+   max_account_writes_per_slot kept free while a snapshot keeps, and the
+   keeps one sweep call releases. */
+#define FD_ACCDB_KEEP_RESERVE_SLOTS (32UL)
+#define FD_ACCDB_SWEEP_BATCH        (1024UL)
+
 /* Maximum number of concurrent joiners (tiles) that can publish an
    epoch in the accdb.  Each joiner claims a slot in the shared epoch
    array during fd_accdb_new.  Every eviction scans each joiner's hazard
@@ -653,6 +659,20 @@ struct fd_accdb_shmem_private {
   /* Synchronization with snapshot producer to inhibit compaction
      Holds one of FD_ACCDB_SNAPSHOT_SYNC_* */
   ulong snapshot_sync __attribute__((aligned(64)));
+
+  /* Snapshot keeps (fd_accdb.c "Snapshot keeps").  snap_gen is the
+     generation G of the snapshot whose versions root_level keeps
+     linked, UINT_MAX when none are kept.  It is written only by the
+     accdb tile, before it publishes RUNNING, and stays set until its
+     sweep of the kept versions ends.
+     snap_hold (FD_ACCDB_SNAP_HOLD_*) and snap_held (bit p: partition p
+     was captured by the snapshot and is not resolved yet) are set by
+     the accdb tile when the snapshot starts, then changed by snapmk
+     while RUNNING; compaction reads them.  A stale read only holds
+     more, as snapmk only ever releases. */
+  uint  snap_gen;
+  ulong snap_hold __attribute__((aligned(64)));
+  ulong snap_held[ FD_ACCDB_PARTITION_CNT_MAX/64UL ] __attribute__((aligned(64)));
 
   /* Each joiner epoch is padded to a full cache line to prevent
      false sharing between joiners writing to adjacent slots. */
