@@ -381,6 +381,38 @@ test_release_order( int incremental ) {
   shmem->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
 }
 
+/* A full's disk pass: snaprd's capture narrows the compaction hold to
+   the captured partitions (bits, then MAP). */
+
+static void
+test_capture_release( void ) {
+  /* a snaprd dcache region: frags are read through their full type */
+  static uchar rd_mem[ 64UL+sizeof(fd_backup_capture_msg_t) ] __attribute__((aligned(64)));
+  ctx->rd_in_mem = (fd_wksp_t *)rd_mem;
+  memset( ctx->accparse, 0, sizeof(fd_snapmk_accparse_t) );
+  memset( shmem->snap_held, 0, sizeof(shmem->snap_held) );
+  shmem->snap_hold     = FD_ACCDB_SNAP_HOLD_ALL;
+  shmem->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
+  ctx->incremental  = 0;
+  ctx->rd_active    = 1;
+  ctx->disk_out_idx = -1;
+  ctx->state        = SNAPMK_STATE_ACCDB_DISK;
+  ctx->zp_ready     = (1UL<<ZP_CNT)-1UL;
+  for( ulong i=0UL; i<ZP_CNT+1UL; i++ ) cr_avail[ i ] = depths[ i ];
+
+  fd_backup_capture_msg_t * cap = (fd_backup_capture_msg_t *)( rd_mem+64UL );
+  cap->cnt = 2U; cap->part[ 0 ] = 3; cap->part[ 1 ] = 70;
+  ulong cap_sz = offsetof( fd_backup_capture_msg_t, part )+2UL*sizeof(ushort);
+  FD_TEST( !returnable_frag( ctx, RD_IN, 10UL, 0UL, 1UL, cap_sz, fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_CAPTURE, 0, 1, 0 ), 0UL, cap_sz, stem ) );
+  FD_TEST( shmem->snap_hold==FD_ACCDB_SNAP_HOLD_MAP );
+  FD_TEST( shmem->snap_held[ 0 ]==( 1UL<<3 ) && shmem->snap_held[ 1 ]==( 1UL<<6 ) );
+
+  /* DISK_END(sig 1): wait for check_credit to see the abort */
+  FD_TEST( returnable_frag( ctx, RD_IN, 13UL, 1UL, 0UL, 0UL, fd_frag_meta_ctl( FD_BACKUP_ORIG_DISK_END, 0, 1, 0 ), 0UL, 0UL, stem )==1 );
+  ctx->state = SNAPMK_STATE_SLEEP;
+  shmem->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -400,6 +432,7 @@ main( int     argc,
   test_commit( 0 );
   test_release_order( 0 );
   test_release_order( 1 );
+  test_capture_release();
 
   close( ctx->snap_fd );
   FD_TEST( !unlinkat( ctx->snap_dir_fd, ".snapshot-x0.partial", 0 ) );

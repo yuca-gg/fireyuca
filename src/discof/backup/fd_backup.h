@@ -4,6 +4,7 @@
 /* fd_backup.h provides the internal ABI for snapshot production IPC. */
 
 #include "../restore/utils/fd_ssarchive.h"
+#include "../../flamenco/accdb/fd_accdb_shmem.h"
 #include "../../util/archive/fd_tar.h"
 
 /* tango frag type in fd_frag_meta_t::ctl::orig
@@ -17,6 +18,7 @@
 #define FD_BACKUP_ORIG_DISK_FRAG      7  /* rd->mk: accdb file frag */
 #define FD_BACKUP_ORIG_ACC_DELTA      8  /* mk->zp: address of account */
 #define FD_BACKUP_ORIG_DISK_END       9  /* rd->mk: no more frags; sig 1 if the snapshot was aborted */
+#define FD_BACKUP_ORIG_DISK_CAPTURE  10  /* rd->mk: the partitions it reads (fd_backup_capture_msg_t), tspub its size */
 
 /* FD_BACKUP_CACHE_PARA controls the batch size of ultra-sparse random
    index lookups from acc_map.  Tunes memory-level parallelism settings
@@ -117,6 +119,16 @@ struct fd_backup_delta_msg {
 };
 
 typedef struct fd_backup_delta_msg fd_backup_delta_msg_t;
+
+/* fd_backup_capture_msg_t (FD_BACKUP_ORIG_DISK_CAPTURE) lists the accdb
+   partitions snaprd captured for the snapshot, in the order it reads
+   them.  Its size is offsetof(part)+cnt*sizeof(ushort). */
+
+struct fd_backup_capture_msg {
+  uint   cnt;
+  ushort part[ FD_ACCDB_PARTITION_CNT_MAX ];
+};
+typedef struct fd_backup_capture_msg fd_backup_capture_msg_t;
 
 /* fd_backup_frag_t is only used to determine MTU of link */
 

@@ -2229,6 +2229,28 @@ snaprd_frag( fd_snapmk_t *       ctx,
   }
 }
 
+/* snaprd_capture holds, for compaction, only the partitions snaprd
+   captured and has yet to read: the rest (partitions created after the
+   capture) hold no record of the snapshot that is not already claimed
+   from the cache.  Bits first, then MAP. */
+
+static void
+snaprd_capture( fd_snapmk_t * ctx,
+                ulong         chunk,
+                ulong         sz ) {
+  FD_CHECK_CRIT( ctx->state==SNAPMK_STATE_ACCDB_DISK && !ctx->incremental, "lifecycle bug" );
+  fd_backup_capture_msg_t const * msg = fd_chunk_to_laddr_const( ctx->rd_in_mem, chunk );
+  FD_CHECK_CRIT( sz>=offsetof( fd_backup_capture_msg_t, part ) && msg->cnt<=FD_ACCDB_PARTITION_CNT_MAX &&
+                 sz==offsetof( fd_backup_capture_msg_t, part )+msg->cnt*sizeof(ushort), "invalid capture frag" );
+  for( ulong i=0UL; i<msg->cnt; i++ ) {
+    ulong p = msg->part[ i ];
+    FD_CHECK_CRIT( p<FD_ACCDB_PARTITION_CNT_MAX, "invalid capture frag" );
+    FD_ATOMIC_FETCH_AND_OR( &ctx->accdb_shmem->snap_held[ p>>6 ], 1UL<<( p&63UL ) );
+  }
+  FD_COMPILER_MFENCE();
+  FD_VOLATILE( ctx->accdb_shmem->snap_hold ) = FD_ACCDB_SNAP_HOLD_MAP;
+}
+
 /* snaprd_frag_discard consumes a snaprd frag of an aborted snapshot,
    once the snapzp tiles no longer read snaprd's buffers, and notes the
    end of snaprd's stream. */
@@ -2282,6 +2304,10 @@ returnable_frag( fd_snapmk_t *       ctx,
       /* snaprd saw the snapshot aborted first, wait for check_credit to
          see it too */
       return 1;
+    case FD_BACKUP_ORIG_DISK_CAPTURE:
+      ctx->rd_seq = seq;
+      snaprd_capture( ctx, chunk, tspub );
+      return 0;
     default:
       return snaprd_frag( ctx, stem, seq, sig, chunk, ctl, tspub );
     }
