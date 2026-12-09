@@ -508,6 +508,7 @@ fd_config_validatef( fd_configf_t const * config ) {
   if( FD_UNLIKELY( config->snapshots.max_keep_gib>(FD_ACCDB_FILE_SZ_MAX>>30) ) ) {
     FD_LOG_ERR(( "`snapshots.max_keep_gib` must be at most %lu", FD_ACCDB_FILE_SZ_MAX>>30 ));
   }
+  if( FD_UNLIKELY( config->snapshots.min_free_gib>(1UL<<30) ) ) FD_LOG_ERR(( "`snapshots.min_free_gib` must be at most 2^30" ));
 
   if( FD_UNLIKELY( config->snapshots.sources.gossip.allow_any && config->snapshots.sources.gossip.allow_list_cnt>0UL ) ) {
     FD_LOG_ERR(( "`snapshots.sources.gossip` has an explicit list of %lu allowed peer(s) in `allow_list` "

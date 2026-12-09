@@ -2140,6 +2140,7 @@ fd_topo_configure_tile( fd_topo_tile_t * tile,
     tile->snapmk.max_txn_per_slot   = config->limits.max_txn_per_slot;
     tile->snapmk.max_full_snapshots_to_keep        = config->firedancer.snapshots.max_full_snapshots_to_keep;
     tile->snapmk.max_incremental_snapshots_to_keep = config->firedancer.snapshots.max_incremental_snapshots_to_keep;
+    tile->snapmk.min_free_bytes                    = config->firedancer.snapshots.min_free_gib<<30;
     fd_cstr_ncpy( tile->snapmk.snapshots_path, config->paths.snapshots, PATH_MAX );
 
   } else if( FD_UNLIKELY( !strcmp( tile->name, "snapzp" ) ) ) {

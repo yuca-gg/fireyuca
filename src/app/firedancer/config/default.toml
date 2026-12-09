@@ -539,6 +539,11 @@ telemetry = true
     # incremental snapshot is produced until a full one succeeds.
     retry_blocks = 1000
 
+    # A snapshot is aborted, instead of filling the filesystem of the
+    # snapshots directory, when that filesystem has less than this many
+    # GiB free, checked before it starts and while it is written.
+    min_free_gib = 4
+
     # At startup we must choose which full/incremental snapshots to use
     # to initiate catchup.  Snapshots may come from the local disk, from
     # gossip peers that advertise RPC server addresses, or from external

@@ -5,8 +5,25 @@
 
 #define _GNU_SOURCE
 #define FD_TILE_TEST
+#include <unistd.h>
+static long test_pwrite( int fd, void const * buf, size_t len, off_t off );
+#define pwrite test_pwrite
 #pragma GCC diagnostic ignored "-Wunused-function"
 #include "fd_snapzp_tile.c"
+#undef pwrite
+
+/* test_pwrite fails with g_pwrite_err when set, else writes */
+
+static int g_pwrite_err;
+
+static long
+test_pwrite( int          fd,
+             void const * buf,
+             size_t       len,
+             off_t        off ) {
+  if( g_pwrite_err ) { errno = g_pwrite_err; return -1L; }
+  return pwrite( fd, buf, len, off );
+}
 
 #include <sys/mman.h>
 
@@ -114,6 +131,26 @@ check_abort( void ) {
   FD_TEST( 0==munmap( zp, fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ) ) );
 }
 
+/* A full snapshots filesystem (ENOSPC, EDQUOT) is reported to snapmk
+   in the worker's write_err, which aborts the snapshot; the tile keeps
+   running and drops the frame. */
+
+static void
+check_write_err( int err ) {
+  fd_snapzp_t * zp = tile_new( 1UL );
+  zp->snap_fd = snap_fd;
+  stats->worker[ 1 ].write_err = 0UL;
+  zp->raw_buf.pos  = 0UL;
+  zp->raw_buf.size = FD_TAR_BLOCK_SZ;
+  g_pwrite_err = err;
+  zip_flush( zp );
+  g_pwrite_err = 0;
+  FD_TEST( stats->worker[ 1 ].write_err==(ulong)err );
+  FD_TEST( !zp->comp_buf.pos && !zp->raw_buf.size && !zp->metrics.bytes_written );
+  stats->worker[ 1 ].write_err = 0UL;
+  FD_TEST( 0==munmap( zp, fd_ulong_align_up( sizeof(fd_snapzp_t), 4096UL ) ) );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -132,6 +169,8 @@ main( int     argc,
   check_names( 100UL, 98UL, incr, 5UL );
 
   check_abort();
+  check_write_err( ENOSPC );
+  check_write_err( EDQUOT );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

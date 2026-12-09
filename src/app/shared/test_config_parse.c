@@ -219,6 +219,7 @@ main( int     argc,
   FD_TEST( config->firedancer.snapshots.max_keep_accounts==4000000UL );
   FD_TEST( config->firedancer.snapshots.max_keep_gib==32UL );
   FD_TEST( config->firedancer.snapshots.retry_blocks==1000UL );
+  FD_TEST( config->firedancer.snapshots.min_free_gib==4UL );
   FD_TEST( config->tiles.pack.max_block_size_kib==8000UL );
   FD_TEST(  ulong_config_is_valid( config, &config->tiles.pack.max_block_size_kib,   0UL ) );
   FD_TEST( !ulong_config_is_valid( config, &config->tiles.pack.max_block_size_kib, 300UL ) );
@@ -270,6 +271,8 @@ main( int     argc,
   FD_TEST(  ulong_config_is_valid( config, &config->firedancer.snapshots.max_keep_gib, 1UL ) );
   FD_TEST( !ulong_config_is_valid( config, &config->firedancer.snapshots.max_keep_gib, 0UL ) );
   FD_TEST( !ulong_config_is_valid( config, &config->firedancer.snapshots.max_keep_gib, (FD_ACCDB_FILE_SZ_MAX>>30)+1UL ) );
+  FD_TEST(  ulong_config_is_valid( config, &config->firedancer.snapshots.min_free_gib, 0UL ) );
+  FD_TEST( !ulong_config_is_valid( config, &config->firedancer.snapshots.min_free_gib, (1UL<<30)+1UL ) );
 
   FD_TEST(  ulong_config_is_valid( config, &config->development.accdb.partition_size_gib, 1UL ) );
   FD_TEST( !ulong_config_is_valid( config, &config->development.accdb.partition_size_gib, 0UL ) );

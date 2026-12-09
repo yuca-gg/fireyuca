@@ -83,6 +83,7 @@ struct fd_configf {
     ulong max_keep_accounts;
     ulong max_keep_gib;
     ulong retry_blocks;
+    ulong min_free_gib;
 
     struct {
       int enabled;

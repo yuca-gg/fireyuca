@@ -798,6 +798,7 @@ struct fd_topo_tile {
       uint  max_full_snapshots_to_keep;
       char  snapshots_path[ PATH_MAX ];
       uint  max_incremental_snapshots_to_keep;
+      ulong min_free_bytes; /* abort below this much free in the snapshots filesystem */
     } snapmk;
 
     struct {

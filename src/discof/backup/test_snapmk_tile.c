@@ -428,6 +428,70 @@ test_capture_release( void ) {
   shmem->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
 }
 
+/* The snapshots filesystem running low aborts the snapshot with reason
+   PRODUCER: below min_free_bytes (fstatfs), or an ENOSPC of snapmk's
+   own write; with the end marker's write failed it does not commit. */
+
+static void
+test_fs_low( void ) {
+  ctx->snap_fd    = g_snap_fd;
+  ctx->snap_idx   = 0U;
+  ctx->zp_started = 0;
+  ctx->rd_active  = 0;
+  out_seq0 = seqs[ OUT_IDX ];
+
+  shmem->snapshot_sync  = FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
+  ctx->state            = SNAPMK_STATE_ACCDB_CACHE;
+  ctx->min_free_bytes   = ULONG_MAX;
+  ctx->free_check_ticks = 0L;
+  step( 8UL );
+  FD_TEST( ctx->state==SNAPMK_STATE_SLEEP );
+  FD_TEST( fd_accdb_snapshot_sync_reason( sync_word() )==FD_ACCDB_SNAP_FAIL_PRODUCER );
+  ctx->min_free_bytes = 0UL;
+
+  /* free space plenty: nothing happens */
+  ctx->snap_fd = g_snap_fd; ctx->snap_idx = 0U;
+  shmem->snapshot_sync  = FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
+  ctx->state            = SNAPMK_STATE_ACCDB_CACHE_FINISH;
+  ctx->free_check_ticks = 0L;
+  int busy = 0, bp = 0;
+  check_credit( ctx, stem, &busy, &bp );
+  FD_TEST( ctx->state==SNAPMK_STATE_ACCDB_CACHE_FINISH );
+
+  /* a failed write of snapmk's own */
+  ctx->write_err = ENOSPC;
+  step( 8UL );
+  FD_TEST( ctx->state==SNAPMK_STATE_SLEEP );
+  FD_TEST( fd_accdb_snapshot_sync_reason( sync_word() )==FD_ACCDB_SNAP_FAIL_PRODUCER );
+
+  /* a snapzp tile's write failed (fd_backup_worker_stats_t::write_err) */
+  ctx->snap_fd = g_snap_fd; ctx->snap_idx = 0U;
+  shmem->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
+  ctx->state     = SNAPMK_STATE_ACCDB_DISK_FLUSH;
+  ctx->write_err = 0;
+  ctx->stats->worker[ 1 ].write_err = ENOSPC;
+  step( 8UL );
+  FD_TEST( ctx->state==SNAPMK_STATE_SLEEP );
+  FD_TEST( fd_accdb_snapshot_sync_reason( sync_word() )==FD_ACCDB_SNAP_FAIL_PRODUCER );
+  ctx->stats->worker[ 1 ].write_err = 0UL;
+
+  /* the end marker's write failed: no commit, abort */
+  ctx->snap_fd = g_snap_fd; ctx->snap_idx = 0U;
+  shmem->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_RUNNING;
+  ctx->write_err = ENOSPC;
+  ctx->state     = SNAPMK_STATE_EOF_MARKER;
+  ctx->raw_buf.size = ctx->raw_buf.pos = 0UL;
+  int poll_in = 1;
+  after_credit( ctx, stem, &poll_in, &busy );
+  FD_TEST( ctx->state==SNAPMK_STATE_ABORT );
+  FD_TEST( fd_accdb_snapshot_sync_reason( sync_word() )==FD_ACCDB_SNAP_FAIL_PRODUCER );
+  step( 8UL );
+  FD_TEST( ctx->state==SNAPMK_STATE_SLEEP );
+  ctx->write_err = 0;
+  ctx->snap_fd   = g_snap_fd;
+  shmem->snapshot_sync = FD_ACCDB_SNAPSHOT_SYNC_IDLE;
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -448,6 +512,7 @@ main( int     argc,
   test_release_order( 0 );
   test_release_order( 1 );
   test_capture_release();
+  test_fs_low();
 
   close( ctx->snap_fd );
   FD_TEST( !unlinkat( ctx->snap_dir_fd, ".snapshot-x0.partial", 0 ) );
