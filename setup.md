@@ -3,19 +3,20 @@
 Follow these steps in order. [`README.md`](README.md) is the reference
 for each piece.
 
-## 1. Send the team your identities and IPs
+## 1. Check that your validator can connect
 
-Send the team:
+There is nothing to sign up for: the builder admits your validator by
+itself. Its firewall accepts the client only from the IPv4 address your
+validator advertises in gossip ([Requirements](README.md#requirements)).
+Check both on the validator's host:
 
-- your validator identity pubkey;
-- the unstaked identity pubkey of each machine that stands by under a
-  keypair file of its own ([Hot spare](README.md#hot-spare));
-- the public IPv4 address of every machine that will run the client.
+```bash
+solana gossip | grep <identity pubkey>   # the address gossip shows for your identity
+ip route get <builder IP>                # src: the address the client connects from
+```
 
-Then wait for the go-ahead, which comes with the builders' addresses.
-Until then the sessions fail with
-`auth_fail` (identity not listed) or never get past `connecting` (IP not
-listed).
+Behind NAT, the builder sees your public address, which `ip route` does
+not show. It must be the gossip address too.
 
 ## 2. Download the binary
 
@@ -42,11 +43,11 @@ key set twice (`duplicate key`).
     # Run the yucacl tile. Default false.
     enabled = true
 
-    # The builders, at most two, primary first: host:port, plaintext gRPC,
-    # resolved once at boot. Default [].
-    builders = [ "<primary builder>:18200", "<secondary builder>:18200" ]
+    # The builder: host:port, plaintext gRPC, resolved once at boot.
+    # Default [].
+    builders = [ "<builder address>:18200" ]
 
-    # ForwardBundles streams each session opens for the Jito bundles
+    # ForwardBundles streams the session opens for the Jito bundles
     # forwarded to the active builder, 1 to 4. Default 1.
     bundle_streams = 1
 
@@ -69,6 +70,8 @@ key set twice (`duplicate key`).
 #     commission_bps = 0
 ```
 
+`<builder address>` is the address in [Config](README.md#config).
+
 If your config still sets `[consensus] alpenglow`, remove it: this
 release runs Alpenglow only and ignores the key with a warning.
 
@@ -83,7 +86,7 @@ Check the memory the config needs, the client included:
 
 ## 4. Open the network
 
-Open outbound TCP 18200 to both builders, and outbound UDP to the
+Open outbound TCP 18200 to the builder, and outbound UDP to the
 builder's shred receivers.
 
 Moving from Agave: Firedancer does not use `--dynamic-port-range`. Open
@@ -104,10 +107,12 @@ Moving from Agave, outside your leader slots: stop Agave, then copy its
 vote history into `[paths] vote_history`, owned by `[user]`. Firedancer
 reads the same file. Without it Firedancer boots as if the identity
 never voted (`vote history file ... does not exist, creating it`), and
-can vote again on slots Agave already voted on.
+can vote again on slots Agave already voted on. Disable Agave's unit
+too, so a reboot does not start it with the same identity.
 
 ```bash
 sudo systemctl stop agave-validator
+sudo systemctl disable agave-validator
 cp /path/to/ledger/vote_history-<identity pubkey>.bin /path/to/vote_history/
 chown sol: /path/to/vote_history/vote_history-<identity pubkey>.bin
 ```
@@ -118,9 +123,10 @@ sudo ./firedancer-linux-amd64 run --config /path/to/config.toml
 ```
 
 `configure init all` reserves the huge and gigantic pages and sets the
-sysctls. Run it again after every reboot, and after a change of release
-or config that changes the pages. Or run Firedancer as a systemd unit,
-which does it before each start:
+sysctls. If you start Firedancer by hand, run it again after every
+reboot and after a release or config change that changes the pages.
+The systemd unit below runs it before each start; use it instead of
+starting by hand:
 
 ```ini
 # /etc/systemd/system/firedancer.service
@@ -144,17 +150,18 @@ WantedBy=multi-user.target
 
 ```bash
 sudo systemctl daemon-reload
+sudo systemctl enable firedancer
 sudo systemctl start firedancer
 ```
 
 If boot stops, the message says why ([Troubleshooting](README.md#troubleshooting)).
 
-## 6. Check the sessions
+## 6. Check the session
 
 ```bash
 sudo ./firedancer-linux-amd64 get-yucacl --config /path/to/config.toml
 ```
 
-Both `state0` and `state1` should be `healthy`, `active=0` and
-`tpu_advert=builder`. The full output and the log lines to expect are in
+`state0` should be `healthy`, `active=0` and `tpu_advert=builder`. The
+full output and the log lines to expect are in
 [Check it](README.md#check-it).

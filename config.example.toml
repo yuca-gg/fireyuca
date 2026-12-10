@@ -17,8 +17,7 @@ name = "fd1"
 # their owner. Default: the user that ran the command.
 user = "sol"
 
-# Report diagnostics to the Firedancer team. Validators in the Solana
-# Foundation Delegation Program must keep it on. Agave:
+# Report diagnostics to the Firedancer team. Agave:
 # SOLANA_METRICS_CONFIG. Default true.
 telemetry = true
 
@@ -71,8 +70,7 @@ telemetry = true
     # Agave: --gossip-port. Default 8001.
     port = 8001
 
-    # Agave: --public-ip / --gossip-host. Default "" ([net] interface's
-    # address).
+    # Agave: --gossip-host. Default "" ([net] interface's address).
     host = ""
 
 [consensus]
@@ -85,8 +83,10 @@ telemetry = true
 
 [snapshots]
     [snapshots.sources]
-        # HTTP snapshot servers you trust, as http://host:port. Default [].
-        servers = []
+        # HTTP snapshot servers, as http://host:port. This one is
+        # upstream's mainnet.toml default; add servers you trust.
+        # Default [].
+        servers = [ "http://solana-mainnet-rpc.jumpisolated.com:8899" ]
 
         [snapshots.sources.gossip]
             # Agave: --known-validator. Set allow_any = false and list
@@ -133,7 +133,9 @@ telemetry = true
 [failover]
     # Listen for another Firedancer validator that holds this identity's
     # key and asks to take the identity over (`failover promote`), on
-    # TCP listen_port of every address. Default true and 8010.
+    # TCP listen_port of every address. Default true and 8010. Firewall
+    # TCP 8010 to the other validator only, or set listen_address to a
+    # private address.
     enabled = true
     listen_port = 8010
 
@@ -174,11 +176,11 @@ telemetry = true
     # Default false.
     enabled = true
 
-    # The builders, at most two, primary first: host:port, plaintext gRPC,
-    # resolved once at boot. AgaveYuca: --yuca-builders. Default [].
-    builders = [ "<primary builder>:18200", "<secondary builder>:18200" ]
+    # The builder: host:port, plaintext gRPC, resolved once at boot.
+    # AgaveYuca: --yuca-builders. Default [].
+    builders = [ "<builder address>:18200" ]
 
-    # ForwardBundles streams each session opens for the Block Engine
+    # ForwardBundles streams the session opens for the Block Engine
     # bundles forwarded to the active builder, 1 to 4. With one, part of
     # the bundles can wait on its window. AgaveYuca:
     # --yuca-bundle-streams. Default 1.
