@@ -178,7 +178,7 @@ telemetry = true
 
     # The builder: host:port, plaintext gRPC, resolved once at boot.
     # AgaveYuca: --yuca-builders. Default [].
-    builders = [ "<builder address>:18200" ]
+    builders = [ "104.204.141.147:18200" ]
 
     # ForwardBundles streams the session opens for the Block Engine
     # bundles forwarded to the active builder, 1 to 4. With one, part of

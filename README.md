@@ -72,10 +72,11 @@ The config additions, every key with its default, are in
 [`setup.md`](setup.md#3-add-the-client-to-the-config). The builder:
 
 ```toml
-builders = [ "<builder address>:18200" ]
+builders = [ "104.204.141.147:18200" ]
 ```
 
-The builder address is published here once the builder is open.
+That is the builder in Frankfurt. The builder accepts a connection only
+from your validator's IPv4 gossip address.
 `firedancer mem` does not resolve it: a name that does not resolve
 stops only the boot (`cannot resolve`).
 

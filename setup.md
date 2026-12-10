@@ -12,7 +12,7 @@ Check both on the validator's host:
 
 ```bash
 solana gossip | grep <identity pubkey>   # the address gossip shows for your identity
-ip route get <builder IP>                # src: the address the client connects from
+ip route get 104.204.141.147            # src: the address the client connects from
 ```
 
 Behind NAT, the builder sees your public address, which `ip route` does
@@ -45,7 +45,7 @@ key set twice (`duplicate key`).
 
     # The builder: host:port, plaintext gRPC, resolved once at boot.
     # Default [].
-    builders = [ "<builder address>:18200" ]
+    builders = [ "104.204.141.147:18200" ]
 
     # ForwardBundles streams the session opens for the Jito bundles
     # forwarded to the active builder, 1 to 4. Default 1.
@@ -69,8 +69,6 @@ key set twice (`duplicate key`).
 #     # Your share of the tips, in basis points. Default 0.
 #     commission_bps = 0
 ```
-
-`<builder address>` is the address in [Config](README.md#config).
 
 If your config still sets `[consensus] alpenglow`, remove it: this
 release runs Alpenglow only and ignores the key with a warning.
