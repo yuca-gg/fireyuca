@@ -33,8 +33,11 @@ telemetry = true
     # Agave: --vote-account. A keypair file or a base58 pubkey. Default "".
     vote_account = "<vote account pubkey>"
 
-    # Agave: --authorized-voter. Default [] (the identity votes).
-    authorized_voter_paths = [ "/home/sol/identity.json" ]
+    # Agave: --authorized-voter. List only a voter keypair separate from
+    # the identity, never the identity itself: `failover promote` and
+    # `failover takeover` refuse to switch to an identity that is an
+    # authorized voter. Default [] (the identity votes).
+    authorized_voter_paths = []
 
     # Agave: --snapshots. Default "" ([paths] base/snapshots).
     snapshots = "/mnt/snapshots"
