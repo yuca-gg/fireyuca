@@ -1,7 +1,7 @@
 # Releases
 
-Download the current release, `v26.11.3+fireyuca.1`, from its page:
-[releases/v26.11.3+fireyuca.1](https://github.com/yuca-gg/fireyuca/releases/tag/v26.11.3%2Bfireyuca.1).
+Download the current release, `v26.11.4+fireyuca.1`, from its page:
+[releases/v26.11.4+fireyuca.1](https://github.com/yuca-gg/fireyuca/releases/tag/v26.11.4%2Bfireyuca.1).
 Releases are tagged `v<Firedancer>+fireyuca.<N>`: the Firedancer release
 the client is built on, then the client's release on it.
 
@@ -23,7 +23,7 @@ grep -m1 -ow avx512f /proc/cpuinfo
 ```
 
 Download the checksums file too,
-`fireyuca_26.11.3+fireyuca.1_checksums.txt`, and check the binary next
+`fireyuca_26.11.4+fireyuca.1_checksums.txt`, and check the binary next
 to it:
 
 ```bash
@@ -33,7 +33,7 @@ chmod +x firedancer-linux-amd64
 ```
 
 `sha256sum` must print `OK` for the binary you downloaded, and
-`version` prints `26.11.3` and the commit the binary was built from.
+`version` prints `26.11.4` and the commit the binary was built from.
 The docs call the binary `firedancer-linux-amd64`; on Zen 4 and Zen 5,
 use the file you downloaded.
 
