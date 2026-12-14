@@ -115,6 +115,8 @@ struct fd_grpc_client_private {
   uint  h2_hs_done : 1;
   uint  window_update_pending : 1; /* SETTINGS window delta arrived mid-rx; continue tx after fd_h2_rx returns */
 
+  long  rx_ts_ns; /* kernel receive timestamp of the last socket read, 0 if none (fd_grpc_client_rx_ts) */
+
   /* Inflight request
      Non-NULL until a gRPC request is fully written out. */
   fd_grpc_h2_stream_t * request_stream;

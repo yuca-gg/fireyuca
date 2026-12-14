@@ -174,6 +174,9 @@ struct fd_bundle_tile {
   fd_stem_context_t *       stem;
   fd_bundle_out_ctx_t       verify_out;
   fd_bundle_out_ctx_t       plugin_out;
+  fd_bundle_out_ctx_t       yucacl_out;  /* bundle_yucacl, idx ULONG_MAX without (fd_bundle_tile_yucacl.h) */
+  ulong const *             yucacl_fseq; /* the yucacl tile's fseq of bundle_yucacl */
+  struct fd_yucacl_fee *    yucacl_fee;  /* the builder report pack's crank of the Yuca batches names, NULL without (fd_bundle_tile_yucacl.h) */
   fd_bundle_pending_txn_t * pending_txns;
 
   /* App metrics */

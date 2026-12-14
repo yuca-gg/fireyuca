@@ -4,4 +4,6 @@ $(call make-unit-test,test_verify,test_verify,fd_ballet fd_tango fd_util)
 $(call make-unit-test,test_verify_tile,test_verify_tile,fd_disco fd_waltz fd_ballet fd_tango fd_util)
 $(call run-unit-test,test_verify)
 $(call run-unit-test,test_verify_tile)
+$(call make-unit-test,test_verify_tile_yucacl,test_verify_tile_yucacl,fd_disco fd_waltz fd_ballet fd_tango fd_util)
+$(call run-unit-test,test_verify_tile_yucacl)
 endif

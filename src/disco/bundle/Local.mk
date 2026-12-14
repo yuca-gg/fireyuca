@@ -15,6 +15,8 @@ $(call make-fuzz-test,fuzz_bundle_auth_resp,fuzz_bundle_auth_resp,fd_disco fd_wa
 ifdef FD_HAS_DOUBLE
 $(call make-unit-test,test_bundle_tile,test_bundle_tile,fd_disco fd_waltz fd_tls fd_flamenco fd_tango fd_ballet fd_util)
 $(call run-unit-test,test_bundle_tile)
+$(call make-unit-test,test_bundle_tile_yucacl,test_bundle_tile_yucacl,fd_disco fd_waltz fd_tls fd_flamenco fd_tango fd_ballet fd_util)
+$(call run-unit-test,test_bundle_tile_yucacl)
 endif
 endif
 

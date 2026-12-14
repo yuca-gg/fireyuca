@@ -29,6 +29,7 @@
 #include "../../disco/waker/fd_waker.h"
 #include "../../disco/sleep/fd_sleep.h"
 #include "../../disco/fd_clock_tile.h"
+#include "../../disco/yucacl/fd_yucacl_result.h"
 #include "../../discof/genesis/fd_genesi_tile.h" // TODO: Layering violation
 #include "../../ballet/sha256/fd_sha256.h"
 #include "../../ballet/base64/fd_base64.h"
@@ -604,6 +605,7 @@ after_frag( fd_gui_ctx_t *      ctx,
       break;
     }
     case IN_KIND_EXECLE_POH: {
+      fd_yucacl_microblock_strip_result( src, &sz ); /* a Yuca batch's result rides past the trailer */
       FD_TEST( sz>=sizeof(fd_microblock_trailer_t) );
       FD_TEST( (sz-sizeof(fd_microblock_trailer_t))%sizeof(fd_txn_p_t)==0UL );
 

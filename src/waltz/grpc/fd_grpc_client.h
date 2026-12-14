@@ -263,6 +263,14 @@ fd_grpc_client_rxtx_socket( fd_grpc_client_t * client,
                             long               now,
                             int *              charge_busy );
 
+/* fd_grpc_client_rx_ts returns the kernel receive timestamp, wallclock
+   nanoseconds, of the data the last fd_grpc_client_rxtx_socket read
+   (of its last TCP segment), 0 if it read none or the socket has no
+   SO_TIMESTAMPNS.  The callbacks that call runs see the read's. */
+
+FD_FN_PURE long
+fd_grpc_client_rx_ts( fd_grpc_client_t const * client );
+
 /* fd_grpc_client_tx_flush_socket attempts one sendmsg(2) of pending
    HTTP/2 frame bytes to the socket.  Returns -1 (errno set) on a hard
    send error, 1 if send would block with EAGAIN, and 0 otherwise (a
@@ -381,6 +389,25 @@ fd_grpc_client_stream_send_msg1(
     fd_grpc_h2_stream_t * stream,
     uchar const *         protobuf,
     ulong                 protobuf_sz );
+
+/* fd_grpc_client_stream_send_fits says whether
+   fd_grpc_client_stream_send_msg1 (or fd_grpc_client_stream_send_msg,
+   with protobuf_sz the encoded size) would write a protobuf_sz byte
+   message on stream whole right now, so that the client's single
+   transmit op is free again as soon as it returns, while leaving at
+   least conn_reserve bytes of the connection's send window to other
+   streams.  Returns 1 if so.  Returns -1 if the stream's own send
+   window cannot take the message (the peer is not reading that
+   stream), and 0 for any other reason (a send in flight, the tx buffer
+   not empty or too small, the connection's window, a dead connection,
+   a stream not open for send, a message over buf_max).  With
+   conn_reserve 0, it returns 1 exactly when the send would be whole. */
+
+FD_FN_PURE int
+fd_grpc_client_stream_send_fits( fd_grpc_client_t const *    client,
+                                 fd_grpc_h2_stream_t const * stream,
+                                 ulong                       protobuf_sz,
+                                 ulong                       conn_reserve );
 
 /* fd_grpc_client_stream_close explicitly closes a client streaming
    request by sending an empty DATA frame with the END_STREAM flag.

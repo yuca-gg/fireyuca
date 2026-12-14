@@ -1375,6 +1375,8 @@ fd_gui_txn_waterfall_snap( fd_gui_t *               gui,
                      cur->out.net_overrun;
   cur->in.udp      = cur->out.tpu_udp_invalid;
   cur->in.block_engine = bundle_txns_received;
+  ulong yucacl_tile_idx = fd_topo_find_tile( topo, "yucacl", 0UL );
+  if( FD_UNLIKELY( yucacl_tile_idx!=ULONG_MAX ) ) cur->in.yuca = fd_metrics_tile( topo->tiles[ yucacl_tile_idx ].metrics )[ MIDX( COUNTER, YUCACL, TXN_PUBLISHED ) ];
   for( ulong i=0UL; i<gui->summary.quic_tile_cnt; i++ ) {
     fd_topo_tile_t const * quic = &topo->tiles[ fd_topo_find_tile( topo, "quic", i ) ];
     volatile ulong * quic_metrics = fd_metrics_tile( quic->metrics );
@@ -1448,7 +1450,8 @@ fd_gui_tile_stats_snap( fd_gui_t *                     gui,
                            waterfall->out.verify_parse +
                            waterfall->out.verify_failed;
   stats->verify_total_cnt = waterfall->in.quic +
-                            waterfall->in.udp -
+                            waterfall->in.udp +
+                            waterfall->in.yuca -
                             waterfall->out.net_overrun -
                             waterfall->out.tpu_quic_invalid -
                             waterfall->out.tpu_udp_invalid -

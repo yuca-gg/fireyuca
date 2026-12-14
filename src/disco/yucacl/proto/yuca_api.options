@@ -1,0 +1,5 @@
+yuca_api.AuthChallengeResponse.challenge_to_sign max_size:128
+
+# ForwardedBundle (5 packets of 4096 bytes) makes the bundle stream's
+# message oneof too large for nanopb's 2-word field descriptors.
+yuca_api.ForwardBundlesMessage descriptorsize:DS_4

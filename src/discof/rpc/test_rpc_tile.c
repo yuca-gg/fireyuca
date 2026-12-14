@@ -394,6 +394,38 @@ test_ws_evicted_while_building_response( fd_rpc_tile_t * ctx ) {
   FD_TEST( http->metrics.ws_connection_cnt==0UL );
 }
 
+/* test_cluster_nodes_client_id: getClusterNodes names a peer's gossip
+   client id as in the registry, and an id it does not know Unknown. */
+
+static void
+test_cluster_nodes_client_id( fd_rpc_tile_t * ctx ) {
+  fd_rpc_cluster_node_t * node = &ctx->cluster_nodes[ 0 ];
+  memset( node, 0, sizeof(fd_rpc_cluster_node_t) );
+  node->valid = 1;
+  fd_rpc_cluster_node_dlist_idx_push_tail( ctx->cluster_nodes_dlist, 0UL, ctx->cluster_nodes );
+
+  struct { ushort client; char const * name; } const cases[] = {
+    { FD_GOSSIP_CONTACT_INFO_CLIENT_FIREDANCER,  "Firedancer"    },
+    { FD_GOSSIP_CONTACT_INFO_CLIENT_FRANKEN_BAM, "FrankenBAM"    },
+    { FD_GOSSIP_CONTACT_INFO_CLIENT_FIREYUCA,    "FireYuca"      },
+    { FD_GOSSIP_CONTACT_INFO_CLIENT_AGAVEYUCA,   "AgaveYuca"     },
+    { 1000,                                      "Unknown(1000)" },
+  };
+  for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
+    node->ci->version.client = cases[ i ].client;
+    char res_buf[ 1024 ];
+    FD_TEST( fd_cstr_printf_check( res_buf, sizeof(res_buf), NULL,
+        "{\"jsonrpc\":\"2.0\",\"result\":[{\"featureSet\":0,\"gossip\":null,\"rpc\":null,\"pubsub\":null,\"serveRepair\":null,"
+        "\"tpu\":null,\"tpuForwards\":null,\"tpuForwardsQuic\":null,\"tpuQuic\":null,\"tpuVote\":null,\"tvu\":null,"
+        "\"pubkey\":\"11111111111111111111111111111111\",\"shredVersion\":0,\"version\":\"0.0.0\",\"clientId\":\"%s\"}],\"id\":1}",
+        cases[ i ].name ) );
+    expect_rpc_response( ctx, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getClusterNodes\"}", res_buf );
+  }
+
+  fd_rpc_cluster_node_dlist_idx_remove( ctx->cluster_nodes_dlist, 0UL, ctx->cluster_nodes );
+  node->valid = 0;
+}
+
 static void
 test_snapshot_redirect( fd_rpc_tile_t * ctx ) {
   ctx->snapshot_server_enabled = 1;
@@ -613,6 +645,7 @@ main( int     argc,
   test_genesis_static_body( ctx );
   test_snapshot_redirect( ctx );
   test_websocket_disabled( ctx );
+  test_cluster_nodes_client_id( ctx );
 
   test_ws_conn_open( ctx->http, 0UL );
   expect_ws_rpc_response( ctx, 0UL,

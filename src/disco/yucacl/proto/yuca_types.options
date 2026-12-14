@@ -1,0 +1,27 @@
+# 46 bytes, made with format!("challenge-{}", uuid::Uuid::new_v4())
+yuca_types.AuthProof.challenge_to_sign max_size:128
+
+# Base58 pubkeys are 44 chars
+yuca_types.AuthProof.validator_pubkey max_size:64
+
+# 88-char base58 signature
+yuca_types.AuthProof.signature max_size:128
+
+# A block id is 32 bytes; any other length fails the decode.
+yuca_types.LeaderState.parent_block_id max_size:32 fixed_length:true
+
+# IPv6 string max is 45 chars, 5 chars for port, and a colon
+yuca_types.Socket.ip max_size:64
+
+# Transaction V1 raises the Solana transaction wire limit to 4096 bytes.
+yuca_types.Packet.data max_size:4096
+
+yuca_types.GenericInvalid.message max_size:256
+
+yuca_types.YucaConfig.shred_socks max_count:32
+
+# A Jito bundle teed by the leader: at most 5 packets (FD_PACK_MAX_TXN_PER_BUNDLE)
+yuca_types.ForwardedBundle.packets max_count:5
+
+# Base58 pubkeys are 44 chars
+yuca_types.ForwardedBundle.commission_pubkey max_size:64

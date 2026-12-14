@@ -409,6 +409,25 @@ setup_stem( fd_replay_tile_t * ctx, fd_wksp_t * wksp ) {
   };
 }
 
+/* Fills replay_out's dcache with 0xFF, so a field the next frags leave
+   unwritten does not read as zero. */
+
+static void
+poison_replay_out( fd_replay_tile_t * ctx ) {
+  uchar * lo = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->chunk0 );
+  uchar * hi = fd_chunk_to_laddr( ctx->replay_out->mem, ctx->replay_out->wmark  );
+  memset( lo, 0xFF, (ulong)(hi-lo)+FD_TPU_PARSED_MTU );
+}
+
+static fd_became_leader_t const *
+last_became_leader( fd_replay_tile_t * ctx ) {
+  ulong idx = ctx->replay_out->idx;
+  fd_frag_meta_t const * meta = test_stem_mcaches[ idx ] + fd_mcache_line_idx( test_stem_seqs[ idx ]-1UL, test_stem_depths[ idx ] );
+  FD_TEST( meta->sig==REPLAY_SIG_BECAME_LEADER );
+  FD_TEST( meta->sz ==sizeof(fd_became_leader_t) );
+  return fd_chunk_to_laddr_const( ctx->replay_out->mem, meta->chunk );
+}
+
 static ulong test_timing_of_bank[ TEST_BANKS_MAX ];
 
 static void
@@ -3624,8 +3643,11 @@ test_ag_become_leader_refuses_settled_slot( fd_wksp_t * wksp ) {
   /* Rooted at the parent itself: lead. */
   ctx->next_leader_slot = 2UL;
   ctx->consensus_root   = id1;
+  poison_replay_out( ctx );
   FD_TEST( try_become_leader( ctx, test_stem, FD_METRICS_SAMPLE_REASON_LEADER_START, 0UL ) );
   FD_TEST( ctx->is_leader && ctx->leader_bank->f.slot==2UL );
+  fd_became_leader_t const * bl = last_became_leader( ctx ); /* the ParentReady block, by its double merkle root */
+  FD_TEST( bl->slot==2UL && bl->has_parent==1 && bl->parent_slot==1UL && fd_memeq( bl->parent_block_id, id1.uc, 32UL ) );
   fd_bank_t * leader = ctx->leader_bank;
 
   /* Finish slot 2 normally with a final cert for 3 already known: the
@@ -3650,6 +3672,176 @@ test_ag_become_leader_refuses_settled_slot( fd_wksp_t * wksp ) {
   FD_TEST( fd_banks_pool_used_cnt( ctx->banks )==used );
 
   FD_LOG_NOTICE(( "pass: test_ag_become_leader_refuses_settled_slot" ));
+}
+
+/* The next slot of our window builds on our own previous slot: the
+   became_leader frag names it by the double merkle root our shreds
+   gave it. */
+
+static void
+test_ag_became_leader_names_own_parent( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  fd_hash_t root_id = { .ul = { 0xBEEFUL } };
+  fd_hash_t id1     = { .ul = { 201UL } };
+  fd_hash_t id2     = { .ul = { 202UL } };
+  fd_hash_t zero    = {0};
+  fd_hash_t mr2_0   = { .ul = { 2001UL } };
+  fd_hash_t mr2_32  = { .ul = { 2002UL } };
+  setup_ag_leader_ctx( ctx, wksp, &root_id, &id1 );
+
+  FD_TEST( try_become_leader( ctx, test_stem, FD_METRICS_SAMPLE_REASON_LEADER_START, 0UL ) );
+  end_leader_slot( ctx, 2UL );
+  FD_TEST( !deliver_leader_fec( ctx, 2UL, 0U,               1UL, &id1, &zero, &mr2_0,  0 ) );
+  FD_TEST( !deliver_leader_fec( ctx, 2UL, FD_FEC_SHRED_CNT, 1UL, &id1, &id2,  &mr2_32, 1 ) );
+
+  poison_replay_out( ctx );
+  mock_footer_finalize = 1;
+  FD_TEST( try_fini_leader( ctx, test_stem ) );
+  mock_footer_finalize = 0;
+  FD_TEST( ctx->is_leader && ctx->leader_bank->f.slot==3UL );
+
+  fd_became_leader_t const * bl = last_became_leader( ctx );
+  FD_TEST( bl->slot==3UL && bl->has_parent==1 && bl->parent_slot==2UL );
+  FD_TEST( fd_memeq( bl->parent_block_id, id2.uc, 32UL ) );
+
+  FD_LOG_NOTICE(( "pass: test_ag_became_leader_names_own_parent" ));
+}
+
+/* Delivers votor's LEADER frag: lead slot, built on the ParentReady
+   block parent_slot, parent_block_id. */
+
+static void
+deliver_votor_leader( fd_replay_tile_t * ctx,
+                      ulong              slot,
+                      ulong              parent_slot,
+                      fd_hash_t const *  parent_block_id ) {
+  ulong chunk = ctx->in[ TEST_VOTOR_IN_IDX ].chunk0;
+  fd_votor_msg_t * msg = fd_chunk_to_laddr( ctx->in[ TEST_VOTOR_IN_IDX ].mem, chunk );
+  msg->leader = (fd_votor_leader_t){ .slot = slot, .parent_slot = parent_slot, .parent_block_id = *parent_block_id };
+  FD_TEST( !returnable_frag( ctx, TEST_VOTOR_IN_IDX, 0UL, FD_VOTOR_SIG_LEADER, chunk, sizeof(fd_votor_msg_t), 0UL, 0UL, 0UL, test_stem ) );
+}
+
+/* replay_out_sig_cnt counts the replay_out frags with sig published
+   since seq0. */
+
+static ulong
+replay_out_sig_cnt( fd_replay_tile_t * ctx,
+                    ulong              seq0,
+                    ulong              sig ) {
+  ulong cnt = 0UL;
+  for( ulong seq=seq0; seq<test_stem_seqs[ ctx->replay_out->idx ]; seq++ ) cnt += replay_out_sig( ctx, seq )==sig;
+  return cnt;
+}
+
+/* A restarted node catching up replays the network's copy of its own
+   past leader slot.  Replay gives up that window and publishes nothing
+   for it: no reset, no became_leader, so pack never opens the slot and
+   the yucacl client never hands it to the builder.  The same for a
+   window certs superseded after votor sent it, and for the next slot
+   of a window we lead whose copy the network already produced. */
+
+static void
+test_ag_produced_window_publishes_nothing( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  fd_hash_t root_id = { .ul = { 0xBEEFUL } };
+  fd_hash_t id1     = { .ul = { 201UL } };
+  fd_hash_t id2     = { .ul = { 202UL } };
+  fd_hash_t net2    = { .ul = { 402UL } };
+  fd_hash_t net3    = { .ul = { 403UL } };
+  fd_hash_t zero    = {0};
+  fd_hash_t mr2_0   = { .ul = { 2001UL } };
+  fd_hash_t mr2_32  = { .ul = { 2002UL } };
+  fd_bank_t * b1 = setup_ag_leader_ctx( ctx, wksp, &root_id, &id1 );
+  setup_votor_input( ctx, wksp );
+  ulong out_idx = ctx->replay_out->idx;
+
+  /* Our slot 2, as the network produced it before the restart. */
+  fd_bank_t * b2 = add_block( ctx, b1, 2UL, &net2 );
+  ulong produced0 = ctx->metrics.leader_slot_already_produced;
+  ulong seq0      = test_stem_seqs[ out_idx ];
+  deliver_votor_leader( ctx, 2UL, 1UL, &id1 );
+  FD_TEST( test_stem_seqs[ out_idx ]==seq0 );
+  FD_TEST( !ctx->is_leader && !ctx->leader_bank && ctx->next_leader_slot==ULONG_MAX );
+  FD_TEST( ctx->metrics.leader_slot_already_produced==produced0+1UL );
+  b2->bank_seq++; /* the network block goes away */
+
+  /* Certs made window 4 ParentReady after votor sent window 0. */
+  ulong chunk = ctx->in[ TEST_VOTOR_IN_IDX ].chunk0;
+  fd_votor_msg_t * msg = fd_chunk_to_laddr( ctx->in[ TEST_VOTOR_IN_IDX ].mem, chunk );
+  msg->parent_ready = (fd_votor_parent_ready_t){ .slot = AG_SLOTS_PER_WINDOW };
+  FD_TEST( !returnable_frag( ctx, TEST_VOTOR_IN_IDX, 0UL, FD_VOTOR_SIG_PARENT_READY, chunk, sizeof(fd_votor_msg_t), 0UL, 0UL, 0UL, test_stem ) );
+  ulong superseded0 = ctx->metrics.leader_window_superseded;
+  seq0 = test_stem_seqs[ out_idx ];
+  deliver_votor_leader( ctx, 2UL, 1UL, &id1 );
+  FD_TEST( test_stem_seqs[ out_idx ]==seq0 );
+  FD_TEST( !ctx->is_leader && !ctx->leader_bank && ctx->next_leader_slot==ULONG_MAX );
+  FD_TEST( ctx->metrics.leader_window_superseded==superseded0+1UL );
+  ctx->votor_parent_ready_slot = 0UL;
+
+  /* We lead slot 2, and the network already produced slot 3: the
+     window ends with slot 2, no became_leader for slot 3. */
+  deliver_votor_leader( ctx, 2UL, 1UL, &id1 );
+  FD_TEST( ctx->is_leader && ctx->leader_bank->f.slot==2UL );
+  add_block( ctx, b1, 3UL, &net3 );
+  end_leader_slot( ctx, 2UL );
+  FD_TEST( !deliver_leader_fec( ctx, 2UL, 0U,               1UL, &id1, &zero, &mr2_0,  0 ) );
+  FD_TEST( !deliver_leader_fec( ctx, 2UL, FD_FEC_SHRED_CNT, 1UL, &id1, &id2,  &mr2_32, 1 ) );
+  produced0 = ctx->metrics.leader_slot_already_produced;
+  seq0      = test_stem_seqs[ out_idx ];
+  mock_footer_finalize = 1;
+  FD_TEST( try_fini_leader( ctx, test_stem ) );
+  mock_footer_finalize = 0;
+  FD_TEST( !ctx->is_leader && !ctx->leader_bank && ctx->next_leader_slot==ULONG_MAX );
+  FD_TEST( ctx->metrics.leader_slot_already_produced==produced0+1UL );
+  FD_TEST( !replay_out_sig_cnt( ctx, seq0, REPLAY_SIG_RESET         ) );
+  FD_TEST( !replay_out_sig_cnt( ctx, seq0, REPLAY_SIG_BECAME_LEADER ) );
+
+  FD_LOG_NOTICE(( "pass: test_ag_produced_window_publishes_nothing" ));
+}
+
+/* The first leader slot after boot: votor makes root+1 ParentReady on
+   the root (ag_parent_ready_tracker_mark_root), though slot 1 starts no
+   window.  The reset and the became_leader replay publishes both name
+   the root, by its block id, and the leader bank is built on it. */
+
+static void
+test_ag_init_parent_ready_names_root( fd_wksp_t * wksp ) {
+  static fd_replay_tile_t ctx[ 1 ];
+  fd_hash_t root_id = { .ul = { 0xBEEFUL } };
+  setup_ctx( ctx, wksp );
+  setup_ag_root( ctx, &root_id );
+  setup_votor_input( ctx, wksp );
+
+  fd_bank_t * root = fd_banks_root( ctx->banks );
+  root->f.block_id         = root_id;
+  ctx->consensus_root      = root_id;
+  ctx->consensus_root_slot = 0UL;
+  ctx->votor_final->slot   = ULONG_MAX;
+
+  fd_pubkey_t identity = { .ul = { 1UL } };
+  ctx->identity_pubkey[ 0 ]     = identity;
+  mock_leader_for_slot_override = 1;
+  mock_leader_schedule_loaded   = 1;
+  mock_slot_leader              = identity;
+
+  ulong out_idx = ctx->replay_out->idx;
+  ulong seq0    = test_stem_seqs[ out_idx ];
+  poison_replay_out( ctx );
+  deliver_votor_leader( ctx, 1UL, 0UL, &root_id );
+  FD_TEST( ctx->is_leader && ctx->leader_bank->f.slot==1UL && ctx->leader_bank->parent_idx==root->idx );
+  FD_TEST( replay_out_sig_cnt( ctx, seq0, REPLAY_SIG_RESET         )==1UL );
+  FD_TEST( replay_out_sig_cnt( ctx, seq0, REPLAY_SIG_BECAME_LEADER )==1UL );
+
+  fd_frag_meta_t const * reset_meta = test_stem_mcaches[ out_idx ] + fd_mcache_line_idx( seq0, test_stem_depths[ out_idx ] );
+  FD_TEST( reset_meta->sig==REPLAY_SIG_RESET );
+  fd_poh_reset_t const * reset = fd_chunk_to_laddr_const( ctx->replay_out->mem, reset_meta->chunk );
+  FD_TEST( reset->completed_slot==0UL && reset->bank_idx==root->idx && fd_memeq( reset->completed_dmr, root_id.uc, 32UL ) );
+
+  fd_became_leader_t const * bl = last_became_leader( ctx );
+  FD_TEST( bl->slot==1UL && bl->bank_idx==ctx->leader_bank->idx );
+  FD_TEST( bl->has_parent==1 && bl->parent_slot==0UL && fd_memeq( bl->parent_block_id, root_id.uc, 32UL ) );
+
+  FD_LOG_NOTICE(( "pass: test_ag_init_parent_ready_names_root" ));
 }
 
 /* Our leader FECs bind to the existing leader bank and never enter
@@ -4235,6 +4427,9 @@ main( int     argc,
   test_identity_switch_quiesces_replay( wksp );     fd_wksp_reset( wksp, 42U );
   test_ag_leader_abandon_on_root_past_leader_slot( wksp ); fd_wksp_reset( wksp, 42U );
   test_ag_become_leader_refuses_settled_slot( wksp ); fd_wksp_reset( wksp, 42U );
+  test_ag_became_leader_names_own_parent( wksp );    fd_wksp_reset( wksp, 42U );
+  test_ag_produced_window_publishes_nothing( wksp ); fd_wksp_reset( wksp, 42U );
+  test_ag_init_parent_ready_names_root( wksp );      fd_wksp_reset( wksp, 42U );
   test_ag_leader_fec_not_gated( wksp );
   fd_wksp_reset( wksp, 42U );
   test_snapmk_start_leader_after_epoch_rollover( wksp );

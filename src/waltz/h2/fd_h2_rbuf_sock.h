@@ -6,6 +6,7 @@
 #if FD_H2_HAS_SOCKETS
 
 #include <errno.h>
+#include <time.h>
 #include <sys/socket.h>
 
 static inline ulong
@@ -76,6 +77,52 @@ fd_h2_rbuf_recvmsg( fd_h2_rbuf_t * rbuf,
   }
 
   fd_h2_rbuf_commit_recvmsg( rbuf, iov, (ulong)sz );
+  return 0;
+}
+
+/* fd_h2_rbuf_recvmsg_ts is fd_h2_rbuf_recvmsg that also sets *ts_ns to
+   the kernel receive timestamp of the data read, wallclock nanoseconds
+   (SO_TIMESTAMPNS on sock; on a TCP socket, the timestamp of the last
+   segment read), or to 0 if nothing came with one. */
+
+static inline int
+fd_h2_rbuf_recvmsg_ts( fd_h2_rbuf_t * rbuf,
+                       int            sock,
+                       int            flags,
+                       long *         ts_ns ) {
+  *ts_ns = 0L;
+  struct iovec iov[2];
+  ulong iov_cnt = fd_h2_rbuf_prepare_recvmsg( rbuf, iov );
+  if( FD_UNLIKELY( !iov_cnt ) ) return 0;
+
+  union {
+    struct cmsghdr hdr;
+    uchar          buf[ CMSG_SPACE( sizeof(struct timespec) ) ];
+  } ctl;
+  struct msghdr msg = {
+    .msg_iov        = iov,
+    .msg_iovlen     = (__typeof__(msg.msg_iovlen))iov_cnt,
+    .msg_control    = ctl.buf,
+    .msg_controllen = sizeof(ctl.buf)
+  };
+  ssize_t sz = recvmsg( sock, &msg, flags );
+  if( sz<0 ) {
+    if( FD_LIKELY( errno==EAGAIN ) ) return 0;
+    return errno;
+  } else if( FD_UNLIKELY( sz==0 ) ) {
+    return EPIPE;
+  }
+
+  fd_h2_rbuf_commit_recvmsg( rbuf, iov, (ulong)sz );
+  /* The cmsg type is SCM_TIMESTAMPNS, which Linux defines as
+     SO_TIMESTAMPNS (glibc's headers only define the latter) */
+  for( struct cmsghdr * c=CMSG_FIRSTHDR( &msg ); c; c=CMSG_NXTHDR( &msg, c ) ) {
+    if( c->cmsg_level==SOL_SOCKET && c->cmsg_type==SO_TIMESTAMPNS && c->cmsg_len>=CMSG_LEN( sizeof(struct timespec) ) ) {
+      struct timespec ts;
+      fd_memcpy( &ts, CMSG_DATA( c ), sizeof(struct timespec) );
+      *ts_ns = (long)ts.tv_sec*1000000000L + (long)ts.tv_nsec;
+    }
+  }
   return 0;
 }
 
