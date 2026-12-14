@@ -1,6 +1,9 @@
 #include "fd_keyguard.h"
 #include "../../ballet/txn/fd_txn.h"
 #include "../../flamenco/gossip/fd_gossip_value.h"
+#include "../../flamenco/gossip/fd_gossip_message.h"
+#include "../../flamenco/features/fd_features.h"
+#include "../../util/net/fd_ip4.h"
 #include "../../disco/repair/fd_repair_serde.h"
 #include "../../waltz/tls/fd_tls.h"
 
@@ -399,6 +402,125 @@ test_vote_history_authorize( void ) {
   FD_TEST( !fd_keyguard_payload_authorize( &authority, body, 133UL, FD_KEYGUARD_ROLE_VOTOR, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
 }
 
+static void
+test_yuca_auth( void ) {
+  /* The label with its NUL, then a challenge as the builder sends it */
+  uchar auth[ FD_KEYGUARD_YUCA_AUTH_SZ+1UL ] = {0};
+  memcpy( auth, FD_KEYGUARD_YUCA_AUTH_LABEL, FD_KEYGUARD_YUCA_AUTH_LABEL_SZ );
+  memcpy( auth+FD_KEYGUARD_YUCA_AUTH_LABEL_SZ, "challenge-0f1e2d3c-4b5a-4968-8776-655443322110", FD_KEYGUARD_YUCA_AUTH_CHALLENGE_SZ );
+  ulong const sz = FD_KEYGUARD_YUCA_AUTH_SZ;
+  FD_TEST( sz==66UL );
+  FD_TEST( auth[ 19 ]==0 );
+
+  fd_keyguard_authority_t authority;
+  memset( &authority, 0xAA, sizeof(authority) );
+
+  /* It matches only its own type, and only as a raw Ed25519 request */
+  FD_TEST( fd_keyguard_payload_match( auth, sz, FD_KEYGUARD_SIGN_TYPE_ED25519 )==FD_KEYGUARD_PAYLOAD_YUCA_AUTH );
+  for( int t=0; t<FD_KEYGUARD_SIGN_TYPE_CNT; t++ ) {
+    if( t==FD_KEYGUARD_SIGN_TYPE_ED25519 ) continue;
+    FD_TEST( !( fd_keyguard_payload_match( auth, sz, t ) & FD_KEYGUARD_PAYLOAD_YUCA_AUTH ) );
+    FD_TEST( !fd_keyguard_payload_authorize( &authority, auth, sz, FD_KEYGUARD_ROLE_YUCACL, t ) );
+  }
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, auth, sz, FD_KEYGUARD_ROLE_YUCACL, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+
+  /* Whatever the challenge holds */
+  memset( auth+FD_KEYGUARD_YUCA_AUTH_LABEL_SZ, 0x00, FD_KEYGUARD_YUCA_AUTH_CHALLENGE_SZ );
+  FD_TEST( fd_keyguard_payload_match( auth, sz, FD_KEYGUARD_SIGN_TYPE_ED25519 )==FD_KEYGUARD_PAYLOAD_YUCA_AUTH );
+  memset( auth+FD_KEYGUARD_YUCA_AUTH_LABEL_SZ, 0xFF, FD_KEYGUARD_YUCA_AUTH_CHALLENGE_SZ );
+  FD_TEST( fd_keyguard_payload_match( auth, sz, FD_KEYGUARD_SIGN_TYPE_ED25519 )==FD_KEYGUARD_PAYLOAD_YUCA_AUTH );
+
+  /* Wrong length: no challenge, one byte short or long */
+  FD_TEST( !( fd_keyguard_payload_match( auth, FD_KEYGUARD_YUCA_AUTH_LABEL_SZ, FD_KEYGUARD_SIGN_TYPE_ED25519 ) & FD_KEYGUARD_PAYLOAD_YUCA_AUTH ) );
+  FD_TEST( !( fd_keyguard_payload_match( auth, sz-1UL,                         FD_KEYGUARD_SIGN_TYPE_ED25519 ) & FD_KEYGUARD_PAYLOAD_YUCA_AUTH ) );
+  FD_TEST( !( fd_keyguard_payload_match( auth, sz+1UL,                         FD_KEYGUARD_SIGN_TYPE_ED25519 ) & FD_KEYGUARD_PAYLOAD_YUCA_AUTH ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, auth, sz-1UL, FD_KEYGUARD_ROLE_YUCACL, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, auth, sz+1UL, FD_KEYGUARD_ROLE_YUCACL, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+
+  /* Wrong prefix: any byte of the label, its NUL included */
+  for( ulong i=0UL; i<FD_KEYGUARD_YUCA_AUTH_LABEL_SZ; i++ ) {
+    auth[ i ] ^= (uchar)0x20;
+    FD_TEST( !( fd_keyguard_payload_match( auth, sz, FD_KEYGUARD_SIGN_TYPE_ED25519 ) & FD_KEYGUARD_PAYLOAD_YUCA_AUTH ) );
+    FD_TEST( !fd_keyguard_payload_authorize( &authority, auth, sz, FD_KEYGUARD_ROLE_YUCACL, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+    auth[ i ] ^= (uchar)0x20;
+  }
+  FD_TEST(  fd_keyguard_payload_authorize( &authority, auth, sz, FD_KEYGUARD_ROLE_YUCACL, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+
+  /* No other role signs it */
+  for( int role=0; role<FD_KEYGUARD_ROLE_CNT; role++ ) {
+    if( role==FD_KEYGUARD_ROLE_YUCACL ) continue;
+    FD_TEST( !fd_keyguard_payload_authorize( &authority, auth, sz, role, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+  }
+
+  /* The yucacl role signs nothing else: a txn, a gossip message, a
+     shred, a bundle auth, a ping */
+  ulong msg_sz;
+  build_txn_v1( v1_buf, 1UL, 1UL, 0UL, &msg_sz );
+  FD_TEST( fd_keyguard_payload_match( v1_buf, msg_sz, FD_KEYGUARD_SIGN_TYPE_ED25519 )==FD_KEYGUARD_PAYLOAD_TXN );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, v1_buf, msg_sz, FD_KEYGUARD_ROLE_YUCACL, FD_KEYGUARD_SIGN_TYPE_ED25519 ) );
+
+  uchar other[ 64 ] = {0};
+  FD_STORE( uint, other, FD_GOSSIP_VALUE_CONTACT_INFO );
+  FD_TEST( fd_keyguard_payload_match( other, 64UL, FD_KEYGUARD_SIGN_TYPE_ED25519 ) & FD_KEYGUARD_PAYLOAD_GOSSIP );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, other, 64UL, FD_KEYGUARD_ROLE_YUCACL, FD_KEYGUARD_SIGN_TYPE_ED25519               ) );
+  FD_TEST( fd_keyguard_payload_match( other, 32UL, FD_KEYGUARD_SIGN_TYPE_ED25519 )==FD_KEYGUARD_PAYLOAD_SHRED );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, other, 32UL, FD_KEYGUARD_ROLE_YUCACL, FD_KEYGUARD_SIGN_TYPE_ED25519               ) );
+  FD_TEST( fd_keyguard_payload_match( other,  9UL, FD_KEYGUARD_SIGN_TYPE_PUBKEY_CONCAT_ED25519 )==FD_KEYGUARD_PAYLOAD_BUNDLE );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, other,  9UL, FD_KEYGUARD_ROLE_YUCACL, FD_KEYGUARD_SIGN_TYPE_PUBKEY_CONCAT_ED25519 ) );
+  memcpy( other, "SOLANA_PING_PONG", 16UL );
+  FD_TEST( fd_keyguard_payload_match( other, 32UL, FD_KEYGUARD_SIGN_TYPE_ED25519 )==(FD_KEYGUARD_PAYLOAD_PING|FD_KEYGUARD_PAYLOAD_SHRED) );
+  FD_TEST( !fd_keyguard_payload_authorize( &authority, other, 32UL, FD_KEYGUARD_ROLE_YUCACL, FD_KEYGUARD_SIGN_TYPE_ED25519               ) );
+}
+
+/* test_contact_info_client: the gossip role signs this validator's
+   ContactInfo, serialized as the gossip tile does, only with the client
+   id the tile announces, 17 (FireYuca).  The id is a u16 varint
+   the keyguard reads one byte of: an id of two bytes starts with the
+   continuation bit, so 145 (0x91 0x01) and 2176 (0x80 0x11) are
+   refused.  The versions before it are varints too, so a major version
+   of two bytes moves it. */
+
+static void
+test_contact_info_client( void ) {
+  fd_keyguard_authority_t authority;
+  memset( &authority, 0xAA, sizeof(authority) );
+
+  fd_gossip_value_t value[1];
+  memset( value, 0, sizeof(value) );
+  value->tag       = FD_GOSSIP_VALUE_CONTACT_INFO;
+  value->wallclock = 1765300000000UL;
+  memcpy( value->origin, authority.identity_pubkey, 32UL );
+  fd_gossip_contact_info_t * ci = value->contact_info;
+  ci->outset              = 1765300000000000UL;
+  ci->shred_version       = 42;
+  ci->version.minor       = 11;
+  ci->version.patch       = 3;
+  ci->version.commit      = 0x01020304U;
+  ci->version.feature_set = FD_FEATURE_SET_ID;
+  ci->sockets[ FD_GOSSIP_CONTACT_INFO_SOCKET_GOSSIP ] = (fd_gossip_socket_t){ .ip4 = FD_IP4_ADDR( 192, 168, 1, 2 ), .port = fd_ushort_bswap( 8001 ) };
+
+  struct { ushort client; ushort major; int ok; } const cases[] = {
+    { FD_GOSSIP_CONTACT_INFO_CLIENT_FIREYUCA,    26, 1 },
+    { FD_GOSSIP_CONTACT_INFO_CLIENT_FIREYUCA,   300, 1 },
+    { FD_GOSSIP_CONTACT_INFO_CLIENT_FIREDANCER,  26, 0 },
+    { FD_GOSSIP_CONTACT_INFO_CLIENT_AGAVEYUCA,   26, 0 },
+    { 145,                                       26, 0 },
+    { 2176,                                      26, 0 },
+  };
+  for( ulong i=0UL; i<sizeof(cases)/sizeof(cases[0]); i++ ) {
+    ci->version.client = cases[ i ].client;
+    ci->version.major  = cases[ i ].major;
+    uchar buf[ FD_GOSSIP_VALUE_MAX_SZ ];
+    long  sz = fd_gossip_value_serialize( value, buf, sizeof(buf) );
+    FD_TEST( sz>64L );
+    /* What gossip signs: the value past its signature */
+    uchar const * signable    = buf+64UL;
+    ulong         signable_sz = (ulong)sz-64UL;
+    FD_TEST( fd_keyguard_payload_match( signable, signable_sz, FD_KEYGUARD_SIGN_TYPE_ED25519 ) & FD_KEYGUARD_PAYLOAD_GOSSIP );
+    FD_TEST( fd_keyguard_payload_authorize( &authority, signable, signable_sz, FD_KEYGUARD_ROLE_GOSSIP, FD_KEYGUARD_SIGN_TYPE_ED25519 )==cases[ i ].ok );
+  }
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -411,6 +533,8 @@ main( int     argc,
   test_tower_match();
   test_vote_history_authorize();
   test_failov_message();
+  test_yuca_auth();
+  test_contact_info_client();
   FD_LOG_NOTICE(( "pass" ));
   return 0;
 }

@@ -807,6 +807,7 @@ struct fd_gui_txn_waterfall {
     ulong quic;
     ulong udp;
     ulong block_engine;
+    ulong yuca; /* the Yuca builder's transactions (yucacl) */
     ulong pack_cranked;
   } in;
 

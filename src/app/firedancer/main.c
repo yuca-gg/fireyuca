@@ -31,6 +31,7 @@ extern fd_topo_obj_callbacks_t fd_obj_cb_rnonce_ss;
 extern fd_topo_obj_callbacks_t fd_obj_cb_footer_cache;
 extern fd_topo_obj_callbacks_t fd_obj_cb_adminctl;
 extern fd_topo_obj_callbacks_t fd_obj_cb_sleep;
+extern fd_topo_obj_callbacks_t fd_obj_cb_yucacl_ctl;
 
 fd_topo_obj_callbacks_t * CALLBACKS[] = {
   &fd_obj_cb_mcache,
@@ -57,6 +58,7 @@ fd_topo_obj_callbacks_t * CALLBACKS[] = {
   &fd_obj_cb_footer_cache,
   &fd_obj_cb_adminctl,
   &fd_obj_cb_sleep,
+  &fd_obj_cb_yucacl_ctl,
   NULL,
 };
 
@@ -107,6 +109,7 @@ extern fd_topo_run_tile_t fd_tile_mwaitx;
 extern fd_topo_run_tile_t fd_tile_gui;
 extern fd_topo_run_tile_t fd_tile_rpc;
 extern fd_topo_run_tile_t fd_tile_bundle;
+extern fd_topo_run_tile_t fd_tile_yucacl;
 extern fd_topo_run_tile_t fd_tile_genesi;
 extern fd_topo_run_tile_t fd_tile_ipecho;
 extern fd_topo_run_tile_t fd_tile_admin;
@@ -153,6 +156,7 @@ fd_topo_run_tile_t * TILES[] = {
   &fd_tile_gui,
   &fd_tile_rpc,
   &fd_tile_bundle,
+  &fd_tile_yucacl,
   &fd_tile_gossvf,
   &fd_tile_gossip,
   &fd_tile_rotor,
@@ -196,6 +200,8 @@ extern action_t fd_action_remove_all_authorized_voters;
 extern action_t fd_action_set_identity;
 extern action_t fd_action_get_identity;
 extern action_t fd_action_failover;
+extern action_t fd_action_set_yucacl;
+extern action_t fd_action_get_yucacl;
 extern action_t fd_action_ps;
 extern action_t fd_action_monitor_gossip;
 extern action_t fd_action_snapshot_create;
@@ -221,6 +227,8 @@ action_t * ACTIONS[] = {
   &fd_action_set_identity,
   &fd_action_get_identity,
   &fd_action_failover,
+  &fd_action_set_yucacl,
+  &fd_action_get_yucacl,
   &fd_action_ps,
   &fd_action_snapshot_create,
   &fd_action_wait,

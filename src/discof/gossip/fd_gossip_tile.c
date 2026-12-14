@@ -13,6 +13,7 @@
 #include "../../disco/fd_txn_m.h"
 #include "../restore/utils/fd_ssmsg.h"
 #include "../restore/utils/fd_wfs.h"
+#include "fd_gossip_tile_yucacl.h"
 
 #define IN_KIND_GOSSVF        (0)
 #define IN_KIND_SHRED_VERSION (1)
@@ -488,6 +489,7 @@ returnable_frag( fd_gossip_tile_ctx_t * ctx,
   switch( ctx->in[ in_idx ].kind ) {
     case IN_KIND_SHRED_VERSION: handle_shred_version( ctx, sig ); break;
     case IN_KIND_EPOCH:         handle_epoch( ctx, fd_chunk_to_laddr_const( ctx->in[ in_idx ].mem, chunk ) ); break;
+    case IN_KIND_YUCACL_GOSSIP: fd_gossip_tile_yucacl_frag( ctx, in_idx, chunk, sz ); break;
     case IN_KIND_SNAPIN_MANIF: {
       if( FD_LIKELY( ctx->wfs_state==FD_GOSSIP_WFS_STATE_DONE ) ) break;
 
@@ -629,6 +631,8 @@ unprivileged_init( fd_topo_t const *      topo,
       ctx->in[ i ].kind = IN_KIND_EPOCH;
     } else if( FD_UNLIKELY( !strcmp( link->name, "snapin_manif" ) ) ) {
       ctx->in[ i ].kind = IN_KIND_SNAPIN_MANIF;
+    } else if( FD_UNLIKELY( !strcmp( link->name, "yucacl_gossip" ) ) ) {
+      ctx->in[ i ].kind = IN_KIND_YUCACL_GOSSIP;
     } else {
       FD_LOG_ERR(( "unexpected input link name %s", link->name ));
     }
@@ -666,7 +670,7 @@ unprivileged_init( fd_topo_t const *      topo,
 
   ctx->my_contact_info->outset = (ulong)FD_NANOSEC_TO_MICRO( tile->gossip.boot_timestamp_nanos );
 
-  ctx->my_contact_info->version.client      = FD_GOSSIP_CONTACT_INFO_CLIENT_FIREDANCER;
+  ctx->my_contact_info->version.client      = FD_GOSSIP_CONTACT_INFO_CLIENT_FIREYUCA;
   ctx->my_contact_info->version.major       = (ushort)fd_major_version;
   ctx->my_contact_info->version.minor       = (ushort)fd_minor_version;
   ctx->my_contact_info->version.patch       = (ushort)fd_patch_version;

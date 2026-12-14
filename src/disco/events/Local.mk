@@ -11,6 +11,8 @@ $(call make-unit-test,test_event_client,test_event_client,fd_disco fd_waltz fd_t
 $(call run-unit-test,test_event_client)
 $(call make-unit-test,test_events,test_events,fd_disco fd_waltz fd_tls fd_flamenco fd_tango fd_ballet fd_util)
 $(call run-unit-test,test_events)
+$(call make-unit-test,test_event_tile_yucacl,test_event_tile_yucacl,fd_disco fd_waltz fd_tls fd_flamenco fd_tango fd_ballet fd_util)
+$(call run-unit-test,test_event_tile_yucacl)
 $(call make-unit-test,test_boot_report,test_boot_report,fd_disco fd_waltz fd_tls fd_flamenco fd_tango fd_ballet fd_util)
 $(call run-unit-test,test_boot_report)
 endif

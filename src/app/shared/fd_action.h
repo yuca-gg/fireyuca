@@ -72,6 +72,13 @@ union fdctl_args {
   } failover;
 
   struct {
+    char         name[ 64UL ];
+    int          enable;  /* 1 --enable, 0 --disable, -1 neither */
+    ulong        builder; /* --builder */
+    char const * url;     /* --url, NULL if not given */
+  } yucacl;
+
+  struct {
     int clean;
   } ps;
 

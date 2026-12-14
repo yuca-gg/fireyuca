@@ -2,6 +2,8 @@
 #include "../../disco/events/generated/fd_event_gen.h"
 #include "../../disco/keyguard/fd_keyswitch.h"
 #include "../../disco/keyguard/fd_keyload.h"
+#include "../../disco/yucacl/fd_yucacl_ctl.h"
+#include "../../util/pod/fd_pod.h"
 
 #include "fd_adminctl.h"
 #include "../failover/fd_failover_bus.h"
@@ -54,6 +56,7 @@ struct fd_admin_tile_ctx {
   ulong                 failover_args_json_len;
   char                  failover_cmd_cstr[ 48 ];  /* the parked command and its flags for the log */
   int                   failover_retargeted;      /* the parked command changed the failover target before it was forwarded */
+  fd_yucacl_ctl_t * yucacl_ctl;   /* the yucacl tile's control, NULL without the tile */
 };
 
 typedef struct fd_admin_tile_ctx fd_admin_tile_ctx_t;
@@ -170,6 +173,8 @@ unprivileged_init( fd_topo_t const *      topo,
     ctx->failov_in_chunk0 = fd_dcache_compact_chunk0( ctx->failov_in_mem, in_link->dcache );
     ctx->failov_in_wmark  = fd_dcache_compact_wmark ( ctx->failov_in_mem, in_link->dcache, in_link->mtu );
   }
+  ulong yucacl_ctl_obj_id = fd_pod_query_ulong( topo->props, "yucacl_ctl", ULONG_MAX );
+  ctx->yucacl_ctl = yucacl_ctl_obj_id==ULONG_MAX ? NULL : fd_topo_obj_laddr( topo, yucacl_ctl_obj_id );
 
   for( ulong i=0UL; i<tile->in_cnt; i++ ) {
     fd_topo_link_t const * link = &topo->links[ tile->in_link_id[ i ] ];
@@ -288,7 +293,9 @@ unprivileged_init( fd_topo_t const *      topo,
            outgoing pings.
        (e) Shred.  The shred tile has the sign tile sign FEC sets
            asynchronously; it waits for its outstanding requests to be
-           answered under the old key before switching. */
+           answered under the old key before switching.
+       (f) Yucacl.  The yucacl tile uses the identity key to sign an
+           authentication challenge from the Yuca block builder. */
 #define FD_SET_IDENTITY_STATE_SIGNERS_HALT_REQUESTED   (6UL)
 
 /* State 7: SIGNERS_HALTED
@@ -439,6 +446,7 @@ poll_set_identity( fd_admin_tile_ctx_t * ctx,
             strcmp( tile->name, "gossip" ) &&
             strcmp( tile->name, "bundle" ) &&
             strcmp( tile->name, "rserve" ) &&
+            strcmp( tile->name, "yucacl" ) &&
             strcmp( tile->name, "shred"  ) ) {
           continue;
         }
@@ -463,6 +471,7 @@ poll_set_identity( fd_admin_tile_ctx_t * ctx,
             strcmp( tile->name, "gossip" ) &&
             strcmp( tile->name, "bundle" ) &&
             strcmp( tile->name, "rserve" ) &&
+            strcmp( tile->name, "yucacl" ) &&
             strcmp( tile->name, "shred"  ) ) {
           continue;
         }
@@ -511,6 +520,7 @@ poll_set_identity( fd_admin_tile_ctx_t * ctx,
                        !strcmp( tile->name, "votor" ) ||
                        !strcmp( tile->name, "bundle" ) ||
                        !strcmp( tile->name, "rserve" ) ||
+                       !strcmp( tile->name, "yucacl" ) ||
                        !strcmp( tile->name, "shred"  ) ) ) continue;
 
         fd_keyswitch_t * tile_ks = fd_topo_obj_laddr( topo, tile->id_keyswitch_obj_id );
@@ -536,6 +546,7 @@ poll_set_identity( fd_admin_tile_ctx_t * ctx,
                        !strcmp( tile->name, "votor"  ) ||
                        !strcmp( tile->name, "bundle" ) ||
                        !strcmp( tile->name, "rserve" ) ||
+                       !strcmp( tile->name, "yucacl" ) ||
                        !strcmp( tile->name, "shred"  ) ) ) continue;
 
         fd_keyswitch_t * tile_ks = fd_topo_obj_laddr( topo, tile->id_keyswitch_obj_id );
@@ -570,7 +581,8 @@ poll_set_identity( fd_admin_tile_ctx_t * ctx,
             strcmp( tile->name, "gossip" ) &&
             strcmp( tile->name, "votor" ) &&
             strcmp( tile->name, "bundle" ) &&
-            strcmp( tile->name, "rserve" ) ) {
+            strcmp( tile->name, "rserve" ) &&
+            strcmp( tile->name, "yucacl" ) ) {
           continue;
         }
 
@@ -594,7 +606,8 @@ poll_set_identity( fd_admin_tile_ctx_t * ctx,
             strcmp( tile->name, "gossip" ) &&
             strcmp( tile->name, "votor" ) &&
             strcmp( tile->name, "bundle" ) &&
-            strcmp( tile->name, "rserve" ) ) {
+            strcmp( tile->name, "rserve" ) &&
+            strcmp( tile->name, "yucacl" ) ) {
           continue;
         }
 
@@ -1658,6 +1671,39 @@ failover_switch_request( fd_admin_tile_ctx_t * ctx,
   ctx->failov_out_chunk = fd_dcache_compact_next( ctx->failov_out_chunk, sizeof(*out), ctx->failov_out_chunk0, ctx->failov_out_wmark );
 }
 
+/* set-yucacl and get-yucacl hand their request to the yucacl tile and
+   answer with its reply (fd_yucacl_ctl.h); UNSUPPORTED without the
+   tile.  Commands are served one at a time, so no set-identity runs
+   meanwhile.  Not reported as admin command events: the event schema
+   has no type for them. */
+
+static void
+yucacl_ctl( fd_admin_tile_ctx_t * ctx,
+            ulong                 slot_idx,
+            void const *          data,
+            ulong                 data_sz ) {
+  fd_adminctl_t * adminctl = ctx->adminctl;
+  if( FD_UNLIKELY( data_sz!=sizeof(fd_yucacl_ctl_msg_t) ) ) {
+    FD_LOG_WARNING(( "unexpected adminctl yucacl payload_sz %lu", data_sz ));
+    fd_adminctl_complete( adminctl, slot_idx, FD_ADMINCTL_RESULT_ABI_SIZE_MISMATCH );
+    return;
+  }
+  fd_yucacl_ctl_msg_t msg = *(fd_yucacl_ctl_msg_t const *)data; /* the answer replaces the payload */
+  if( FD_UNLIKELY( msg.version!=FD_YUCACL_CTL_MSG_VERSION ) ) {
+    FD_LOG_WARNING(( "unsupported adminctl yucacl payload version %lu", msg.version ));
+    fd_adminctl_complete( adminctl, slot_idx, FD_ADMINCTL_RESULT_ABI_VERSION_MISMATCH );
+    return;
+  }
+  if( FD_UNLIKELY( !ctx->yucacl_ctl ) ) {
+    FD_LOG_WARNING(( "yucacl: this validator runs no yucacl tile" ));
+    fd_adminctl_complete( adminctl, slot_idx, FD_ADMINCTL_RESULT_UNSUPPORTED );
+    return;
+  }
+  fd_yucacl_ctl_request( ctx->yucacl_ctl, &msg.req );
+  while( !fd_yucacl_ctl_reply_take( ctx->yucacl_ctl, &msg.reply ) ) FD_SPIN_PAUSE();
+  fd_adminctl_complete_response( adminctl, slot_idx, FD_ADMINCTL_RESULT_SUCCESS, &msg, sizeof(msg) );
+}
+
 static inline void FD_FN_SENSITIVE
 after_credit( fd_admin_tile_ctx_t * ctx,
               fd_stem_context_t *   stem,
@@ -1706,6 +1752,10 @@ after_credit( fd_admin_tile_ctx_t * ctx,
       failover_request( ctx, stem, slot_idx, cmd_id, payload, payload_sz );
       *charge_busy = 1;
       *opt_poll_in = 0;
+      break;
+    case FD_ADMINCTL_CMD_YUCACL:
+      yucacl_ctl( ctx, slot_idx, payload, payload_sz );
+      *charge_busy = 1;
       break;
     default:
       FD_LOG_WARNING(( "unexpected adminctl cmd %lu", cmd_id ));
