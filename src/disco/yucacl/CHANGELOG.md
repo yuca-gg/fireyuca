@@ -5,6 +5,54 @@ FireYuca: Firedancer with the yucacl tile (`src/disco/yucacl/`), the leader as a
 Every release is a version `v<Firedancer>+fireyuca.N`, the upstream Firedancer release it is built on and the
 client's release on it: its section is `## v<Firedancer>+fireyuca.N (date)`.
 
+## v26.11.4+fireyuca.2 (2026-12-15)
+
+v26.11.4+fireyuca.1 with snapshot production that does not stop the root, and the snapshots advertised on gossip.
+The client, its configuration and its protocol are unchanged, and the builder needs no new version. A validator that
+does not produce snapshots needs no config change. `README.md`, Serving snapshots, is the operator's side.
+
+### Snapshot production
+
+- In upstream v26.11.4 the root stops while a snapshot is written. Here the accounts database keeps the account
+  versions a new root supersedes until the snapshot has written them, and replay releases the bank of the snapshot's
+  slot once the manifest and the status cache are written. Incrementals read their delta at the snapshot's generation,
+  and compaction goes on in the partitions the snapshot does not read.
+- A snapshot that cannot finish is aborted end to end, file discarded, and the validator goes on: past the keep
+  budgets, below the free space minimum of the snapshots filesystem, or on a write that fails for lack of space.
+  Replay retries a failed full after `retry_blocks` blocks, doubled per failure up to the full interval.
+- New `[snapshots]` keys: `max_keep_accounts` (4,000,000) and `max_keep_gib` (32), the versions one snapshot may keep;
+  `retry_blocks` (1000, at least 1); `min_free_gib` (4).
+- Metrics: `replay_is_snapshot_root_held`, `replay_snapshot_root_held_nanos` and a warning past 10 s held;
+  `snapmk_snapshot_aborted` and `replay_snapshot_failed` by reason and type; `accdb_snapshot_keep_*`,
+  `accdb_snapshot_sweep_*` and `accdb_compaction_held_by_snapshot`.
+- From upstream Firedancer main, not in v26.11.4: the account database's asynchronous root and purge, cache and
+  eviction work and the snapshot compressor's changes that the above is built on; snapsv resets the key sentinel on
+  every request and refreshes its idle timeout when a request completes (#12714, #12750); snapmk renames a recycled
+  snapshot before truncating it (#12749); backup checks rooted again after the map walk (#13047) and no longer counts
+  HTTP received bytes twice.
+
+### Downloading and advertising snapshots
+
+- From upstream main: with `[snapshots.server]` enabled, gossip pushes the node's SnapshotHashes and puts its RPC port
+  in its contact info, and RPC redirects a snapshot download to the snapshot server (#12764). The port is advertised
+  only when RPC and the snapshot server both listen on an IPv4 address that is not loopback; upstream's RPC default,
+  `127.0.0.1`, advertises nothing.
+- From upstream main, on the loading side: a redirect to another port is followed (#12804), configured snapshot
+  servers are never blacklisted (#12809), and failed HTTP peers leave the selector.
+
+### Gates
+
+- clang 21 (`MACHINE=linux_clang_zen4`): `firedancer`, `firedancer-dev` and every unit test build with no warning,
+  and so does each of the release's own commits and the upstream ones whose conflicts were resolved. `make check`
+  passes and the metrics generator leaves the tree unchanged.
+- Full unit test suite: 339 of 378 pass, the 20 `*yucacl*` tests among them. The other 39 stop at their workspace,
+  which needs more locked memory than the host allows; `test_snapin_tile` is among them, and so is
+  `test_replay_tile`, outside the suite. The snapshot tests that run pass: `test_snap_keeps`, `test_snap_roundtrip`,
+  `test_replay_snapshot`, the snapmk, snaprd, snapzp, snapsv, snapct and snapld tiles, `test_sshttp`, `test_keyguard`
+  (the SnapshotHashes signature) and the gossip tests. The accounts database's RaceSan tests pass: 39 cases, and 6
+  for the kept versions.
+- Not built for this entry: the release binaries. Not run on a validator, nor against a builder.
+
 ## v26.11.4+fireyuca.1 (2026-12-14)
 
 The client of v26.11.3+fireyuca.1 on upstream Firedancer v26.11.4 (70e9a14de). The client, its configuration and its

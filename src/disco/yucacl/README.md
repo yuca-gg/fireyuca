@@ -48,9 +48,9 @@ checksum file. Pick the build for the CPU:
 `lscpu` names the CPU. A build run on a CPU older than the one it is for uses instructions the CPU lacks.
 
 ```sh
-gh release download 'v26.11.4+fireyuca.1' -R yuca-gg/fireyuca \
-    -p firedancer-linux-amd64-zen4 -p 'fireyuca_26.11.4+fireyuca.1_checksums.txt'
-sha256sum -c --ignore-missing 'fireyuca_26.11.4+fireyuca.1_checksums.txt'
+gh release download 'v26.11.4+fireyuca.2' -R yuca-gg/fireyuca \
+    -p firedancer-linux-amd64-zen4 -p 'fireyuca_26.11.4+fireyuca.2_checksums.txt'
+sha256sum -c --ignore-missing 'fireyuca_26.11.4+fireyuca.2_checksums.txt'
 install -m 0755 firedancer-linux-amd64-zen4 /usr/local/bin/firedancer
 firedancer version
 ```
@@ -334,6 +334,44 @@ After the switch, check `firedancer get-yucacl` on the validator that took the i
 once the builder accepted the new proof and sent its config. With the bundle tile, `active` stays `none` until the
 Block Engine has reported a block builder to this validator (`yucacl_block_builder_reported` 1), and `tpu_advert`
 turns `builder` after that.
+
+## Serving snapshots
+
+The validator can make snapshots and serve them to other validators, with or without the tile. Off by default:
+
+```toml
+[layout]
+    enable_snapshot_production = true   # snapmk and the snapzp tiles write the snapshots
+[snapshots]
+    full_snapshot_interval_blocks = 100000
+    incremental_snapshot_interval_blocks = 200
+    [snapshots.server]
+        enabled = true                  # the snapsv tiles serve them, needs Linux 6.7 or newer
+        http_listen_port = 8902
+[tiles.rpc]
+    rpc_listen_address = "0.0.0.0"     # needed for the advertisement on gossip, below
+```
+
+A snapshot in production does not stop the root. The accounts database keeps the account versions a new root
+supersedes until the snapshot has written them, and the bank of the snapshot's slot is released once the manifest
+and the status cache are written. `replay_is_snapshot_root_held` is 1 while it is held; `replay_snapshot_root_held_nanos`
+adds up the time, and a hold past 10 s logs a warning.
+
+A snapshot that cannot finish is aborted, and the validator goes on: past `[snapshots] max_keep_accounts`
+(4,000,000) or `max_keep_gib` (32) of kept versions, below `min_free_gib` (4) free on the snapshots filesystem, or on
+a write that fails for lack of space. The file is discarded and replay retries the full `retry_blocks` (1000) blocks
+later, the wait doubled per failure up to the full interval. `snapmk_snapshot_aborted` and `replay_snapshot_failed`
+count them by reason and type, and `accdb_snapshot_keep_used` is the versions kept for the snapshot in progress.
+
+### Advertisement on gossip
+
+Other validators learn of the snapshots over gossip: the node pushes its SnapshotHashes and puts
+its RPC port in its contact info, and a peer's download on the RPC port is redirected to the snapshot server at
+`[gossip] host`. The RPC port is advertised only when `[tiles.rpc]` is enabled and both it and the snapshot server
+listen on an IPv4 address that is not loopback (or on `::`); upstream's default RPC address is `127.0.0.1`, and with
+it the node advertises nothing and logs nothing about it. The firewall lets peers in on both ports, 8899 and 8902 by
+default. Upstream advises against exposing RPC to the internet; a firewall that admits only the validators meant to
+download keeps the advertisement and limits who can use it.
 
 ## Upgrading and rolling back
 
