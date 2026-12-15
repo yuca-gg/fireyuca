@@ -10,13 +10,14 @@ Your validator keeps a session with the builder, authenticated with its
 identity key. While the builder is active, gossip advertises the
 builder's TPU as yours.
 
-The current release, `v26.11.4+fireyuca.1`, is Firedancer v26.11.4 with
+The current release, `v26.11.4+fireyuca.2`, is Firedancer v26.11.4 with
 the client tile, `yucacl`. Firedancer v26.11 is full Firedancer and runs
 Alpenglow only: it has no Frankendancer build and no Tower. The release
 announces gossip client id 17, `FireYuca`, with the client on or off.
 
 The source of a release is its tag in this repository, on branch
-`v26.11.4+fireyuca`: Firedancer's tag `v26.11.4` plus one commit. That
+`v26.11.4+fireyuca`: Firedancer's tag `v26.11.4` plus the client's and
+the snapshot production's commits. That
 branch has the client's own reference (`src/disco/yucacl/README.md`,
 every metric included) and its changelog.
 

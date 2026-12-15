@@ -82,6 +82,19 @@ telemetry = true
     expected_shred_version = 0
 
 [snapshots]
+    # Serving snapshots to other validators (v26.11.4+fireyuca.2 and
+    # newer) is off by default. To serve, uncomment the intervals here,
+    # [snapshots.server] below, enable_snapshot_production under
+    # [layout] and rpc_listen_address under [tiles.rpc], and open TCP
+    # 8899 and 8902 inbound to the validators that download. Peers find
+    # the snapshots on gossip, come in on the RPC port and are redirected
+    # to the snapshot server at [gossip] host.
+    #
+    # Agave: --full-snapshot-interval-slots and --snapshot-interval-slots,
+    # here counted in blocks. Default 100000 and 200.
+    # full_snapshot_interval_blocks = 100000
+    # incremental_snapshot_interval_blocks = 200
+
     [snapshots.sources]
         # HTTP snapshot servers, as http://host:port. This one is
         # upstream's mainnet.toml default; add servers you trust.
@@ -95,6 +108,12 @@ telemetry = true
             allow_any = true
             allow_list = []
 
+    # [snapshots.server]
+    #     # The snapshot server. Needs Linux 6.7 or newer and
+    #     # enable_snapshot_production. Default false and 8902.
+    #     enabled = true
+    #     http_listen_port = 8902
+
 [layout]
     # Run the tiles involved in block production. Default true. The
     # client needs it.
@@ -103,6 +122,11 @@ telemetry = true
     # The CPU each tile runs on. "auto" places them; set it by hand only
     # after reading the Firedancer docs on affinity. Default "auto".
     affinity = "auto"
+
+    # Make snapshots, to serve them (see [snapshots]). A snapshot in
+    # production does not stop the root, and one that cannot finish is
+    # dropped while the validator goes on. Default false.
+    # enable_snapshot_production = true
 
 [net]
     # The network interface. Default "" (the one routing to 8.8.8.8).
@@ -141,7 +165,8 @@ telemetry = true
 
 [tiles.rpc]
     # Agave: --rpc-bind-address and --rpc-port. Default "127.0.0.1" and
-    # 8899.
+    # 8899. To serve snapshots, set an IPv4 address that is not loopback,
+    # such as "0.0.0.0": gossip advertises the snapshots only then.
     rpc_listen_address = "127.0.0.1"
     rpc_listen_port = 8899
 
