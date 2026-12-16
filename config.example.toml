@@ -71,6 +71,9 @@ telemetry = true
     port = 8001
 
     # Agave: --gossip-host. Default "" ([net] interface's address).
+    # Serving snapshots (see [snapshots]) needs it set to this
+    # validator's public IPv4 address: peers are redirected there, and
+    # with it empty the validator fails to boot.
     host = ""
 
 [consensus]
@@ -85,10 +88,10 @@ telemetry = true
     # Serving snapshots to other validators (v26.11.4+fireyuca.2 and
     # newer) is off by default. To serve, uncomment the intervals here,
     # [snapshots.server] below, enable_snapshot_production under
-    # [layout] and rpc_listen_address under [tiles.rpc], and open TCP
-    # 8899 and 8902 inbound to the validators that download. Peers find
-    # the snapshots on gossip, come in on the RPC port and are redirected
-    # to the snapshot server at [gossip] host.
+    # [layout] and rpc_listen_address under [tiles.rpc], set host under
+    # [gossip], and open TCP 8899 and 8902 inbound to the validators that
+    # download. Peers find the snapshots on gossip, come in on the RPC
+    # port and are redirected to the snapshot server at [gossip] host.
     #
     # Agave: --full-snapshot-interval-slots and --snapshot-interval-slots,
     # here counted in blocks. Default 100000 and 200.
