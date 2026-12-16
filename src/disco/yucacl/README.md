@@ -350,6 +350,8 @@ The validator can make snapshots and serve them to other validators, with or wit
         http_listen_port = 8902
 [tiles.rpc]
     rpc_listen_address = "0.0.0.0"     # needed for the advertisement on gossip, below
+[gossip]
+    host = "<public IPv4>"             # where peers are redirected; left empty, the boot fails
 ```
 
 A snapshot in production does not stop the root. The accounts database keeps the account versions a new root
@@ -367,7 +369,9 @@ count them by reason and type, and `accdb_snapshot_keep_used` is the versions ke
 
 Other validators learn of the snapshots over gossip: the node pushes its SnapshotHashes and puts
 its RPC port in its contact info, and a peer's download on the RPC port is redirected to the snapshot server at
-`[gossip] host`. The RPC port is advertised only when `[tiles.rpc]` is enabled and both it and the snapshot server
+`[gossip] host`. Set it to the validator's public IPv4 address: the RPC tile resolves it at boot, and with it empty,
+the default, the boot fails with `failed to resolve [gossip.host]`.
+The RPC port is advertised only when `[tiles.rpc]` is enabled and both it and the snapshot server
 listen on an IPv4 address that is not loopback (or on `::`); upstream's default RPC address is `127.0.0.1`, and with
 it the node advertises nothing and logs nothing about it. The firewall lets peers in on both ports, 8899 and 8902 by
 default. Upstream advises against exposing RPC to the internet; a firewall that admits only the validators meant to
