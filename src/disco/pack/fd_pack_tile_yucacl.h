@@ -42,6 +42,12 @@
 #define PACK_YUCACL_SEEN_CNT (8UL)
 FD_STATIC_ASSERT( PACK_YUCACL_SEEN_CNT>FD_YUCACL_HOLD_SLOTS_AHEAD, yucacl_seen );
 
+/* The slot pack_tile_yucacl_local_lead counts the lead of a local
+   transaction in: Alpenglow's 200 ms.  Fixed: on a cluster with longer
+   slots the lead reads short. */
+
+#define PACK_YUCACL_LEAD_SLOT_NS ((long)200e6)
+
 /* pack_yucacl is unreliable: pack keeps its own credit on it for the
    results, from the yucacl tile's fseq of it, short of this many frags
    for the leader states, which take no credit. */
@@ -204,7 +210,17 @@ typedef struct pack_yucacl_sig_ele pack_yucacl_sig_ele_t;
                                                                                                    \
   ulong yucacl_batch        [ FD_METRICS_ENUM_YUCACL_BATCH_STAGE_CNT    ];                         \
   ulong yucacl_dropped      [ FD_METRICS_ENUM_YUCACL_PACK_DROP_CNT      ];                         \
-  ulong yucacl_local_dropped[ FD_METRICS_ENUM_YUCACL_LOCAL_DROP_CNT     ];                         \
+  ulong yucacl_local_held   [ FD_METRICS_ENUM_YUCACL_LOCAL_HELD_CNT     ];                         \
+  fd_histf_t yucacl_local_lead[1];                                                                 \
+  /* replay's last next leader message (pack_tile_yucacl_local_phase): the slot replay reset to,  \
+     the next leader slot it named (ULONG_MAX if none) and when it came */                         \
+  ulong yucacl_next_leader_reset_slot;                                                             \
+  ulong yucacl_next_leader_slot;                                                                   \
+  long  yucacl_next_leader_ns;                                                                     \
+  /* The sample of the Block Engine packets held after the window (fd_yucacl_slot_t's              \
+     held_outside), for the next owned slot */                                                     \
+  ulong yucacl_held_outside_sampled;                                                               \
+  uchar yucacl_held_outside_sig[ FD_YUCACL_SLOT_SIG_MAX ][ 64 ];                                   \
   ulong yucacl_crank_builder[ FD_METRICS_ENUM_YUCACL_CRANK_BUILDER_CNT  ];                         \
   ulong yucacl_result_dropped;                                                                     \
   ulong yucacl_abandoned    [ FD_METRICS_ENUM_YUCACL_ABANDON_CNT        ];                         \

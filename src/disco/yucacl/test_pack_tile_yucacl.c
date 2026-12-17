@@ -1417,15 +1417,16 @@ t_local( ulong        id,
   t_local_from( id, writes, FD_TXN_M_TPU_SOURCE_QUIC );
 }
 
-/* t_local_dropped is the local transactions dropped from every source,
-   t_local_drop those of the source of label i */
+/* t_local_held is the local transactions held from every source,
+   t_local_src those of a source (a FD_TXN_M_TPU_SOURCE_*, 0 other),
+   whenever they came */
 
-static ulong t_local_drop( ulong i ) { return tctx->yucacl_local_dropped[ i ]; }
+static ulong t_local_src( ulong src ) { return tctx->yucacl_local_held[ 3UL*src ]+tctx->yucacl_local_held[ 3UL*src+1UL ]+tctx->yucacl_local_held[ 3UL*src+2UL ]; }
 
 static ulong
-t_local_dropped( void ) {
+t_local_held( void ) {
   ulong cnt = 0UL;
-  for( ulong i=0UL; i<FD_METRICS_ENUM_YUCACL_LOCAL_DROP_CNT; i++ ) cnt += t_local_drop( i );
+  for( ulong i=0UL; i<FD_METRICS_ENUM_YUCACL_LOCAL_HELD_CNT; i++ ) cnt += tctx->yucacl_local_held[ i ];
   return cnt;
 }
 
@@ -1568,6 +1569,126 @@ t_executed( ulong id,
 
 static ulong t_dropped( ulong i ) { return tctx->yucacl_dropped[ i ]; }
 
+/* t_next_leader is replay's next leader message: slot, and this
+   validator's next leader slot next.  t_lead_cnt is the lead samples,
+   t_lead_last the last one (by the sum: the samples come one at a
+   time) and t_lead_in its bucket's count. */
+
+static void
+t_next_leader( ulong slot,
+               ulong next ) {
+  fd_replay_next_leader_t nl = { .slot = slot, .next_leader_slot = next };
+  t_frag( T_IN_REPLAY, REPLAY_SIG_NEXT_LEADER, &nl, sizeof(nl) );
+  FD_TEST( tctx->yucacl_next_leader_reset_slot==slot && tctx->yucacl_next_leader_slot==next );
+}
+
+static ulong t_lead_sum;
+
+static ulong
+t_lead_cnt( void ) {
+  ulong cnt = 0UL;
+  for( ulong b=0UL; b<FD_HISTF_BUCKET_CNT; b++ ) cnt += fd_histf_cnt( tctx->yucacl_local_lead, b );
+  return cnt;
+}
+
+static ulong
+t_lead_last( void ) {
+  ulong last = fd_histf_sum( tctx->yucacl_local_lead )-t_lead_sum;
+  t_lead_sum = fd_histf_sum( tctx->yucacl_local_lead );
+  return last;
+}
+
+static ulong
+t_lead_in( ulong v ) {
+  for( ulong b=0UL; b<FD_HISTF_BUCKET_CNT; b++ ) {
+    if( v>=fd_histf_left( tctx->yucacl_local_lead, b ) && v<fd_histf_right( tctx->yucacl_local_lead, b ) ) return fd_histf_cnt( tctx->yucacl_local_lead, b );
+  }
+  return 0UL;
+}
+
+/* When the local transactions held came, against this validator's
+   leader windows by replay's slot, its next leader slot and the leader
+   slots pack opened; and the lead of those outside the window, QUIC and
+   Block Engine only, at most FD_YUCACL_FWD_LEAD_SLOTS */
+
+static void
+test_tile_local_phase( void ) {
+#define LH( v ) tctx->yucacl_local_held[ FD_METRICS_ENUM_YUCACL_LOCAL_HELD_V_##v##_IDX ]
+  tile_new();
+  t_lead_sum = 0UL;
+  t_own( 1 );
+  long const slot = PACK_YUCACL_LEAD_SLOT_NS;
+  long const cap  = (long)FD_YUCACL_FWD_LEAD_SLOTS*slot;
+
+  /* No next leader slot known: after, no lead */
+  t_local_from( 1UL, "A", FD_TXN_M_TPU_SOURCE_BUNDLE );
+  FD_TEST( LH( BLOCK_ENGINE_AFTER )==1UL && t_local_held()==1UL && !t_lead_cnt() );
+
+  /* 21 slots ahead: after, its lead at the cap */
+  t_next_leader( 79UL, 100UL );
+  t_local_from( 2UL, "A", FD_TXN_M_TPU_SOURCE_BUNDLE );
+  FD_TEST( LH( BLOCK_ENGINE_AFTER )==2UL && t_lead_cnt()==1UL );
+  ulong lead = t_lead_last();
+  FD_TEST( lead<=(ulong)cap && lead>(ulong)( cap-slot ) );
+
+  /* 20 slots ahead: before, opening in 19 slots.  A UDP one has no
+     lead. */
+  t_next_leader( 80UL, 100UL );
+  ulong in_bucket = t_lead_in( (ulong)( 19L*slot )-1UL );
+  t_local_from( 3UL, "A", FD_TXN_M_TPU_SOURCE_BUNDLE );
+  FD_TEST( LH( BLOCK_ENGINE_BEFORE )==1UL && t_lead_cnt()==2UL );
+  lead = t_lead_last();
+  FD_TEST( lead<=(ulong)( 19L*slot ) && lead>(ulong)( 18L*slot ) && t_lead_in( lead )==in_bucket+1UL );
+  t_local_from( 4UL, "A", FD_TXN_M_TPU_SOURCE_UDP );
+  FD_TEST( LH( UDP_BEFORE )==1UL && t_lead_cnt()==2UL );
+
+  /* The slot before: before, opening now */
+  t_next_leader( 99UL, 100UL );
+  t_local_from( 5UL, "A", FD_TXN_M_TPU_SOURCE_QUIC );
+  FD_TEST( LH( QUIC_BEFORE )==1UL && t_lead_cnt()==3UL && t_lead_last()<(ulong)slot && fd_histf_cnt( tctx->yucacl_local_lead, 0UL )==1UL );
+
+  /* In the window: while pack packs a slot, and between its slots,
+     replay's message naming the slot ended or the next one; no lead */
+  t_become_leader( 100UL );
+  t_local_from( 6UL, "A", FD_TXN_M_TPU_SOURCE_QUIC );
+  FD_TEST( LH( QUIC_IN_WINDOW )==1UL );
+  tctx->slot_end_ns = pack_tile_yucacl_now_ns( tctx )-1L;
+  t_credit();
+  FD_TEST( tctx->leader_slot==ULONG_MAX && tctx->yucacl_last_finished_slot==100UL );
+  t_local_from( 7UL, "A", FD_TXN_M_TPU_SOURCE_BUNDLE );
+  t_next_leader( 100UL, 101UL );
+  t_local_from( 8UL, "A", FD_TXN_M_TPU_SOURCE_GOSSIP );
+  FD_TEST( LH( BLOCK_ENGINE_IN_WINDOW )==1UL && LH( GOSSIP_IN_WINDOW )==1UL && t_lead_cnt()==3UL );
+
+  /* The window's last slot ended: after, though replay still names it,
+     until it names the next window */
+  t_become_leader( 103UL );
+  tctx->slot_end_ns = pack_tile_yucacl_now_ns( tctx )-1L;
+  t_credit();
+  t_next_leader( 102UL, 103UL );
+  t_local_from( 9UL, "A", FD_TXN_M_TPU_SOURCE_QUIC );
+  FD_TEST( LH( QUIC_AFTER )==1UL && t_lead_cnt()==3UL ); /* a slot pack opened has no lead */
+  t_next_leader( 103UL, 200UL );
+  t_local_from( 10UL, "A", FD_TXN_M_TPU_SOURCE_QUIC );
+  FD_TEST( LH( QUIC_AFTER )==2UL && t_lead_cnt()==4UL );
+  lead = t_lead_last();
+  FD_TEST( lead<=(ulong)cap && lead>(ulong)( cap-slot ) );
+  t_next_leader( 103UL, ULONG_MAX );
+  t_local_from( 11UL, "A", FD_TXN_M_TPU_SOURCE_QUIC );
+  FD_TEST( LH( QUIC_AFTER )==3UL && t_lead_cnt()==4UL );
+  t_next_leader( 180UL, 200UL );
+  t_local_from( 12UL, "A", FD_TXN_M_TPU_SOURCE_QUIC );
+  FD_TEST( LH( QUIC_BEFORE )==2UL && t_lead_cnt()==5UL );
+
+  /* Stock pack counts nothing */
+  t_status = 0UL;
+  t_credit();
+  FD_TEST( !tctx->yucacl_override );
+  t_local_from( 13UL, "A", FD_TXN_M_TPU_SOURCE_QUIC );
+  FD_TEST( t_local_held()==12UL && t_lead_cnt()==5UL );
+#undef LH
+}
+
 /* Local traffic while the builder builds the block: local
    transactions, votes among them, are counted by source and kept in
    pack unscheduled; the Block Engine bundle pending when the
@@ -1583,7 +1704,7 @@ test_tile_local_traffic( void ) {
   t_local( 900UL, "L" );
   t_be_bundle( 77UL, 901UL, "M" );
   FD_TEST( fd_pack_avail_txn_cnt( tctx->pack )==2UL );
-  FD_TEST( !t_local_dropped() );
+  FD_TEST( !t_local_held() );
 
   /* The takeover deletes the pending Block Engine bundle */
   t_own( 1 );
@@ -1591,9 +1712,9 @@ test_tile_local_traffic( void ) {
   t_local( 902UL, "N" );
   t_vote( 0UL );
   FD_TEST( fd_pack_avail_txn_cnt( tctx->pack )==3UL ); /* 900, 902 and the vote */
-  FD_TEST( t_local_dropped()==2UL ); /* 902 and the vote, each counted by its source */
-  FD_TEST( t_local_drop( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_QUIC_IDX   )==1UL );
-  FD_TEST( t_local_drop( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_GOSSIP_IDX )==1UL );
+  FD_TEST( t_local_held()==2UL ); /* 902 and the vote, each counted by its source */
+  FD_TEST( t_local_src( FD_TXN_M_TPU_SOURCE_QUIC   )==1UL );
+  FD_TEST( t_local_src( FD_TXN_M_TPU_SOURCE_GOSSIP )==1UL );
   /* A Block Engine packet (no bundle id), a UDP one, this validator's
      own send, and a source pack does not know */
   t_local_from( 904UL, "N", FD_TXN_M_TPU_SOURCE_BUNDLE );
@@ -1602,11 +1723,11 @@ test_tile_local_traffic( void ) {
   t_local_from( 907UL, "N", FD_TXN_M_TPU_SOURCE_TXSEND );
   t_local_from( 908UL, "N", 200UL                      );
   FD_TEST( fd_pack_avail_txn_cnt( tctx->pack )==8UL );
-  FD_TEST( t_local_drop( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_BLOCK_ENGINE_IDX )==2UL );
-  FD_TEST( t_local_drop( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_UDP_IDX          )==1UL );
-  FD_TEST( t_local_drop( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_OWN_SEND_IDX     )==1UL );
-  FD_TEST( t_local_drop( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_OTHER_IDX        )==1UL );
-  FD_TEST( t_local_dropped()==7UL );
+  FD_TEST( t_local_src( FD_TXN_M_TPU_SOURCE_BUNDLE )==2UL );
+  FD_TEST( t_local_src( FD_TXN_M_TPU_SOURCE_UDP    )==1UL );
+  FD_TEST( t_local_src( FD_TXN_M_TPU_SOURCE_TXSEND )==1UL );
+  FD_TEST( t_local_src( 0UL                        )==1UL );
+  FD_TEST( t_local_held()==7UL );
 
   /* Leader in client mode: not what was pending before */
   t_become_leader( 10UL );
@@ -1783,7 +1904,7 @@ test_tile_reclaim( void ) {
   tile_new();
   t_own( 1 );
   t_local( 900UL, "L" );
-  FD_TEST( t_local_dropped()==1UL && fd_pack_avail_txn_cnt( tctx->pack )==1UL );
+  FD_TEST( t_local_held()==1UL && fd_pack_avail_txn_cnt( tctx->pack )==1UL );
   t_become_leader( 10UL );
   t_credit();
   FD_TEST( tctx->yucacl_override && tctx->yucacl_last_leader_state.slot==10UL && tctx->yucacl_last_leader_state.owned );
@@ -1923,7 +2044,7 @@ test_tile_local_pool_full( void ) {
   tile_new();
   t_own( 1 );
   for( ulong k=0UL; k<DEPTH; k++ ) t_local( 5000UL+k, p_acct[ k%8UL ] );
-  FD_TEST( fd_pack_avail_txn_cnt( tctx->pack )==DEPTH && t_local_dropped()==DEPTH );
+  FD_TEST( fd_pack_avail_txn_cnt( tctx->pack )==DEPTH && t_local_held()==DEPTH );
   t_become_leader( 10UL );
   static char const * w2[2] = { "A", "B" };
   t_batch( 1U, 1, 10UL, 2, 1, 10UL, w2 );
@@ -2062,7 +2183,7 @@ test_tile_handback( void ) {
   ulong seen = 0UL, local = 0UL;
   for( ulong i=0UL; i<2UL; i++ ) while( (mb = t_microblock( i, &cnt )) ) { seen += mb->yucacl.seq_id==5U && mb->txnp->source_tpu==FD_TXN_M_TPU_SOURCE_YUCA; local += sig_id( mb )==901UL; }
   FD_TEST( !seen && local==1UL && !tctx->yucacl_override );
-  FD_TEST( !t_local_dropped() );
+  FD_TEST( !t_local_held() );
   FD_TEST( tctx->yucacl_takeover_deferred==1UL );
   pack_tile_yucacl_publish_leader_state( tctx, tstem, LONG_MAX/2L ); /* the slot's state says it is pack's */
   FD_TEST( tctx->yucacl_last_leader_state.slot==10UL && !tctx->yucacl_last_leader_state.owned && tctx->yucacl_last_leader_state.ownership_gen==3 );
@@ -2676,7 +2797,7 @@ t_slot( void ) {
 
 static void
 test_tile_slot_counts( void ) {
-#define LD( v ) FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_##v##_IDX
+#define LD( v ) FD_TXN_M_TPU_SOURCE_##v
 #define BS( v ) FD_METRICS_ENUM_YUCACL_BATCH_STAGE_V_##v##_IDX
   tile_new();
   t_own( 1 );
@@ -2687,7 +2808,7 @@ test_tile_slot_counts( void ) {
   t_rx_ns = pack_tile_yucacl_now_ns( tctx )-1000000L;
   t_batch( 1U, 1, 10UL, 1, 1, 10UL, w_a ); /* for slot 10, before it opens */
   t_rx_ns = 0L;
-  FD_TEST( t_local_dropped()==2UL && !t_slot() );
+  FD_TEST( t_local_held()==2UL && !t_slot() );
 
   t_become_leader( 10UL );
   t_local_sig( 3UL, 3,   FD_TXN_M_TPU_SOURCE_QUIC   );
@@ -2705,8 +2826,8 @@ test_tile_slot_counts( void ) {
   t_credit(); /* published at the credit after the one that ended the slot */
   fd_yucacl_slot_t const * slot = t_slot();
   FD_TEST( slot && slot->slot==10UL && slot->owned==1 && !t_slot() );
-  FD_TEST( slot->local_dropped[ LD( QUIC ) ]==2UL && slot->local_dropped[ LD( UDP ) ]==1UL && slot->local_dropped[ LD( BLOCK_ENGINE ) ]==1UL &&
-           slot->local_dropped[ LD( OTHER ) ]==1UL && !slot->local_dropped[ LD( GOSSIP ) ] && !slot->local_dropped[ LD( OWN_SEND ) ] );
+  FD_TEST( slot->local_held[ LD( QUIC ) ]==2UL && slot->local_held[ LD( UDP ) ]==1UL && slot->local_held[ LD( BUNDLE ) ]==1UL &&
+           slot->local_held[ 0 ]==1UL && !slot->local_held[ LD( GOSSIP ) ] && !slot->local_held[ LD( TXSEND ) ] );
   FD_TEST( slot->sig_sampled==3UL && slot->sig[ 0 ][ 0 ]==3 && slot->sig[ 1 ][ 0 ]==0 && slot->sig[ 2 ][ 0 ]==2 );
   fd_txn_p_t txnp[1];
   make_txn( txnp, 5UL, 10000U, 5.0, "N", "" );
@@ -2733,7 +2854,7 @@ test_tile_slot_counts( void ) {
   t_credit(); t_credit();
   slot = t_slot();
   FD_TEST( slot && slot->slot==11UL && slot->owned==1 );
-  FD_TEST( slot->local_dropped[ LD( OWN_SEND ) ]==FD_YUCACL_SLOT_SIG_MAX+8UL && !slot->local_dropped[ LD( QUIC ) ] && !slot->local_dropped[ LD( UDP ) ] );
+  FD_TEST( slot->local_held[ LD( TXSEND ) ]==FD_YUCACL_SLOT_SIG_MAX+8UL && !slot->local_held[ LD( QUIC ) ] && !slot->local_held[ LD( UDP ) ] );
   FD_TEST( slot->sig_sampled==FD_YUCACL_SLOT_SIG_MAX+8UL );
   for( ulong i=0UL; i<FD_YUCACL_SLOT_SIG_MAX; i++ ) {
     ulong id; fd_memcpy( &id, slot->sig[ i ], 8UL );
@@ -2751,7 +2872,7 @@ test_tile_slot_counts( void ) {
   t_credit();
   slot = t_slot();
   FD_TEST( slot && slot->slot==12UL && !slot->first_schedule_delay_ns && !slot->sig_sampled && !slot->batch[ BS( RECEIVED ) ] );
-  for( ulong i=0UL; i<6UL; i++ ) FD_TEST( !slot->local_dropped[ i ] && !slot->wait_ns[ i ] );
+  for( ulong i=0UL; i<6UL; i++ ) FD_TEST( !slot->local_held[ i ] && !slot->wait_ns[ i ] );
 
   /* A slot pack packs with the block its own says so */
   tile_new();
@@ -2762,6 +2883,79 @@ test_tile_slot_counts( void ) {
   FD_TEST( slot && slot->slot==20UL && !slot->owned );
 #undef LD
 #undef BS
+}
+
+/* t_sig_is checks sig is that of t_local_sig( id, sig0, ... ) */
+
+static int
+t_sig_is( uchar const * sig,
+          ulong         id,
+          uchar         sig0 ) {
+  fd_txn_p_t txnp[1];
+  make_txn( txnp, id, 10000U, 5.0, "N", "" );
+  txnp->payload[ 1 ] = sig0;
+  return fd_memeq( sig, txnp->payload+1UL, 64UL );
+}
+
+/* The Block Engine packets held outside the window with the forward
+   window closed (the next leader slot unknown or over
+   FD_YUCACL_FWD_LEAD_SLOTS ahead) are sampled into the frag of the
+   next owned slot, then counted again from none.  Neither those
+   forwarded before the window, nor those in it, nor another source's,
+   and the slot's own sample is unchanged. */
+
+static void
+test_tile_held_outside( void ) {
+  tile_new();
+  t_own( 1 );
+  t_local_sig( 1UL, 0, FD_TXN_M_TPU_SOURCE_BUNDLE ); /* no next leader slot known */
+  t_local_sig( 2UL, 9, FD_TXN_M_TPU_SOURCE_BUNDLE ); /* not sampled */
+  t_local_sig( 3UL, 0, FD_TXN_M_TPU_SOURCE_QUIC   );
+  t_next_leader( 9UL, 30UL );
+  t_local_sig( 4UL, 3, FD_TXN_M_TPU_SOURCE_BUNDLE ); /* 21 ahead */
+  t_next_leader( 10UL, 30UL );
+  t_local_sig( 5UL, 0, FD_TXN_M_TPU_SOURCE_BUNDLE ); /* 20 ahead: forwarded */
+  FD_TEST( tctx->yucacl_held_outside_sampled==2UL );
+
+  t_become_leader( 30UL );
+  t_local_sig( 6UL, 2, FD_TXN_M_TPU_SOURCE_BUNDLE );
+  tctx->slot_end_ns = pack_tile_yucacl_now_ns( tctx )-1L;
+  t_credit(); t_credit();
+  fd_yucacl_slot_t const * slot = t_slot();
+  FD_TEST( slot && slot->slot==30UL && slot->owned==1 );
+  FD_TEST( slot->held_outside_sampled==2UL && t_sig_is( slot->held_outside_sig[ 0 ], 1UL, 0 ) && t_sig_is( slot->held_outside_sig[ 1 ], 4UL, 3 ) );
+  FD_TEST( slot->sig_sampled==1UL && t_sig_is( slot->sig[ 0 ], 6UL, 2 ) );
+  FD_TEST( !tctx->yucacl_held_outside_sampled );
+
+  /* Between the window's slots, in it: none; the next slot carries none */
+  t_local_sig( 7UL, 0, FD_TXN_M_TPU_SOURCE_BUNDLE );
+  t_become_leader( 31UL );
+  tctx->slot_end_ns = pack_tile_yucacl_now_ns( tctx )-1L;
+  t_credit(); t_credit();
+  slot = t_slot();
+  FD_TEST( slot && slot->slot==31UL && !slot->held_outside_sampled && !slot->sig_sampled );
+
+  /* After the window: of more than the frag lists, the first listed,
+     all counted; a slot pack packs with the block its own does not take
+     them */
+  for( ulong id=100UL; id<100UL+FD_YUCACL_SLOT_SIG_MAX+8UL; id++ ) t_local_sig( id, 1, FD_TXN_M_TPU_SOURCE_BUNDLE );
+  t_status = 0UL;
+  t_credit();
+  FD_TEST( !tctx->yucacl_override );
+  t_become_leader( 40UL );
+  tctx->slot_end_ns = pack_tile_yucacl_now_ns( tctx )-1L;
+  t_credit(); t_credit();
+  slot = t_slot();
+  FD_TEST( slot && slot->slot==40UL && !slot->owned && !slot->held_outside_sampled );
+  t_status = FD_YUCACL_STATUS_OVERRIDE_ACTIVE;
+  t_credit();
+  FD_TEST( tctx->yucacl_override );
+  t_become_leader( 41UL );
+  tctx->slot_end_ns = pack_tile_yucacl_now_ns( tctx )-1L;
+  t_credit(); t_credit();
+  slot = t_slot();
+  FD_TEST( slot && slot->slot==41UL && slot->owned==1 && slot->held_outside_sampled==FD_YUCACL_SLOT_SIG_MAX+8UL && !slot->sig_sampled );
+  for( ulong i=0UL; i<FD_YUCACL_SLOT_SIG_MAX; i++ ) FD_TEST( t_sig_is( slot->held_outside_sig[ i ], 100UL+i, 1 ) );
 }
 
 /* The first schedule's delay in the slots 2 to 4 of a leader window,
@@ -4148,6 +4342,7 @@ main( int     argc,
   test_keep_rebase();
 
   test_tile_local_traffic();
+  test_tile_local_phase();
   test_tile_client_mode();
   test_tile_reclaim();
   test_tile_no_reclaim();
@@ -4160,6 +4355,7 @@ main( int     argc,
   test_tile_overtake();
   test_tile_wait_split();
   test_tile_slot_counts();
+  test_tile_held_outside();
   test_tile_window_timing();
   test_tile_crank_client();
   test_tile_slot_end_keeps_later();

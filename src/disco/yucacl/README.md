@@ -129,9 +129,10 @@ The builder's side lets this validator's IP in on its YucaApi port. The other po
 While a builder is active, gossip advertises the builder's TPU and TPU forwards as this validator's, so the cluster
 sends this validator's transactions to the builder, and pack keeps out of the builder's block what still arrives
 here that is neither a bundle member nor the builder's: on this validator's own TPU, over gossip, from the Block
-Engine outside a bundle, or sent by this validator itself (`pack_yucacl_local_dropped`, by source). Pack holds them
-for a slot it packs itself, and a builder that takes them gets a copy of each (The leader's own transactions,
+Engine outside a bundle, or sent by this validator itself (`pack_yucacl_local_held`, by source and when). Pack holds
+them for a slot it packs itself, and a builder that takes them gets a copy of each (The leader's own transactions,
 below).
+
 
 ### Check that it works
 
@@ -285,7 +286,7 @@ A new connection starts with none until its first heartbeat.
 ### The leader's own transactions
 
 While a builder owns the block, pack schedules no transaction that is neither a bundle member nor the builder's.
-It keeps them, counted in `pack_yucacl_local_dropped` (between the windows too), as stock pack would: they run in
+It keeps them, counted in `pack_yucacl_local_held` (between the windows too), as stock pack would: they run in
 a slot pack packs itself (after a hand-back, a slot taken back, or with no active builder), and one the builder
 lands leaves pack as it executes. They never cost the builder's batches their place: a batch makes room by evicting
 them, they never evict a batch, and pack's bundle limit counts bundles only.
@@ -294,13 +295,15 @@ signature verification and deduplication, and sends the active builder a copy of
 `ForwardedTransactions` message and at most 16 KiB, each with its source (`TxnSource`) and its age since this
 validator received it, on the ForwardBundles streams, after the bundles.
 
-The window opens a slot before the leader window: replay's message naming this validator's next leader slot as
-the next one but one, while the active builder holds the block, opens it for 800 ms (two slots), as Agave's banking
-stage starts holding transactions for its leader slots then. It also opens as pack opens a leader slot the builder
-owns (its first `LeaderState`), and ends with the last slot of that leader window, or 400 ms after the end of a slot
-whose next one never opens. A slot pack opens with the block its own, or takes back, ends it at once. Outside it
-nothing is read: no block of this leader can take a copy then. At its end the copies still waiting are dropped,
-counted as `window_ended`.
+The window opens 20 slots before the leader window, where a stock Agave leader starts holding transactions for its
+leader slots: replay's message naming this validator's next leader slot at most 20 slots ahead, while the active
+builder holds the block, opens it until that slot's first `LeaderState`, at most 400 ms for each slot to it and one
+more, and each such message keeps it open. It also opens as pack opens a leader slot the builder owns (its first
+`LeaderState`), and ends with the last slot of that leader window, or 400 ms after the end of a slot whose next one
+never opens. A slot pack opens with the block its own, or takes back, ends it at once. Outside it nothing is read:
+no block of this leader can take a copy then. At its end the copies still waiting are dropped, counted as
+`window_ended`.
+
 
 The copy is best effort and never slows the validator: dedup does not wait for the yucacl tile, up to 16384
 transactions wait while no stream takes a message (any 16384 of up to 1232 bytes, at least 4928 of 4096 bytes),
@@ -316,7 +319,12 @@ what the leader counted in the slot: the transactions pack kept out of the block
 and packets received, the bundles and transactions forwarded or not, the batches by stage reached, where their time
 went, and the leader's time to the first batch scheduled. It also lists up to 32 signatures of the transactions pack
 kept out of the slot, a 1 in 64 sample: those whose first signature's first byte is below 4, the same ones at every
-validator. `yucacl_slot_report` counts the slots by what became of their report.
+validator. Of the Block Engine packets outside a bundle that pack kept between leader windows while the forward
+window was closed (outside the leader window, with the next leader slot unknown or more than 20 slots ahead: the
+`block_engine_after` of `pack_yucacl_local_held`), none of which reached the builder, the report of the next leader
+window's first slot gives the same sample, counted in `held_outside_sampled` and up to 32 listed in
+`held_outside_sigs`. A slot pack packs with the block its own does not take them, and they are not sent if the slot
+that takes them gets no report. `yucacl_slot_report` counts the slots by what became of their report.
 
 The local transactions kept and the tile's own counts are those of the slot, from pack opening it to its end. The
 batches' counts and times are those since the leader slot before, as a slot's batches arrive before it opens. The
@@ -542,7 +550,7 @@ All `telemetry="false"`. `yucacl_*` are the yucacl tile's, `pack_*` pack's, `mot
 | `yucacl_bundle_sent` | counter | stream0, stream1, stream2, stream3 | Jito bundles written to the active builder, by the ForwardBundles stream that carried them |
 | `yucacl_bundle_stream_full` | counter | stream0, stream1, stream2, stream3 | Bundles a ForwardBundles stream of the active builder could not take because its own HTTP/2 send window was too small (the builder is not reading it); counted once per bundle and stream, the bundle tries the next stream |
 | `yucacl_bundle_dropped` | counter | no_session, queue_full, malformed | Jito bundles from the bundle tile not forwarded, by why |
-| `yucacl_local_txn` | counter | forwarded, no_session, no_capability, queue_full, oversize, vote, window_ended | Transactions of this validator's own (neither a bundle member nor the builder's) that dedup passed in a leader window of the active builder, by what became of the copy for the builder; pack keeps each of them unscheduled (`pack_yucacl_local_dropped`, which also counts those outside the window). `no_capability` is counted before the transaction is read, simple votes included |
+| `yucacl_local_txn` | counter | forwarded, no_session, no_capability, queue_full, oversize, vote, window_ended | Transactions of this validator's own (neither a bundle member nor the builder's) that dedup passed in a leader window of the active builder, by what became of the copy for the builder; pack keeps each of them unscheduled (`pack_yucacl_local_held`, which also counts those outside the window). `no_capability` is counted before the transaction is read, simple votes included |
 | `yucacl_txn_send_blocked` | counter | stream_window, conn_window, busy | Attempts to write a ForwardedTransactions message that a send window or the connection held back: `stream_window` the stream's own HTTP/2 window (per stream tried), `conn_window` the connection's, less the 32 KiB kept for the session's other messages, `busy` another message still being written |
 | `yucacl_slot_report` | counter | sent, not_owned, no_session, no_capability, queue_full | Leader slots pack closed, by what became of their ClientSlotReport |
 | `yucacl_bundle_stream_active` | gauge | stream0, stream1, stream2, stream3 | 1 while the active session's ForwardBundles stream is open, else 0 (all 0 with no session active) |
@@ -586,7 +594,8 @@ All `telemetry="false"`. `yucacl_*` are the yucacl tile's, `pack_*` pack's, `mot
 | `pack_yucacl_batch_dropped` | counter | outside_slot, insert_refused, duplicate, no_room, preprocess_failed, abandoned, evicted_by_pack, unscheduled, handback, already_processed, retired, does_not_fit | The Yuca builder's batches dropped, by why |
 | `pack_yucacl_pending_batches` | gauge |  | The Yuca builder's batches pending in pack |
 | `pack_yucacl_result_dropped` | counter |  | Batch results pack dropped because its queue to the yucacl tile was full |
-| `pack_yucacl_local_dropped` | counter | other, quic, udp, gossip, block_engine, own_send | Transactions that are neither a bundle member nor the Yuca builder's, kept out of the block because the builder builds it, by where they came from: pack holds them unscheduled, for a slot it packs itself |
+| `pack_yucacl_local_held` | counter | `<source>_before`, `<source>_in_window`, `<source>_after`, for each source other, quic, udp, gossip, block_engine, own_send | Transactions that are neither a bundle member nor the Yuca builder's, kept out of the block because the builder builds it, by where they came from and when: `before` up to 20 slots before this validator's next leader window, `in_window` in it, `after` past it, more than 20 slots before the next or with none known (by replay's slot and next leader slot). Pack holds them unscheduled, for a slot it packs itself |
+| `pack_yucacl_local_lead_nanos` | histogram |  | For each QUIC transaction and Block Engine packet of `pack_yucacl_local_held` outside the leader window, the time from its arrival to the next leader window's first slot, from replay's next leader slot in 200 ms slots, at most 20 slots; none while no next leader slot is known |
 | `pack_yucacl_block_engine_bundle` | counter | kept, scheduled_after_handback, deleted_at_takeover, evicted_for_batch | Block Engine bundles around the Yuca builder's ownership of the block, by what became of them |
 | `pack_yucacl_crank_builder` | counter | block_engine, block_engine_stale, unavailable | Tip crank checks run for the Yuca builder's batches, by the block builder named |
 | `pack_yucacl_reclaim` | counter | no_batch, window | Leader slots pack packed itself while the Yuca builder held the block, no batch for the window having come 40 ms into its slot: `no_batch` the slot taken back, `window` a later slot of its leader window |

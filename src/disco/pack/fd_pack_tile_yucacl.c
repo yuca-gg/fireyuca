@@ -613,24 +613,33 @@ pack_tile_yucacl_sync_gen( fd_pack_ctx_t * ctx ) {
 }
 
 /* pack_tile_yucacl_slot_open starts the leader slot's fd_yucacl_slot_t
-   as the slot opens: the local transactions dropped and their sampled
-   signatures count from here (those dropped while another validator
-   led are no slot's).  pack_tile_yucacl_slot_close fills the rest as
+   as the slot opens: the local transactions held and their sampled
+   signatures count from here (those held while another validator led
+   are no slot's).  pack_tile_yucacl_slot_close fills the rest as
    the slot ends: the batches' counts since the last slot closed (a
    slot's batches come from before it opens).  It is published at the
    next credit (pack_tile_yucacl_slot_publish); one still waiting then
    (a slot that opened and ended with no credit between) keeps its
    slot, and its counts go with the next. */
 
-FD_STATIC_ASSERT( sizeof(((fd_yucacl_slot_t *)0)->local_dropped)==sizeof(((fd_pack_ctx_t *)0)->yucacl_local_dropped), yucacl_slot_local_dropped );
+FD_STATIC_ASSERT( sizeof(((fd_yucacl_slot_t *)0)->local_held)==6UL*sizeof(ulong), yucacl_slot_local_held );
 FD_STATIC_ASSERT( sizeof(((fd_yucacl_slot_t *)0)->batch        )==sizeof(((fd_pack_ctx_t *)0)->yucacl_batch        ), yucacl_slot_batch         );
 FD_STATIC_ASSERT( sizeof(((fd_yucacl_slot_t *)0)->wait_ns      )==sizeof(((fd_pack_ctx_t *)0)->yucacl_wait_ns      ), yucacl_slot_wait_ns       );
 FD_STATIC_ASSERT( sizeof(((fd_yucacl_slot_t *)0)->head_conflict)==sizeof(((fd_pack_ctx_t *)0)->yucacl_head_conflict), yucacl_slot_head_conflict );
 
+/* pack_tile_yucacl_local_held_by_source sums YucaclLocalHeld over
+   when the transactions came, by source */
+
+static inline void
+pack_tile_yucacl_local_held_by_source( fd_pack_ctx_t const * ctx,
+                                       ulong                 out[ 6 ] ) {
+  for( ulong i=0UL; i<6UL; i++ ) out[ i ] = ctx->yucacl_local_held[ 3UL*i ] + ctx->yucacl_local_held[ 3UL*i+1UL ] + ctx->yucacl_local_held[ 3UL*i+2UL ];
+}
+
 static inline void
 pack_tile_yucacl_slot_open( fd_pack_ctx_t * ctx ) {
   if( FD_UNLIKELY( !ctx->yucacl_slot_out.mem ) ) return;
-  fd_memcpy( ctx->yucacl_slot_base->local_dropped, ctx->yucacl_local_dropped, sizeof(ctx->yucacl_slot_base->local_dropped) );
+  pack_tile_yucacl_local_held_by_source( ctx, ctx->yucacl_slot_base->local_held );
   if( FD_LIKELY( !ctx->yucacl_slot_due ) ) ctx->yucacl_slot->sig_sampled = 0UL;
 }
 
@@ -645,13 +654,21 @@ pack_tile_yucacl_slot_close( fd_pack_ctx_t * ctx ) {
       base->dst[ i ] = (cum)[ i ];                               \
     }                                                            \
   } while(0)
-  DELTA( local_dropped, ctx->yucacl_local_dropped );
+  ulong local_held[ 6 ];
+  pack_tile_yucacl_local_held_by_source( ctx, local_held );
+  DELTA( local_held,    local_held                );
   DELTA( batch,         ctx->yucacl_batch         );
   DELTA( wait_ns,       ctx->yucacl_wait_ns       );
   DELTA( head_conflict, ctx->yucacl_head_conflict );
 # undef DELTA
   slot->slot                    = ctx->leader_slot;
   slot->owned                   = (uchar)!!ctx->yucacl_override;
+  slot->held_outside_sampled    = 0UL;
+  if( FD_LIKELY( ctx->yucacl_override ) ) {
+    slot->held_outside_sampled = ctx->yucacl_held_outside_sampled;
+    fd_memcpy( slot->held_outside_sig, ctx->yucacl_held_outside_sig, 64UL*fd_ulong_min( ctx->yucacl_held_outside_sampled, FD_YUCACL_SLOT_SIG_MAX ) );
+    ctx->yucacl_held_outside_sampled = 0UL;
+  }
   slot->first_schedule_delay_ns = ctx->yucacl_first_schedule_ns ? fd_long_max( ctx->yucacl_first_schedule_ns-ctx->yucacl_became_leader_ns, 0L ) : 0L;
   ctx->yucacl_slot_due          = 1;
 }
@@ -1111,37 +1128,111 @@ pack_tile_yucacl_schedule_done( fd_pack_ctx_t * ctx,
 
 /* pack_tile_yucacl_count_local_txn: in client mode a transaction that
    is neither a bundle member nor the builder's goes into pack as stock
-   does, and is counted by its source_tpu (a FD_TXN_M_TPU_SOURCE_*):
-   client mode schedules only the builder's batches (YUCA_ONLY drops
-   SCHEDULE_TXN), so it waits for a slot pack packs itself, a hand-back
-   or a slot taken back (pack_tile_yucacl_reclaim).  Gossip advertises
-   the builder's TPU, which takes that traffic, and the yucacl tile
-   forwards a copy of what still comes here to a builder that takes it
-   (fd_yucacl_txn.c).  One the builder lands is deleted from pack when
-   motor reports it.  It cannot cost a batch its place: a batch's
-   insert evicts stock transactions to make room (delete_worst never
-   prefers a bundle to one), a stock insert never evicts a bundle, the
-   bundle cap counts bundles only, and pack's signature map takes the
-   same signature twice.  The labels of YucaclLocalDrop are in the
-   order of the sources, so the source is the index. */
+   does, and is counted by its source_tpu (a FD_TXN_M_TPU_SOURCE_*) and
+   when it came (pack_tile_yucacl_local_phase): client mode schedules
+   only the builder's batches (YUCA_ONLY drops SCHEDULE_TXN), so it
+   waits for a slot pack packs itself, a hand-back or a slot taken back
+   (pack_tile_yucacl_reclaim).  Gossip advertises the builder's TPU,
+   which takes that traffic, and the yucacl tile forwards a copy of what
+   still comes here to a builder that takes it (fd_yucacl_txn.c).  One
+   the builder lands is deleted from pack when motor reports it.  It
+   cannot cost a batch its place: a batch's insert evicts stock
+   transactions to make room (delete_worst never prefers a bundle to
+   one), a stock insert never evicts a bundle, the bundle cap counts
+   bundles only, and pack's signature map takes the same signature
+   twice.  The labels of YucaclLocalHeld are by source, then phase: a
+   transaction's is 3*source+phase. */
 
-FD_STATIC_ASSERT( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_QUIC_IDX        ==FD_TXN_M_TPU_SOURCE_QUIC,   yucacl_local_drop );
-FD_STATIC_ASSERT( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_UDP_IDX         ==FD_TXN_M_TPU_SOURCE_UDP,    yucacl_local_drop );
-FD_STATIC_ASSERT( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_GOSSIP_IDX      ==FD_TXN_M_TPU_SOURCE_GOSSIP, yucacl_local_drop );
-FD_STATIC_ASSERT( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_BLOCK_ENGINE_IDX==FD_TXN_M_TPU_SOURCE_BUNDLE, yucacl_local_drop );
-FD_STATIC_ASSERT( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_OWN_SEND_IDX    ==FD_TXN_M_TPU_SOURCE_TXSEND, yucacl_local_drop );
+#define PACK_YUCACL_PHASE_BEFORE    (0UL)
+#define PACK_YUCACL_PHASE_IN_WINDOW (1UL)
+#define PACK_YUCACL_PHASE_AFTER     (2UL)
+
+#define LOCAL_HELD( v ) FD_METRICS_ENUM_YUCACL_LOCAL_HELD_V_##v##_IDX
+FD_STATIC_ASSERT( LOCAL_HELD( OTHER_BEFORE        )==PACK_YUCACL_PHASE_BEFORE,                               yucacl_local_held );
+FD_STATIC_ASSERT( LOCAL_HELD( OTHER_IN_WINDOW     )==PACK_YUCACL_PHASE_IN_WINDOW,                            yucacl_local_held );
+FD_STATIC_ASSERT( LOCAL_HELD( OTHER_AFTER         )==PACK_YUCACL_PHASE_AFTER,                                yucacl_local_held );
+FD_STATIC_ASSERT( LOCAL_HELD( QUIC_BEFORE         )==3UL*FD_TXN_M_TPU_SOURCE_QUIC,                           yucacl_local_held );
+FD_STATIC_ASSERT( LOCAL_HELD( UDP_BEFORE          )==3UL*FD_TXN_M_TPU_SOURCE_UDP,                            yucacl_local_held );
+FD_STATIC_ASSERT( LOCAL_HELD( GOSSIP_BEFORE       )==3UL*FD_TXN_M_TPU_SOURCE_GOSSIP,                         yucacl_local_held );
+FD_STATIC_ASSERT( LOCAL_HELD( BLOCK_ENGINE_BEFORE )==3UL*FD_TXN_M_TPU_SOURCE_BUNDLE,                         yucacl_local_held );
+FD_STATIC_ASSERT( LOCAL_HELD( OWN_SEND_BEFORE     )==3UL*FD_TXN_M_TPU_SOURCE_TXSEND,                         yucacl_local_held );
+FD_STATIC_ASSERT( LOCAL_HELD( OWN_SEND_AFTER      )==3UL*FD_TXN_M_TPU_SOURCE_TXSEND+PACK_YUCACL_PHASE_AFTER, yucacl_local_held );
+FD_STATIC_ASSERT( FD_METRICS_ENUM_YUCACL_LOCAL_HELD_CNT==18UL,                                                yucacl_local_held );
+#undef LOCAL_HELD
+
+/* pack_tile_yucacl_local_phase: when a local transaction came against
+   this validator's leader windows, by replay's last next leader message
+   (the slot replay reset to and the next leader slot) and the leader slots
+   pack opens.  In the window: pack packs a leader slot, or one of the
+   window ended and replay names a later slot of it.  Before: replay
+   names a next leader slot pack has not opened, at most
+   FD_YUCACL_FWD_LEAD_SLOTS past the reset slot (where the yucacl tile
+   forwards from).  After: the rest, a window with no next leader slot
+   known among them. */
+
+static inline ulong
+pack_tile_yucacl_local_phase( fd_pack_ctx_t const * ctx ) {
+  ulong next = ctx->yucacl_next_leader_slot;
+  ulong last = ctx->yucacl_last_finished_slot;
+  if( ctx->leader_slot!=ULONG_MAX ) return PACK_YUCACL_PHASE_IN_WINDOW;
+  if( next==ULONG_MAX ) return PACK_YUCACL_PHASE_AFTER;
+  if( last!=ULONG_MAX && last%FD_EPOCH_SLOTS_PER_ROTATION!=FD_EPOCH_SLOTS_PER_ROTATION-1UL &&
+      next/FD_EPOCH_SLOTS_PER_ROTATION==last/FD_EPOCH_SLOTS_PER_ROTATION ) return PACK_YUCACL_PHASE_IN_WINDOW;
+  ulong reset = ctx->yucacl_next_leader_reset_slot;
+  if( next>reset && next-reset<=FD_YUCACL_FWD_LEAD_SLOTS && ( last==ULONG_MAX || next>last ) ) return PACK_YUCACL_PHASE_BEFORE;
+  return PACK_YUCACL_PHASE_AFTER;
+}
+
+/* pack_tile_yucacl_local_lead samples, for a QUIC transaction or Block
+   Engine packet outside the window, the time to the next window's first
+   slot: replay's message came as the reset slot ended, so that slot
+   opens next-reset-1 slots of PACK_YUCACL_LEAD_SLOT_NS later, at most
+   FD_YUCACL_FWD_LEAD_SLOTS ahead. */
+
+static inline void
+pack_tile_yucacl_local_lead( fd_pack_ctx_t * ctx ) {
+  ulong next  = ctx->yucacl_next_leader_slot;
+  ulong reset = ctx->yucacl_next_leader_reset_slot;
+  ulong last  = ctx->yucacl_last_finished_slot;
+  if( FD_UNLIKELY( next==ULONG_MAX || next<=reset || ( last!=ULONG_MAX && next<=last ) ) ) return; /* none, or one pack opened */
+  long cap   = (long)FD_YUCACL_FWD_LEAD_SLOTS*PACK_YUCACL_LEAD_SLOT_NS;
+  long slots = (long)fd_ulong_min( next-reset-1UL, FD_YUCACL_FWD_LEAD_SLOTS );
+  long lead  = ctx->yucacl_next_leader_ns + slots*PACK_YUCACL_LEAD_SLOT_NS - pack_tile_yucacl_now_ns( ctx );
+  fd_histf_sample( ctx->yucacl_local_lead, (ulong)fd_long_min( fd_long_max( lead, 0L ), cap ) );
+}
 
 static inline void
 pack_tile_yucacl_count_local_txn( fd_pack_ctx_t * ctx,
                                   uchar           source_tpu,
                                   uchar const *   sig ) {
   if( FD_LIKELY( !ctx->yucacl_override ) ) return;
-  ctx->yucacl_local_dropped[ fd_ulong_if( source_tpu<FD_METRICS_ENUM_YUCACL_LOCAL_DROP_CNT, source_tpu, FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_OTHER_IDX ) ]++;
+  ulong source = fd_ulong_if( source_tpu<=FD_TXN_M_TPU_SOURCE_TXSEND, source_tpu, 0UL );
+  ulong phase  = pack_tile_yucacl_local_phase( ctx );
+  ctx->yucacl_local_held[ 3UL*source+phase ]++;
+  if( FD_UNLIKELY( phase!=PACK_YUCACL_PHASE_IN_WINDOW &&
+                   ( source==FD_TXN_M_TPU_SOURCE_QUIC || source==FD_TXN_M_TPU_SOURCE_BUNDLE ) ) ) {
+    pack_tile_yucacl_local_lead( ctx );
+  }
   if( FD_UNLIKELY( sig[ 0 ]<FD_YUCACL_SIG_SAMPLE_BELOW && !ctx->yucacl_slot_due ) ) { /* due: the slot ended, its frag is complete */
     fd_yucacl_slot_t * slot = ctx->yucacl_slot;
     if( slot->sig_sampled<FD_YUCACL_SLOT_SIG_MAX ) fd_memcpy( slot->sig[ slot->sig_sampled ], sig, 64UL );
     slot->sig_sampled++;
   }
+  if( FD_UNLIKELY( sig[ 0 ]<FD_YUCACL_SIG_SAMPLE_BELOW && phase==PACK_YUCACL_PHASE_AFTER && source==FD_TXN_M_TPU_SOURCE_BUNDLE ) ) {
+    if( ctx->yucacl_held_outside_sampled<FD_YUCACL_SLOT_SIG_MAX ) fd_memcpy( ctx->yucacl_held_outside_sig[ ctx->yucacl_held_outside_sampled ], sig, 64UL );
+    ctx->yucacl_held_outside_sampled++;
+  }
+}
+
+/* pack_tile_yucacl_next_leader takes replay's next leader message, as
+   it comes (pack reads replay_out reliably) */
+
+static inline void
+pack_tile_yucacl_next_leader( fd_pack_ctx_t *                 ctx,
+                              fd_replay_next_leader_t const * msg ) {
+  ctx->yucacl_next_leader_reset_slot = msg->slot;
+  ctx->yucacl_next_leader_slot = msg->next_leader_slot;
+  ctx->yucacl_next_leader_ns   = pack_tile_yucacl_now_ns( ctx );
 }
 
 /* pack_tile_yucacl_preprocess_failed answers a batch a member of which
@@ -1502,7 +1593,8 @@ pack_tile_yucacl_metrics_write( fd_pack_ctx_t * ctx ) {
   FD_MHIST_COPY    ( PACK, YUCACL_WINDOW_FIRST_SCHEDULE_DELAY_NANOS, ctx->yucacl_window_first_schedule_delay );
   FD_MCNT_ENUM_COPY( PACK, YUCACL_BATCH,         ctx->yucacl_batch         );
   FD_MCNT_ENUM_COPY( PACK, YUCACL_BATCH_DROPPED, ctx->yucacl_dropped       );
-  FD_MCNT_ENUM_COPY( PACK, YUCACL_LOCAL_DROPPED, ctx->yucacl_local_dropped );
+  FD_MCNT_ENUM_COPY( PACK, YUCACL_LOCAL_HELD,    ctx->yucacl_local_held    );
+  FD_MHIST_COPY    ( PACK, YUCACL_LOCAL_LEAD_NANOS, ctx->yucacl_local_lead   );
   FD_MCNT_ENUM_COPY( PACK, YUCACL_CRANK_BUILDER, ctx->yucacl_crank_builder );
   FD_MCNT_ENUM_COPY( PACK, YUCACL_BLOCK_ENGINE_BUNDLE, fd_pack_yucacl_be_bundle_metrics( ctx->pack ) );
   FD_MCNT_SET      ( PACK, YUCACL_RESULT_DROPPED, ctx->yucacl_result_dropped );
@@ -1566,6 +1658,10 @@ pack_tile_yucacl_scratch_new( fd_pack_ctx_t *        ctx,
 static void
 pack_tile_yucacl_metrics_init( fd_pack_ctx_t * ctx ) {
   ctx->yucacl_last_finished_slot = ULONG_MAX;
+  ctx->yucacl_next_leader_reset_slot = 0UL;
+  ctx->yucacl_next_leader_slot   = ULONG_MAX;
+  ctx->yucacl_next_leader_ns     = 0L;
+  ctx->yucacl_held_outside_sampled    = 0UL;
   ctx->yucacl_became_leader_ns   = 0L;
   ctx->yucacl_first_insert_ns    = 0L;
   ctx->yucacl_first_schedule_ns  = 0L;
@@ -1585,6 +1681,8 @@ pack_tile_yucacl_metrics_init( fd_pack_ctx_t * ctx ) {
   ctx->yucacl_overtake_tried          = 0;
   memset( ctx->yucacl_first_insert,   0, sizeof(ctx->yucacl_first_insert)   );
   memset( ctx->yucacl_first_schedule, 0, sizeof(ctx->yucacl_first_schedule) );
+  FD_TEST( fd_histf_join( fd_histf_new( ctx->yucacl_local_lead,           FD_MHIST_MIN( PACK, YUCACL_LOCAL_LEAD_NANOS ),
+                                                                          FD_MHIST_MAX( PACK, YUCACL_LOCAL_LEAD_NANOS ) ) ) );
   FD_TEST( fd_histf_join( fd_histf_new( ctx->yucacl_rx_to_first_outcome,  FD_MHIST_MIN( PACK, YUCACL_RX_TO_FIRST_OUTCOME_NANOS ),
                                                                           FD_MHIST_MAX( PACK, YUCACL_RX_TO_FIRST_OUTCOME_NANOS ) ) ) );
   FD_TEST( fd_histf_join( fd_histf_new( ctx->yucacl_first_schedule_delay, FD_MHIST_MIN( PACK, YUCACL_FIRST_SCHEDULE_DELAY_NANOS ),
@@ -1634,7 +1732,7 @@ pack_tile_yucacl_init( fd_pack_ctx_t *        ctx,
   memset( ctx->yucacl_fee_meta,      0, sizeof(ctx->yucacl_fee_meta)      );
   memset( ctx->yucacl_batch,         0, sizeof(ctx->yucacl_batch)         );
   memset( ctx->yucacl_dropped,       0, sizeof(ctx->yucacl_dropped)       );
-  memset( ctx->yucacl_local_dropped, 0, sizeof(ctx->yucacl_local_dropped) );
+  memset( ctx->yucacl_local_held,    0, sizeof(ctx->yucacl_local_held)    );
   memset( ctx->yucacl_crank_builder, 0, sizeof(ctx->yucacl_crank_builder) );
   pack_tile_yucacl_metrics_init( ctx );
   FD_TEST( (ctx->yucacl_out.out_idx!=ULONG_MAX)==!!ctx->yucacl_work_max );

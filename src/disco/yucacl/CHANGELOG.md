@@ -41,33 +41,41 @@ so a builder that predates this release needs no change and sees none of it. No 
 
 - `capabilities`, a bit mask, in `AuthProof` (field 5, what the client can send) and `BuilderHeartBeat` (field 3,
   what the builder takes): `0x1` `ForwardedTransactions`, `0x2` `ClientSlotReport`.
-- `ForwardedTransactions` (`ForwardBundlesMessage` member 3): the leader's own transactions, the ones pack drops
-  while the builder owns the block, read from dedup's output through the builder's leader window and sent to the
-  active builder, up to 32 and 16 KiB a message, each of 1 to 4096 bytes, with its source and its age. The window
-  opens a slot before the leader window (replay names the next leader slot as the next one but one, while the
-  builder holds the block: for 800 ms, as Agave's banking stage holds its flow then), or else with the first
-  `LeaderState` of a slot the builder owns, and ends with the last slot of that leader window, or 400 ms past the
-  end of a slot whose next one never opens; outside it nothing is read, and at its end what still waits is
-  dropped. Best effort: dedup never waits, 16384 wait at most (any 16384 of up to 1232 bytes, at least 4928 of 4096
-  bytes) and a newer one evicts the oldest, simple votes are not sent. Pack keeps each of them, unscheduled.
+- `ForwardedTransactions` (`ForwardBundlesMessage` member 3): the leader's own transactions, the ones pack keeps out
+  of the block while the builder owns it, read from dedup's output through the builder's leader window and sent to
+  the active builder, up to 32 and 16 KiB a message, each of 1 to 4096 bytes, with its source and its age. The
+  window opens 20 slots before the leader window, where a stock Agave leader starts holding its flow (replay names
+  the next leader slot at most 20 slots ahead, while the builder holds the block: until that slot's first
+  `LeaderState`, at most 400 ms for each slot to it and one more), or else with the first `LeaderState` of a slot
+  the builder owns, and ends with the last slot of that leader window, or 400 ms past the end of a slot whose next
+  one never opens; outside it nothing is read, and at its end what still waits is dropped. Best effort: dedup never
+  waits, 16384 wait at most (any 16384 of up to 1232 bytes, at least 4928 of 4096 bytes) and a newer one evicts the
+  oldest, simple votes are not sent. Pack keeps each of them, unscheduled.
 - `ClientSlotReport` (`SchedulerMessageV0` member 8): about 1 s after each leader slot a builder owned to its end,
   what the leader counted in it, and up to 32 sampled signatures of the transactions pack kept out of the block
-  (first signature byte below 4, 1 in 64). `local_dropped` keeps its name and counts those.
+  (first signature byte below 4, 1 in 64). Field 2, `local_held`, counts those by source. Fields 17
+  `held_outside_sampled` and 18 `held_outside_sigs` give the same sample of the Block Engine packets kept out
+  between leader windows while the forward window was closed, none of them sent to the builder, in the report of
+  the next leader window's first slot.
 - `AtomicTxnBatchResult` fields 6 `leader_not_ready_us` and 7 `leader_head_us`: where the batch waited at the head
   of pack's queue, on the leader or on the block.
 - `ForwardedBundle` fields 5 `be_rx_delay_us` and 6 `hold_us`: the bundle's age at this validator.
 
 ### Metrics
 
-- `pack_yucacl_local_dropped` is labelled by the transaction's source (`other`, `quic`, `udp`, `gossip`,
-  `block_engine`, `own_send`) in place of the single `transaction`: a dashboard that reads the old label needs the
-  sum over the new ones.
+- `pack_yucacl_local_dropped` is now `pack_yucacl_local_held`: it counts the transactions kept out of the builder's
+  block, no longer dropped. Its single `transaction` label is replaced by the transaction's source (`other`,
+  `quic`, `udp`, `gossip`, `block_engine`, `own_send`) and when it came against this validator's leader windows, by
+  replay's slot and next leader slot, as `<source>_<when>`: `before` (up to 20 slots before the next window),
+  `in_window`, `after` (past the window, more than 20 slots before the next, or none known). A dashboard that reads
+  the old name needs the new one and the sum over the labels.
+- New: `pack_yucacl_local_lead_nanos`, for each QUIC transaction and Block Engine packet kept outside the leader
+  window, its time to the next window's first slot (in 200 ms slots, at most 20).
 - New: `yucacl_local_txn`, the copies for the builder by what became of them, `yucacl_txn_send_blocked`, the
   messages of them a send window or the connection held back (`stream_window`, `conn_window`, `busy`), and
   `yucacl_slot_report`, the slot reports by what became of them.
 - New: `pack_yucacl_reclaim` (`no_batch`, `window`), the leader slots pack took back from a builder that sent
   nothing, and a `reclaimed` label on `yucacl_leader_state`, `yucacl_batch_rx` and `yucacl_healthy_leader_slot`.
-  `pack_yucacl_local_dropped` keeps its name and now counts the transactions kept out of the builder's block.
 - New: `pack_yucacl_overtake`, the searches for a batch to run ahead by what came of them. The labels of
   `pack_yucacl_head_conflict` keep their names and now say what the first search of each wait found: `next_runnable`
   counts the waits a batch ran ahead of.

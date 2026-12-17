@@ -64,12 +64,15 @@ fd_yucacl_txn_next_leader( fd_yucacl_tile_t * ctx,
                            ulong              reset_slot,
                            ulong              next_leader_slot,
                            long               now ) {
-  if( FD_LIKELY( next_leader_slot==ULONG_MAX || next_leader_slot<=reset_slot || next_leader_slot-reset_slot>2UL ) ) return;
+  if( FD_LIKELY( next_leader_slot==ULONG_MAX || next_leader_slot<=reset_slot || next_leader_slot-reset_slot>FD_YUCACL_FWD_LEAD_SLOTS ) ) return;
   /* The leader states follow a window under way, or one pack took back */
   if( FD_LIKELY( ctx->leader_state.slot!=ULONG_MAX && ctx->leader_state.slot/4UL>=next_leader_slot/4UL ) ) return;
   if( FD_UNLIKELY( !ctx->status || ctx->active_idx==ULONG_MAX ||
                    fd_yucacl_status_query( ctx->status )!=FD_YUCACL_STATUS_OVERRIDE_ACTIVE ) ) return;
-  ctx->txn_window_end = fd_long_max( ctx->txn_window_end, fd_long_sat_add( now, FD_YUCACL_TXN_EARLY_NS ) );
+  /* Until that slot's first leader state, or a slot past it: replay's
+     next message moves it on */
+  long early_ns = (long)( next_leader_slot-reset_slot+1UL )*FD_YUCACL_TXN_EARLY_SLOT_NS;
+  ctx->txn_window_end = fd_long_max( ctx->txn_window_end, fd_long_sat_add( now, early_ns ) );
 }
 
 void

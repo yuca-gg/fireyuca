@@ -2161,11 +2161,13 @@ test_local_txn_window( void ) {
 }
 
 /* The window opened early: replay's next leader message naming the
-   next leader slot the next one but one (the cluster in the slot before
-   it) opens it while the active builder holds the block, for
-   FD_YUCACL_TXN_EARLY_NS, until the leader window's first state; not
-   farther ahead, not without the block, not again in a window under
-   way or one pack took back */
+   next leader slot at most FD_YUCACL_FWD_LEAD_SLOTS ahead opens it
+   while the active builder holds the block, for
+   FD_YUCACL_TXN_EARLY_SLOT_NS per slot to it and one more, until the
+   leader window's first state; not farther ahead, not without the
+   block, not again in a window under way or one pack took back.  Back
+   to back windows: the next one's message opens it again past the
+   last slot of the one before, and what waits then goes. */
 
 static void
 test_local_txn_early( void ) {
@@ -2182,34 +2184,39 @@ test_local_txn_early( void ) {
   RUN_UNTIL( sess->bundle_stream[ 0 ] && sess->bundle_stream[ 1 ] );
   RUN_UNTIL( srv_pending( b0, METHOD_BUNDLES )==2UL );
   while( srv_next_bundles( b0, &fbm ) ) FD_TEST( fbm.which_msg==yuca_api_ForwardBundlesMessage_auth_proof_tag );
-  long const s = 400000000L;
+  long const s    = 400000000L;
+  long const slot = FD_YUCACL_TXN_EARLY_SLOT_NS;
   static ulong status;
   ctx->status = &status;
+  FD_TEST( FD_YUCACL_FWD_LEAD_SLOTS==20UL );
 
   /* Without the block: nothing */
   status = 0UL;
-  fd_yucacl_txn_next_leader( ctx, 998UL, 1000UL, test_now );
+  fd_yucacl_txn_next_leader( ctx, 980UL, 1000UL, test_now );
   FD_TEST( !ctx->txn_window_end );
   status = FD_YUCACL_STATUS_OVERRIDE_ACTIVE;
 
-  /* Farther ahead, or none: nothing */
-  fd_yucacl_txn_next_leader( ctx, 997UL, 1000UL, test_now );
+  /* 21 slots ahead, or none: nothing */
+  fd_yucacl_txn_next_leader( ctx, 979UL, 1000UL, test_now );
   fd_yucacl_txn_next_leader( ctx, 998UL, ULONG_MAX, test_now );
   FD_TEST( !ctx->txn_window_end );
   FD_TEST( !local_txn( 1UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
 
-  /* A slot before the window: a transaction then is forwarded */
-  fd_yucacl_txn_next_leader( ctx, 998UL, 1000UL, test_now );
-  FD_TEST( fd_yucacl_txn_deadline( ctx )==test_now+FD_YUCACL_TXN_EARLY_NS );
+  /* 20 slots ahead: a transaction then is forwarded */
+  fd_yucacl_txn_next_leader( ctx, 980UL, 1000UL, test_now );
+  FD_TEST( fd_yucacl_txn_deadline( ctx )==test_now+21L*slot );
   FD_TEST( local_txn( 2UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
   RUN_UNTIL( LOCAL( FORWARDED )==1UL );
   ulong got = 0UL;
   RUN_FOR( 64UL );
   while( next_txns( b0 ) ) got += fbm.msg.forwarded_transactions.txns_count;
   FD_TEST( got==1UL );
+
+  /* A later message never moves the end back */
+  long end = fd_yucacl_txn_deadline( ctx );
   advance( s );
-  fd_yucacl_txn_next_leader( ctx, 999UL, 1000UL, test_now ); /* the next message: the end moves */
-  FD_TEST( fd_yucacl_txn_deadline( ctx )==test_now+FD_YUCACL_TXN_EARLY_NS );
+  fd_yucacl_txn_next_leader( ctx, 999UL, 1000UL, test_now );
+  FD_TEST( fd_yucacl_txn_deadline( ctx )==end );
 
   /* The first slot's state takes over; replay's messages in the window
      change nothing */
@@ -2219,18 +2226,41 @@ test_local_txn_early( void ) {
   fd_yucacl_txn_next_leader( ctx, 999UL, 1001UL, test_now );
   FD_TEST( fd_yucacl_txn_deadline( ctx )==test_now+s+FD_YUCACL_TXN_WINDOW_GAP_NS );
 
+  /* Back to back: the window's last slot ends it at its end, and the
+     next window's message, which comes after that slot ends, opens it
+     again; a transaction that waits then is not dropped */
+  ls = (fd_yucacl_leader_state_t){ .slot = 1003UL, .slot_end_ns = test_now+s };
+  pack_state( &ls );
+  FD_TEST( fd_yucacl_txn_deadline( ctx )==test_now+s );
+  advance( s );
+  pump();
+  FD_TEST( fd_yucacl_txn_deadline( ctx )==LONG_MAX );
+  ulong window_ended = LOCAL( WINDOW_ENDED );
+  fd_yucacl_txn_next_leader( ctx, 1003UL, 1004UL, test_now );
+  FD_TEST( fd_yucacl_txn_deadline( ctx )==test_now+2L*slot );
+  FD_TEST( local_txn( 5UL, 0UL, FD_TXN_M_TPU_SOURCE_BUNDLE, test_now ) );
+  ls = (fd_yucacl_leader_state_t){ .slot = 1004UL, .slot_end_ns = test_now+s };
+  pack_state( &ls );
+  FD_TEST( fd_yucacl_txn_deadline( ctx )==test_now+s+FD_YUCACL_TXN_WINDOW_GAP_NS );
+  RUN_UNTIL( LOCAL( FORWARDED )==2UL );
+  FD_TEST( LOCAL( WINDOW_ENDED )==window_ended );
+  RUN_FOR( 64UL );
+  got = 0UL;
+  while( next_txns( b0 ) ) got += fbm.msg.forwarded_transactions.txns_count;
+  FD_TEST( got==1UL );
+
   /* No leader state comes: the window ends on its own */
   ctx->txn_window_end = 0L;
-  fd_yucacl_txn_next_leader( ctx, 1002UL, 1004UL, test_now );
+  fd_yucacl_txn_next_leader( ctx, 1010UL, 1012UL, test_now );
   FD_TEST( local_txn( 3UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
-  advance( FD_YUCACL_TXN_EARLY_NS );
+  advance( 3L*slot );
   pump();
   FD_TEST( !ctx->txn_cnt && fd_yucacl_txn_deadline( ctx )==LONG_MAX );
 
   /* A first state not owned closes it at once */
-  fd_yucacl_txn_next_leader( ctx, 1006UL, 1008UL, test_now );
+  fd_yucacl_txn_next_leader( ctx, 1014UL, 1016UL, test_now );
   FD_TEST( local_txn( 4UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
-  ls = (fd_yucacl_leader_state_t){ .slot = 1008UL, .slot_end_ns = test_now+s };
+  ls = (fd_yucacl_leader_state_t){ .slot = 1016UL, .slot_end_ns = test_now+s };
   fd_yucacl_client_leader_state( ctx, &ls, 0L );
   FD_TEST( !ctx->txn_cnt && fd_yucacl_txn_deadline( ctx )==LONG_MAX );
   close_all();
@@ -2338,7 +2368,7 @@ slot_make( ulong slot,
   test_slot.slot  = slot;
   test_slot.owned = 1;
   for( ulong i=0UL; i<6UL; i++ ) {
-    test_slot.local_dropped[ i ] = k+i;
+    test_slot.local_held   [ i ] = k+i;
     test_slot.batch        [ i ] = 10UL*k+i;
     test_slot.wait_ns      [ i ] = 1000UL*( 100UL*k+i )+999UL;
   }
@@ -2417,14 +2447,15 @@ test_slot_report( void ) {
   yuca_types_ClientSlotReport const * r;
   RUN_UNTIL( ( advance( FD_YUCACL_REPORT_RETRY_NS ), r = next_report( b0 ) ) ); /* a stream busy at the step is tried again */
   FD_TEST( r->slot==800UL && !ctx->report_cnt && fd_yucacl_report_deadline( ctx )==LONG_MAX );
-  FD_TEST( r->local_dropped_count==6 && r->batches_count==6 && r->wait_us_count==6 && r->head_conflict_count==3 && r->bundles_dropped_count==3 );
-  for( ulong i=0UL; i<6UL; i++ ) FD_TEST( r->local_dropped[ i ]==3UL+i && r->batches[ i ]==30UL+i && r->wait_us[ i ]==300UL+i );
+  FD_TEST( r->local_held_count==6 && r->batches_count==6 && r->wait_us_count==6 && r->head_conflict_count==3 && r->bundles_dropped_count==3 );
+  for( ulong i=0UL; i<6UL; i++ ) FD_TEST( r->local_held[ i ]==3UL+i && r->batches[ i ]==30UL+i && r->wait_us[ i ]==300UL+i );
   for( ulong i=0UL; i<3UL; i++ ) FD_TEST( r->head_conflict[ i ]==21UL+i && r->bundles_dropped[ i ]==1UL+i );
   FD_TEST( r->be_bundles_rx==9U && r->be_packets_rx==21U && r->bundles_forwarded==7U );
   FD_TEST( r->txns_forwarded==50U && r->txns_fwd_dropped==31U );
   FD_TEST( r->last_ingress_lead_us==-2000 && r->first_schedule_delay_us==43U && r->execle_busy_us==350UL );
   FD_TEST( r->dropped_sampled==2U && r->dropped_sigs_count==2 );
   for( ulong i=0UL; i<64UL; i++ ) FD_TEST( r->dropped_sigs[ 0 ][ i ]==3 && r->dropped_sigs[ 1 ][ i ]==4 );
+  FD_TEST( !r->held_outside_sampled && !r->held_outside_sigs_count );
 
   /* The next slot's counts are its own, not cumulative, and what was
      counted between the slots is neither's; of the sampled signatures
@@ -2440,13 +2471,18 @@ test_slot_report( void ) {
   ctx->metrics.bundle_sent[ 1 ] += 5UL;
   LOCAL( FORWARDED ) += 1UL; LOCAL( QUEUE_FULL ) += 2UL;
   advance( 400L*ms );
-  fd_yucacl_report_slot( ctx, slot_make( 801UL, 5UL, 40UL ), test_now );
+  slot_make( 801UL, 5UL, 40UL );
+  test_slot.held_outside_sampled = 41UL; /* sampled before the window: of them too the first FD_YUCACL_SLOT_SIG_MAX listed */
+  for( ulong i=0UL; i<FD_YUCACL_SLOT_SIG_MAX; i++ ) memset( test_slot.held_outside_sig[ i ], (int)( 0x80UL+i ), 64UL );
+  fd_yucacl_report_slot( ctx, &test_slot, test_now );
   advance( FD_YUCACL_REPORT_DELAY_NS );
   RUN_UNTIL( ( advance( FD_YUCACL_REPORT_RETRY_NS ), r = next_report( b0 ) ) ); /* a stream busy at the step is tried again */
-  FD_TEST( r->slot==801UL && r->local_dropped[ 5 ]==10U && r->batches[ 0 ]==50U );
+  FD_TEST( r->slot==801UL && r->local_held[ 5 ]==10U && r->batches[ 0 ]==50U );
   FD_TEST( r->be_bundles_rx==3U && !r->be_packets_rx && r->bundles_forwarded==5U && !r->bundles_dropped[ 0 ] && !r->bundles_dropped[ 2 ] );
   FD_TEST( r->txns_forwarded==1U && r->txns_fwd_dropped==2U && r->execle_busy_us==7UL && !r->last_ingress_lead_us );
   FD_TEST( r->dropped_sampled==40U && r->dropped_sigs_count==32 && r->dropped_sigs[ 31 ][ 63 ]==36 );
+  FD_TEST( r->held_outside_sampled==41U && r->held_outside_sigs_count==32 );
+  for( ulong i=0UL; i<64UL; i++ ) FD_TEST( r->held_outside_sigs[ 0 ][ i ]==0x80 && r->held_outside_sigs[ 31 ][ i ]==0x9f );
   FD_TEST( REPORT( SENT )==2UL );
 
   /* A slot no builder owned to its end gets none: pack opened it with

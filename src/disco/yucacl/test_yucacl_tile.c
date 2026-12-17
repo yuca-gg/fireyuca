@@ -683,10 +683,11 @@ main( int     argc,
   FD_TEST( x_poll( 1UL ) && ctx->slot_rx.slot==77UL && !ctx->report_cnt );
   FD_TEST( ctx->metrics.slot_report[ FD_METRICS_ENUM_YUCACL_SLOT_REPORT_V_NOT_OWNED_IDX ]==1UL );
 
-  /* replay's messages: only the next leader one is read, and the one
-     naming the next leader slot the next one but one opens the window
-     a slot early while the builder holds the block (not while it gives
-     it back); a transaction then is queued for the builder */
+  /* replay's messages: only the next leader one is read, and one
+     naming the next leader slot at most FD_YUCACL_FWD_LEAD_SLOTS ahead
+     opens the window early while the builder holds the block (not
+     while it gives it back); a transaction then is queued for the
+     builder */
   ctx->leader_state.slot = 403UL;
   FD_TEST( fd_yucacl_status_query( ctx->status )==(FD_YUCACL_STATUS_OVERRIDE_ACTIVE|FD_YUCACL_STATUS_RELEASING) );
   fd_replay_next_leader_t nl = { .slot = 402UL, .next_leader_slot = 404UL };
@@ -695,14 +696,15 @@ main( int     argc,
   x_pub( 2UL, &nl, sizeof(nl), REPLAY_SIG_NEXT_LEADER );
   FD_TEST( x_poll( 2UL ) && ctx->next_leader_reset_slot==402UL && ctx->next_leader_slot==404UL && !ctx->txn_window_end );
   fd_fseq_update( ctx->status, FD_YUCACL_STATUS_OVERRIDE_ACTIVE );
-  nl.slot = 401UL;
+  nl.slot = 404UL-FD_YUCACL_FWD_LEAD_SLOTS-1UL;
   x_pub( 2UL, &nl, sizeof(nl), REPLAY_SIG_NEXT_LEADER );
-  FD_TEST( x_poll( 2UL ) && !ctx->txn_window_end ); /* three slots ahead */
-  nl.slot = 402UL;
+  FD_TEST( x_poll( 2UL ) && !ctx->txn_window_end ); /* 21 slots ahead */
+  nl.slot = 404UL-FD_YUCACL_FWD_LEAD_SLOTS;
+  long early_ns = (long)( FD_YUCACL_FWD_LEAD_SLOTS+1UL )*FD_YUCACL_TXN_EARLY_SLOT_NS;
   x_pub( 2UL, &nl, sizeof(nl), REPLAY_SIG_NEXT_LEADER );
   long t_nl = fd_yucacl_now( ctx );
   FD_TEST( x_poll( 2UL ) );
-  FD_TEST( ctx->txn_window_end>=t_nl+FD_YUCACL_TXN_EARLY_NS && ctx->txn_window_end<=fd_yucacl_now( ctx )+FD_YUCACL_TXN_EARLY_NS );
+  FD_TEST( ctx->txn_window_end>=t_nl+early_ns && ctx->txn_window_end<=fd_yucacl_now( ctx )+early_ns );
   FD_TEST( ctx->next_step_deadline<=ctx->txn_window_end );
   x_pub( 0UL, x_frag, x_txn( 60UL ), 0UL );
   FD_TEST( x_poll( 0UL ) && ctx->txn_cnt==1UL );

@@ -21,6 +21,15 @@
 
 #define FD_YUCACL_HOLD_SLOTS_AHEAD (4UL)
 
+/* FD_YUCACL_FWD_LEAD_SLOTS: the yucacl tile forwards the leader's own
+   transactions to the builder from replay naming this validator's next
+   leader slot at most this many slots ahead, as a stock Agave leader
+   holds them from then (HOLD_TRANSACTIONS_SLOT_OFFSET).  Pack counts
+   those it keeps from then as before the leader window
+   (pack_tile_yucacl_local_phase). */
+
+#define FD_YUCACL_FWD_LEAD_SLOTS (20UL)
+
 /* fd_yucacl_leader_state_t is a frag of pack_yucacl: pack's snapshot
    of the leader slot it is packing, published at once on a new slot
    and otherwise at most every 5 ms, only when something changed
@@ -306,27 +315,34 @@ fd_yucacl_fee_read( fd_yucacl_fee_t const * fee,
 #define FD_YUCACL_PACK_SIG_RESULT       (1UL)
 
 /* fd_yucacl_slot_t is the frag of yucacl_slot: what pack counted
-   for leader slot slot.  local_dropped and the signatures are of the
+   for leader slot slot.  local_held and the signatures are of the
    slot, from pack opening it to its end; the batches' counts (batch,
    wait_ns, head_conflict) are since the leader slot pack closed before
    (since boot for the first), as a slot's batches come before it
    opens.  Pack publishes one as it closes each leader slot; the yucacl
    tile sends it to the builder that owned the slot, with its own
    counts, as a ClientSlotReport (fd_yucacl_report.c).
-   The arrays are in the order of pack's metrics enums: local_dropped
-   YucaclLocalDrop (the transaction's source), batch YucaclBatchStage,
-   wait_ns YucaclBatchWait, head_conflict YucaclHeadConflict.
-   sig_sampled counts the local transactions dropped whose first
+   local_held is by the transaction's source (a FD_TXN_M_TPU_SOURCE_*,
+   YucaclLocalHeld summed over when it came); the other arrays are in
+   the order of pack's metrics enums: batch YucaclBatchStage, wait_ns
+   YucaclBatchWait, head_conflict YucaclHeadConflict.
+   sig_sampled counts the local transactions held whose first
    signature's first byte is below FD_YUCACL_SIG_SAMPLE_BELOW (1 in
    64, the same ones at every validator), sig the first
-   FD_YUCACL_SLOT_SIG_MAX of them. */
+   FD_YUCACL_SLOT_SIG_MAX of them.  held_outside_sampled and
+   held_outside_sig are the same sample of the Block Engine packets
+   held outside the leader window with the forward window closed
+   (pack_tile_yucacl_local_phase's after) since the last owned slot
+   pack closed: the next owned slot carries them, normally the first
+   of the next leader window, and a slot not owned none.  If the tile
+   reports no ClientSlotReport for that slot, they are not sent. */
 
 #define FD_YUCACL_SIG_SAMPLE_BELOW (4)
 #define FD_YUCACL_SLOT_SIG_MAX     (32UL)
 
 struct fd_yucacl_slot {
   ulong slot;
-  ulong local_dropped[ 6 ];
+  ulong local_held   [ 6 ];
   ulong batch        [ 6 ];
   ulong wait_ns      [ 6 ];
   ulong head_conflict[ 3 ];
@@ -334,6 +350,8 @@ struct fd_yucacl_slot {
   ulong sig_sampled;
   uchar owned;                   /* pack packed the slot in client mode */
   uchar sig[ FD_YUCACL_SLOT_SIG_MAX ][ 64 ];
+  ulong held_outside_sampled;
+  uchar held_outside_sig[ FD_YUCACL_SLOT_SIG_MAX ][ 64 ];
 };
 
 typedef struct fd_yucacl_slot fd_yucacl_slot_t;

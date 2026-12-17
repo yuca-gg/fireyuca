@@ -99,11 +99,11 @@
    each one, simple votes aside, to the active builder as
    ForwardedTransactions on its ForwardBundles streams, up to
    FD_YUCACL_TXN_PER_MSG and FD_YUCACL_TXN_MSG_MAX bytes a message,
-   after the bundles.  The window opens a slot before the leader
-   window's first slot, as replay's next leader message says it is the
-   next one but one, while the active builder holds the block
-   (fd_yucacl_txn_next_leader), or else with the first leader state
-   of a slot the active builder owns, and ends with the last one's slot
+   after the bundles.  The window opens FD_YUCACL_FWD_LEAD_SLOTS before
+   the leader window's first slot, as replay's next leader message says
+   it is at most that many slots ahead, while the active builder holds
+   the block (fd_yucacl_txn_next_leader), or else with the first leader
+   state of a slot the active builder owns, and ends with the last one's slot
    (fd_yucacl_txn_window); what still waits then is dropped, counted:
    the builder can no longer put it in a block of this leader.  Outside
    it nothing is read.  Needs FD_YUCACL_CAP_FORWARD_TXNS; without it
@@ -211,7 +211,7 @@
 #define FD_YUCACL_TXN_QUEUE_BYTES (FD_YUCACL_TXN_QUEUE_DEPTH*FD_TXN_MTU_V0+FD_YUCACL_TXN_SZ_MAX) /* their payloads: a full queue of up to 1232 bytes each, and the bytes a wrap skips; at least 4928 of 4096 bytes */
 #define FD_YUCACL_TXN_ENC_MAX     (FD_YUCACL_TXN_SZ_MAX+14UL) /* an encoded element: the element and data 3 each of framing, source 2, age_us 6 */
 #define FD_YUCACL_TXN_WINDOW_GAP_NS (400000000L) /* a leader slot not the last of its window keeps the window open this long past its end, for the next one's first leader state */
-#define FD_YUCACL_TXN_EARLY_NS      (800000000L) /* the window opened ahead of the leader window's first slot stays open this long for that slot's first leader state: two slots */
+#define FD_YUCACL_TXN_EARLY_SLOT_NS (400000000L) /* the window opened ahead of the leader window's first slot stays open, for that slot's first leader state, this long (the longest slot) per slot to it and one more */
 FD_STATIC_ASSERT( FD_YUCACL_TXN_SZ_MAX ==sizeof(((yuca_types_ForwardedTransaction  *)0)->data.bytes),                                 yucacl_txn_sz  );
 FD_STATIC_ASSERT( FD_YUCACL_TXN_PER_MSG==sizeof(((yuca_types_ForwardedTransactions *)0)->txns)/sizeof(yuca_types_ForwardedTransaction), yucacl_txn_cnt );
 FD_STATIC_ASSERT( FD_YUCACL_TXN_ENC_MAX+4UL<=FD_YUCACL_TXN_MSG_MAX,                                                                   yucacl_txn_msg ); /* the largest always goes, alone */
@@ -893,12 +893,13 @@ fd_yucacl_bundle_step( fd_yucacl_session_t * sess,
    first state; one not owned, or of unknown end, ends it.
    fd_yucacl_txn_next_leader follows replay's next leader message (the
    slot replay reset to, and this validator's next leader slot,
-   ULONG_MAX if none): when the next leader slot is at most two past
-   the reset slot (the cluster is in the slot before it, as Agave's
-   banking stage holds its flow) and opens a leader window this tile has
-   no leader state of yet, it opens the window, while the active
-   session holds the block, for FD_YUCACL_TXN_EARLY_NS, which that
-   slot's first leader state then replaces.
+   ULONG_MAX if none): when the next leader slot is at most
+   FD_YUCACL_FWD_LEAD_SLOTS past the reset slot (as a stock Agave leader
+   holds its flow from then) and opens a leader window this tile has no
+   leader state of yet, it opens the window, while the active session
+   holds the block, or keeps it open, for FD_YUCACL_TXN_EARLY_SLOT_NS
+   per slot to the next leader slot and one more; each message moves it
+   on, and that slot's first leader state then replaces it.
    fd_yucacl_txn_window_step ends the window once now is past its end,
    and fd_yucacl_txn_deadline returns that end, LONG_MAX outside one.
    A window that ends drops what still waits, counted (WINDOW_ENDED). */
