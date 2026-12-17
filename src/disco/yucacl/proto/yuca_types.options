@@ -26,8 +26,8 @@ yuca_types.ForwardedBundle.packets max_count:5
 # Base58 pubkeys are 44 chars
 yuca_types.ForwardedBundle.commission_pubkey max_size:64
 
-# A forwarded transaction is at most 1232 bytes; a larger one is not forwarded
-yuca_types.ForwardedTransaction.data max_size:1232
+# A forwarded transaction is at most 4096 bytes (Transaction V1); a larger one is not forwarded
+yuca_types.ForwardedTransaction.data max_size:4096
 
 yuca_types.ForwardedTransactions.txns max_count:32
 

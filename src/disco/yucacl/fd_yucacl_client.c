@@ -269,6 +269,7 @@ fd_yucacl_client_leader_state( fd_yucacl_tile_t *               ctx,
     ctx->leader_unsent    = ctx->leader_owned && pub_ticks;
   }
   fd_yucacl_ingress_leader( ctx, state->slot, state->slot_end_ns, ctx->leader_owned );
+  fd_yucacl_txn_window( ctx, state->slot, state->slot_end_ns, ctx->leader_owned );
   if( FD_UNLIKELY( new_slot ) ) fd_yucacl_report_open( ctx, state->slot );
   ctx->leader_state   = *state;
   ctx->leader_pending = ctx->leader_owned;
@@ -441,6 +442,7 @@ fd_yucacl_client_step( fd_yucacl_tile_t * ctx,
                        ulong              drive_mask ) {
   long  now  = fd_yucacl_now( ctx );
   fd_yucacl_report_step( ctx, now ); /* first: a report due is the tile's deadline, with or without sessions */
+  fd_yucacl_txn_window_step( ctx, now ); /* and so is the leader window's end */
   if( FD_UNLIKELY( ctx->halted || !ctx->enabled ) ) return 0UL;
   ulong busy = 0UL;
   for( ulong i=0UL; i<ctx->session_cnt; i++ ) {
@@ -656,6 +658,7 @@ fd_yucacl_metrics_write( fd_yucacl_tile_t * ctx ) {
   FD_MCNT_ENUM_COPY  ( YUCACL, BUNDLE_STREAM_FULL,   m->bundle_stream_full   );
   FD_MCNT_ENUM_COPY  ( YUCACL, BUNDLE_DROPPED,       m->bundle_dropped       );
   FD_MCNT_ENUM_COPY  ( YUCACL, LOCAL_TXN,            m->local_txn            );
+  FD_MCNT_ENUM_COPY  ( YUCACL, TXN_SEND_BLOCKED,     m->txn_send_blocked     );
   FD_MCNT_ENUM_COPY  ( YUCACL, SLOT_REPORT,          m->slot_report          );
   ulong bundle_active[ FD_YUCACL_BUNDLE_STREAM_MAX ] = {0};
   for( ulong i=0UL; i<FD_YUCACL_BUNDLE_STREAM_MAX && ctx->active_idx!=ULONG_MAX; i++ ) bundle_active[ i ] = !!ctx->session[ ctx->active_idx ].bundle_stream[ i ];
@@ -979,9 +982,9 @@ fd_yucacl_refresh_active( fd_yucacl_tile_t * ctx ) {
        streams (fd_yucacl_bundle_step), open on both sessions; what
        waits goes to the next active one, and what comes while none is
        active is dropped.
-     - The leader's own transactions waiting for prev are dropped
-       (fd_yucacl_txn_flush): next gets those pack drops from its own
-       block on. */
+     - The leader's own transactions waiting for prev are dropped and
+       the leader window ends (fd_yucacl_txn_flush): next gets those
+       pack drops from the first leader slot it owns on. */
 
   fd_yucacl_leader_disown( ctx );
   fd_yucacl_txn_flush( ctx );

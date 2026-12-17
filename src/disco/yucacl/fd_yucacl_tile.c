@@ -161,6 +161,7 @@ before_credit( fd_yucacl_tile_t *  ctx,
   now = fd_yucacl_now( ctx );
   ctx->next_step_deadline = fd_long_min( fd_yucacl_client_next_deadline( ctx, now ), fd_yucacl_bundle_deadline( ctx, now ) );
   ctx->next_step_deadline = fd_long_min( ctx->next_step_deadline, fd_yucacl_report_deadline( ctx ) );
+  ctx->next_step_deadline = fd_long_min( ctx->next_step_deadline, fd_yucacl_txn_deadline( ctx ) );
 }
 
 /* after_credit publishes what the step changed, with the credits for

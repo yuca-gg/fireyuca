@@ -116,8 +116,8 @@ LLVMFuzzerInitialize( int  *   argc,
    bundle_stream_cnt ForwardBundles streams each, the block with pack
    (the status word and the generation as the topology creates them),
    the block engine's builder report (reported or not yet, or none
-   without the bundle tile), no gossip or shred link.  The bundles and the batches waiting need no clearing:
-   none wait. */
+   without the bundle tile), no gossip or shred link.  The bundles and the batches waiting, and the payloads of the
+   transactions waiting, need no clearing: none wait. */
 
 static void
 ctx_new( ulong session_cnt,
@@ -125,7 +125,8 @@ ctx_new( ulong session_cnt,
          int   reported,
          int   bundle_tile ) {
   memset( ctx,                0, offsetof( fd_yucacl_tile_t, bundle_queue ) );
-  memset( &ctx->bundle_head,  0, offsetof( fd_yucacl_tile_t, pending )-offsetof( fd_yucacl_tile_t, bundle_head ) );
+  memset( &ctx->bundle_head,  0, offsetof( fd_yucacl_tile_t, txn_data )-offsetof( fd_yucacl_tile_t, bundle_head ) );
+  memset( &ctx->slot_rx,      0, offsetof( fd_yucacl_tile_t, pending )-offsetof( fd_yucacl_tile_t, slot_rx ) );
   memset( &ctx->pending_head, 0, sizeof(fd_yucacl_tile_t)-offsetof( fd_yucacl_tile_t, pending_head ) );
   ctx->enabled           = 1;
   memset( fee, 0, sizeof(fee) );

@@ -591,8 +591,8 @@ main( int     argc,
   ctx->epoll_poll = 0;
   fd_fseq_update( ctx->waker_fseq, 0UL );
 
-  /* dedup's output.  While the block is pack's, pack drops none of the
-     leader's own transactions: the tile reads none, counts none. */
+  /* dedup's output.  Outside a leader window of the active builder
+     the tile reads none, counts none, the block the builder's or not. */
 #define LOCAL( r ) ctx->metrics.local_txn[ FD_METRICS_ENUM_YUCACL_LOCAL_TXN_V_##r##_IDX ]
   x_links();
   fd_yucacl_session_t * s0 = &ctx->session[ 0 ];
@@ -602,14 +602,14 @@ main( int     argc,
   s0->stream = (fd_grpc_h2_stream_t *)x_frag; /* open, never written to */
   s0->caps   = FD_YUCACL_CAP_FORWARD_TXNS;
   for( ulong i=0UL; i<FD_YUCACL_BUNDLE_STREAM_MAX; i++ ) s0->bundle_stream[ i ] = NULL;
-  fd_fseq_update( ctx->status, 0UL );
+  fd_fseq_update( ctx->status, FD_YUCACL_STATUS_OVERRIDE_ACTIVE );
   x_pub( 0UL, x_frag, x_txn( 1UL ), 0UL );
   FD_TEST( !x_poll( 0UL ) && ctx->txn_in_seq==1UL && !ctx->txn_cnt );
   for( ulong i=0UL; i<FD_METRICS_ENUM_YUCACL_LOCAL_TXN_CNT; i++ ) FD_TEST( !ctx->metrics.local_txn[ i ] );
 
-  /* The builder owns the block: pack drops them.  No session to send a
-     copy to, or a builder that takes none: counted, the frag not read. */
-  fd_fseq_update( ctx->status, FD_YUCACL_STATUS_OVERRIDE_ACTIVE );
+  /* In the window: no session to send a copy to, or a builder that
+     takes none: counted, the frag not read. */
+  fd_yucacl_txn_window( ctx, 400UL, fd_yucacl_now( ctx )+(long)10e9, 1 );
   s0->live = 0;
   x_pub( 0UL, x_frag, x_txn( 2UL ), 0UL );
   FD_TEST( !x_poll( 0UL ) && LOCAL( NO_SESSION )==1UL );
@@ -628,9 +628,10 @@ main( int     argc,
   ulong frag_sz = x_txn( 5UL );
   x_pub( 0UL, x_frag, frag_sz, 0UL );
   FD_TEST( x_poll( 0UL ) && ctx->txn_cnt==1UL && ctx->txn_rx_sz==frag_sz );
-  fd_txn_m_t const * x_txnm = (fd_txn_m_t const *)x_frag;
-  FD_TEST( ctx->txn_queue[ ctx->txn_head ].sz==x_txnm->payload_sz && ctx->txn_queue[ ctx->txn_head ].source==FD_TXN_M_TPU_SOURCE_QUIC );
-  FD_TEST( fd_memeq( ctx->txn_queue[ ctx->txn_head ].payload, fd_txn_m_payload_const( x_txnm ), x_txnm->payload_sz ) );
+  fd_txn_m_t const *      x_txnm = (fd_txn_m_t const *)x_frag;
+  fd_yucacl_txn_t const * head   = &ctx->txn_queue[ ctx->txn_head ];
+  FD_TEST( head->sz==x_txnm->payload_sz && head->source==FD_TXN_M_TPU_SOURCE_QUIC );
+  FD_TEST( fd_memeq( ctx->txn_data+head->off%FD_YUCACL_TXN_QUEUE_BYTES, fd_txn_m_payload_const( x_txnm ), x_txnm->payload_sz ) );
 
   /* The step that sends them is due once the burst is read (the link
      drained) or a whole message waits, not at each frag */
@@ -651,6 +652,26 @@ main( int     argc,
   ctx->next_step_deadline = LONG_MAX;
   ctx->restep_mask        = 0UL;
   FD_TEST( !t_step() );
+
+  /* The last slot of the window ends: its end is a deadline of the
+     step, which drops what still waits, counted, and from then on
+     nothing is read */
+  ctx->active_idx = 0UL; /* the steps found none active (no session to drive) and dropped what waited */
+  FD_TEST( !ctx->txn_cnt && !LOCAL( WINDOW_ENDED ) && fd_yucacl_txn_deadline( ctx )==LONG_MAX );
+  fd_yucacl_txn_window( ctx, 403UL, fd_yucacl_now( ctx )+(long)10e9, 1 );
+  x_pub( 0UL, x_frag, x_txn( 40UL ), 0UL );
+  x_pub( 0UL, x_frag, x_txn( 41UL ), 0UL );
+  FD_TEST( x_poll( 0UL ) && x_poll( 0UL ) && ctx->txn_cnt==2UL );
+  fd_yucacl_txn_window( ctx, 403UL, fd_yucacl_now( ctx )-1L, 1 ); /* a later state of the slot: its end passed */
+  ctx->next_step_deadline = fd_yucacl_txn_deadline( ctx );
+  t_step();
+  FD_TEST( !ctx->txn_cnt && LOCAL( WINDOW_ENDED )==2UL && fd_yucacl_txn_deadline( ctx )==LONG_MAX );
+  ctx->active_idx = 0UL;
+  ulong txn_seq = ctx->txn_in_seq;
+  x_pub( 0UL, x_frag, x_txn( 50UL ), 0UL );
+  FD_TEST( !x_poll( 0UL ) && ctx->txn_in_seq==txn_seq+1UL && !ctx->txn_cnt && LOCAL( WINDOW_ENDED )==2UL );
+  ctx->next_step_deadline = LONG_MAX;
+  ctx->restep_mask        = 0UL;
 
   /* pack's counts of a leader slot: a slot the tile has no leader state
      of gets no report */

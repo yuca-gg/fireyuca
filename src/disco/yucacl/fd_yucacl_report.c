@@ -30,7 +30,8 @@ fd_yucacl_report_cum( fd_yucacl_tile_t const * ctx,
   cum[ FD_YUCACL_REPORT_TXNS_FWD_DROPPED ] = m->local_txn[ FD_METRICS_ENUM_YUCACL_LOCAL_TXN_V_NO_SESSION_IDX    ] +
                                              m->local_txn[ FD_METRICS_ENUM_YUCACL_LOCAL_TXN_V_NO_CAPABILITY_IDX ] +
                                              m->local_txn[ FD_METRICS_ENUM_YUCACL_LOCAL_TXN_V_QUEUE_FULL_IDX    ] +
-                                             m->local_txn[ FD_METRICS_ENUM_YUCACL_LOCAL_TXN_V_OVERSIZE_IDX      ];
+                                             m->local_txn[ FD_METRICS_ENUM_YUCACL_LOCAL_TXN_V_OVERSIZE_IDX      ] +
+                                             m->local_txn[ FD_METRICS_ENUM_YUCACL_LOCAL_TXN_V_WINDOW_ENDED_IDX  ];
   if( FD_LIKELY( ctx->bundle_metrics ) ) {
     cum[ FD_YUCACL_REPORT_BE_BUNDLES_RX ] = ctx->bundle_metrics[ MIDX( COUNTER, BUNDLE, BUNDLE_RX         ) ];
     cum[ FD_YUCACL_REPORT_BE_PACKETS_RX ] = ctx->bundle_metrics[ MIDX( COUNTER, BUNDLE, STANDALONE_TXN_RX ) ];

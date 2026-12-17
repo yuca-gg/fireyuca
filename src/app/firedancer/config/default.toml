@@ -1791,7 +1791,7 @@ telemetry = true
         # the builder holds never holds back the session's own
         # messages.  Bundles go round robin to the active session's
         # streams with room.  Must be within range [1,4].
-        bundle_streams = 1
+        bundle_streams = 4
 
     # The pack tile takes incoming transactions that have been verified
     # by the verify tile and then deduplicated, and attempts to order

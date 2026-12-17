@@ -83,7 +83,7 @@ Then add the tile to the validator's config:
 |---|---|---|
 | `enabled` | `false` | Run the tile. It boots connecting to the builders. |
 | `builders` | `[]` | One or two builders, `host:port`, a hostname or an IPv4 address, the primary first. Each is resolved once, at boot. |
-| `bundle_streams` | `1` | ForwardBundles streams per session for the Block Engine's bundles, 1 to 4. The builder takes up to its own `[yuca] bundle_streams` (4 by default) and refuses more. |
+| `bundle_streams` | `4` | ForwardBundles streams per session for the Block Engine's bundles, 1 to 4. The builder takes up to its own `[yuca] bundle_streams` (4 by default) and refuses more. |
 
 The connection is plaintext gRPC over TCP: there is no TLS, on either side. The identity's signature of the builder's
 challenge authenticates the validator when a session opens; nothing authenticates the builder or protects what the
@@ -279,16 +279,23 @@ A new connection starts with none until its first heartbeat.
 ### The leader's own transactions
 
 While a builder owns the block, pack drops every transaction that is neither a bundle member nor the builder's.
-The yucacl tile reads the same transactions from dedup's output, after signature verification and deduplication,
-and sends the active builder a copy of each: up to 32 a `ForwardedTransactions` message, each with its source
-(`TxnSource`) and its age since this validator received it, on the ForwardBundles streams, after the bundles. What
-pack does is unchanged: the transaction is still dropped there and counted in `pack_yucacl_local_dropped`.
+Through the builder's leader window, the yucacl tile reads the same transactions from dedup's output, after
+signature verification and deduplication, and sends the active builder a copy of each: up to 32 a
+`ForwardedTransactions` message and at most 16 KiB, each with its source (`TxnSource`) and its age since this
+validator received it, on the ForwardBundles streams, after the bundles. What pack does is unchanged: the
+transaction is still dropped there and counted in `pack_yucacl_local_dropped`, between the windows too.
 
-The copy is best effort and never slows the validator: dedup does not wait for the yucacl tile, up to 1024
-transactions wait while no stream takes a message, and a newer one evicts the oldest past that.
-`yucacl_local_txn` counts each transaction once, by what became of its copy. Simple votes and transactions over
-1232 bytes are never sent. With a builder that does not announce the bit nothing is sent and the drop in pack is
-all that happens, as before.
+The window opens as pack opens a leader slot the builder owns (its first `LeaderState`) and ends with the last slot
+of that leader window, or 400 ms after the end of a slot whose next one never opens. Outside it nothing is read: no
+block of this leader can take a copy then. At its end the copies still waiting are dropped, counted as
+`window_ended`.
+
+The copy is best effort and never slows the validator: dedup does not wait for the yucacl tile, up to 16384
+transactions wait while no stream takes a message (any 16384 of up to 1232 bytes, at least 4928 of 4096 bytes),
+and a newer one evicts the oldest past that: in the window the newest are the ones the builder can still use.
+`yucacl_local_txn` counts each transaction once, by what became of its copy, and `yucacl_txn_send_blocked` what held
+a message back. Simple votes and transactions over 4096 bytes are never sent. With a builder that does not announce
+the bit nothing is sent and the drop in pack is all that happens, as before.
 
 ### The slot report
 
@@ -470,7 +477,8 @@ been checked.
 | `yucacl_tpu_grace_expired` grows; `yucacl: no active builder for 5.0 s; advertising this validator's own TPU` | No builder was active for 5 s | The cause is whichever line above explains the missing builder |
 | `yucacl_bundle_dropped` or `yucacl_bundle_stream_full` grow | Block Engine bundles did not reach the builder: no session, 256 waiting already, or the builder not reading its ForwardBundles streams | More `bundle_streams` help only if the builder allows them |
 | `yucacl_local_txn` `no_capability` grows and `forwarded` stays 0 | The active builder does not take this validator's own transactions | Expected with a builder that predates them; pack's drop is all that happens |
-| `yucacl_local_txn` `queue_full` grows | The builder is not reading its ForwardBundles streams fast enough for the copies | The validator is not slowed; ask the builder's operator. The bundles share those streams (`yucacl_bundle_stream_full`) |
+| `yucacl_local_txn` `queue_full` grows | The builder is not reading its ForwardBundles streams fast enough for the copies | The validator is not slowed; ask the builder's operator. The bundles share those streams (`yucacl_bundle_stream_full`). `yucacl_txn_send_blocked` says which window held them: `stream_window` the stream's own, `conn_window` the connection's |
+| `yucacl_local_txn` `window_ended` grows | Copies were still waiting as the leader window ended | As for `queue_full` |
 
 ## Metrics
 
@@ -521,7 +529,8 @@ All `telemetry="false"`. `yucacl_*` are the yucacl tile's, `pack_*` pack's, `mot
 | `yucacl_bundle_sent` | counter | stream0, stream1, stream2, stream3 | Jito bundles written to the active builder, by the ForwardBundles stream that carried them |
 | `yucacl_bundle_stream_full` | counter | stream0, stream1, stream2, stream3 | Bundles a ForwardBundles stream of the active builder could not take because its own HTTP/2 send window was too small (the builder is not reading it); counted once per bundle and stream, the bundle tries the next stream |
 | `yucacl_bundle_dropped` | counter | no_session, queue_full, malformed | Jito bundles from the bundle tile not forwarded, by why |
-| `yucacl_local_txn` | counter | forwarded, no_session, no_capability, queue_full, oversize, vote | Transactions of this validator's own (neither a bundle member nor the builder's) that dedup passed while the builder owned the block, by what became of the copy for the builder; pack drops each of them (`pack_yucacl_local_dropped`). `no_capability` is counted before the transaction is read, simple votes included |
+| `yucacl_local_txn` | counter | forwarded, no_session, no_capability, queue_full, oversize, vote, window_ended | Transactions of this validator's own (neither a bundle member nor the builder's) that dedup passed in a leader window of the active builder, by what became of the copy for the builder; pack drops each of them (`pack_yucacl_local_dropped`, which also counts those outside the window). `no_capability` is counted before the transaction is read, simple votes included |
+| `yucacl_txn_send_blocked` | counter | stream_window, conn_window, busy | Attempts to write a ForwardedTransactions message that a send window or the connection held back: `stream_window` the stream's own HTTP/2 window (per stream tried), `conn_window` the connection's, less the 32 KiB kept for the session's other messages, `busy` another message still being written |
 | `yucacl_slot_report` | counter | sent, not_owned, no_session, no_capability, queue_full | Leader slots pack closed, by what became of their ClientSlotReport |
 | `yucacl_bundle_stream_active` | gauge | stream0, stream1, stream2, stream3 | 1 while the active session's ForwardBundles stream is open, else 0 (all 0 with no session active) |
 | `yucacl_batch_rx` | counter | published, not_active, stale, malformed, empty, not_atomic, no_room, retired, not_owned | AtomicTxnBatch from the builders, by what became of it |

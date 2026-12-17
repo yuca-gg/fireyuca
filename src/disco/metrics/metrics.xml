@@ -551,8 +551,15 @@ deliberate exception with lint-allow="<rule id>")
     <int value="1" name="NoSession" label="The builder owns the block and no session can take it, or the active session changed while it waited" />
     <int value="2" name="NoCapability" label="The active builder did not announce that it takes them (counted before the transaction is read: simple votes included)" />
     <int value="3" name="QueueFull" label="Evicted by a newer one from the full forward queue (no stream of the builder takes a message)" />
-    <int value="4" name="Oversize" label="Over 1232 bytes, the most a ForwardedTransaction carries" />
+    <int value="4" name="Oversize" label="Over 4096 bytes, the most a ForwardedTransaction carries" />
     <int value="5" name="Vote" label="A simple vote: never forwarded" />
+    <int value="6" name="WindowEnded" label="Still waiting as the builder's leader window ended: no block of this leader can take it any more" />
+</enum>
+
+<enum name="YucaclTxnSendBlocked" lint-allow="enum">
+    <int value="0" name="StreamWindow" label="The ForwardBundles stream's own HTTP/2 send window was too small for the message (the builder is not reading that stream); counted per stream tried" />
+    <int value="1" name="ConnWindow" label="The connection's HTTP/2 send window, less the 32 KiB kept for the session's other messages, was too small for the message (or, rarely, no stream was open for sending)" />
+    <int value="2" name="Busy" label="Another message was still being written on the connection" />
 </enum>
 
 <enum name="YucaclSlotReport" lint-allow="enum">
@@ -679,7 +686,8 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="BundleSent" enum="YucaclBundleStream" summary="Jito bundles written to the active builder, by the ForwardBundles stream that carried them" lint-allow="summary" />
     <counter name="BundleStreamFull" enum="YucaclBundleStream" summary="Bundles a ForwardBundles stream of the active builder could not take because its own HTTP/2 send window was too small (the builder is not reading it); counted once per bundle and stream, the bundle tries the next stream" lint-allow="action kind summary" />
     <counter name="BundleDropped" enum="YucaclBundleDrop" summary="Jito bundles from the bundle tile not forwarded, by why" />
-    <counter name="LocalTxn" enum="YucaclLocalTxn" summary="Transactions of this validator's own (neither a bundle member nor the builder's) that dedup passed while the builder owned the block, by what became of the copy for the builder; pack drops each of them (pack_yucacl_local_dropped)" lint-allow="action kind summary" />
+    <counter name="LocalTxn" enum="YucaclLocalTxn" summary="Transactions of this validator's own (neither a bundle member nor the builder's) that dedup passed in a leader window of the active builder, by what became of the copy for the builder; pack drops each of them (pack_yucacl_local_dropped, which also counts those outside the window)" lint-allow="action kind summary" />
+    <counter name="TxnSendBlocked" enum="YucaclTxnSendBlocked" summary="Attempts to write a ForwardedTransactions message to the active builder that a send window or the connection held back, by which; the queue waits for the next step" lint-allow="action kind summary" />
     <counter name="SlotReport" enum="YucaclSlotReport" summary="Leader slots pack closed, by what became of their ClientSlotReport" lint-allow="action kind summary" />
     <gauge name="BundleStreamActive" enum="YucaclBundleStream" summary="1 while the active session's ForwardBundles stream is open, else 0 (all 0 with no session active)" lint-allow="occupancy vocab summary" />
     <counter name="BatchRx" enum="YucaclBatchRx" summary="AtomicTxnBatch from the builders, by what became of it" lint-allow="summary" />
