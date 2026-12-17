@@ -5,6 +5,55 @@ FireYuca: Firedancer with the yucacl tile (`src/disco/yucacl/`), the leader as a
 Every release is a version `v<Firedancer>+fireyuca.N`, the upstream Firedancer release it is built on and the
 client's release on it: its section is `## v<Firedancer>+fireyuca.N (date)`.
 
+## v26.11.4+fireyuca.3 (2026-12-17)
+
+v26.11.4+fireyuca.2 with the leader telling the builder more about each slot, and sending it the transactions pack
+drops while the builder builds the block, and with pack running a later batch ahead of one that waits on a
+conflict. The protocol grows only by additions a builder asks for: each new message goes only to a builder whose
+heartbeat announces it, so a builder that predates this release needs no change and sees none of it. No config key
+is new. `README.md`, A leader slot, is the operator's side.
+
+### Scheduling
+
+- Pack no longer holds every batch behind one that waits for an account in use by work in flight. A later batch for the
+  same slot runs ahead if it shares no account with any batch before it that either of them writes, and leaves room in
+  the block for each of them; the batches that share an account keep the builder's order, so the block and every result
+  are those of that order. Pack looks at the 8 batches behind the first one (while those it passes use at most 512
+  accounts), once per change, not per loop iteration. As before, a batch that does not fit the block, is not ready, or
+  is for a later slot holds every batch behind it. The builder needs no change: what it relies on, a batch answered
+  before a later one that conflicts with it runs, still holds.
+
+### Protocol
+
+- `capabilities`, a bit mask, in `AuthProof` (field 5, what the client can send) and `BuilderHeartBeat` (field 3,
+  what the builder takes): `0x1` `ForwardedTransactions`, `0x2` `ClientSlotReport`.
+- `ForwardedTransactions` (`ForwardBundlesMessage` member 3): the leader's own transactions, the ones pack drops
+  while the builder owns the block, read from dedup's output and sent to the active builder, up to 32 a message,
+  each with its source and its age. Best effort: dedup never waits, 1024 wait at most, simple votes and
+  transactions over 1232 bytes are not sent. Pack still drops each of them.
+- `ClientSlotReport` (`SchedulerMessageV0` member 8): about 1 s after each leader slot a builder owned to its end,
+  what the leader counted in it, and up to 32 sampled signatures of the transactions pack dropped (first signature
+  byte below 4, 1 in 64).
+- `AtomicTxnBatchResult` fields 6 `leader_not_ready_us` and 7 `leader_head_us`: where the batch waited at the head
+  of pack's queue, on the leader or on the block.
+- `ForwardedBundle` fields 5 `be_rx_delay_us` and 6 `hold_us`: the bundle's age at this validator.
+
+### Metrics
+
+- `pack_yucacl_local_dropped` is labelled by the transaction's source (`other`, `quic`, `udp`, `gossip`,
+  `block_engine`, `own_send`) in place of the single `transaction`: a dashboard that reads the old label needs the
+  sum over the new ones.
+- New: `yucacl_local_txn`, the copies for the builder by what became of them, and `yucacl_slot_report`, the slot
+  reports by what became of them.
+- New: `pack_yucacl_overtake`, the searches for a batch to run ahead by what came of them. The labels of
+  `pack_yucacl_head_conflict` keep their names and now say what the first search of each wait found: `next_runnable`
+  counts the waits a batch ran ahead of.
+
+### Topology
+
+- The yucacl tile reads `dedup_resolv` (unreliable) and a new link from pack, `yucacl_slot`. Run `firedancer
+  configure init all` before the first start on this release, as for any release that changes the links.
+
 ## v26.11.4+fireyuca.2 (2026-12-15)
 
 v26.11.4+fireyuca.1 with snapshot production that does not stop the root, and the snapshots advertised on gossip.
