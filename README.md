@@ -10,7 +10,7 @@ Your validator keeps a session with the builder, authenticated with its
 identity key. While the builder is active, gossip advertises the
 builder's TPU as yours.
 
-The current release, `v26.11.4+fireyuca.2`, is Firedancer v26.11.4 with
+The current release, `v26.11.4+fireyuca.3`, is Firedancer v26.11.4 with
 the client tile, `yucacl`. Firedancer v26.11 is full Firedancer and runs
 Alpenglow only: it has no Frankendancer build and no Tower. The release
 announces gossip client id 17, `FireYuca`, with the client on or off.
