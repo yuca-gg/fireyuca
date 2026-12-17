@@ -35,6 +35,9 @@ message SchedulerMessageV0 {
     yuca_types.MultipleAtomicTxnBatchResult multiple_atomic_txn_batch_result = 3;
     yuca_types.AuthProof auth_proof = 4;
     yuca_types.Pong pong = 5;
+    // 6 and 7 are reserved
+    // Only to a builder whose last heartbeat on the session has capability 0x2
+    yuca_types.ClientSlotReport client_slot_report = 8;
   }
 }
 
@@ -54,11 +57,15 @@ message SchedulerResponseV0 {
 }
 
 // Message sent by the leader's validator on a ForwardBundles stream: first the
-// AuthProof that opened its scheduler stream, then bundles only.
+// AuthProof that opened its scheduler stream, then bundles, and transactions for a
+// builder that takes them.
 message ForwardBundlesMessage {
   oneof msg {
     yuca_types.AuthProof auth_proof = 1;
     yuca_types.ForwardedBundle forwarded_bundle = 2;
+    // Only to a builder whose last heartbeat on the session has capability 0x1: one
+    // that does not know the member ends the stream
+    yuca_types.ForwardedTransactions forwarded_transactions = 3;
   }
 }
 

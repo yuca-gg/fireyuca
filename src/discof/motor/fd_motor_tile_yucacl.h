@@ -60,8 +60,10 @@ fd_motor_yucacl_answer( fd_motor_yucacl_t *        y,
     } else {
       fd_yucacl_result_t timeout = fd_yucacl_result_sched_err( res->seq_id, res->scheduler_gen, res->slot, res->txn_cnt,
                                                                yuca_types_SchedulingError_POH_TIMEOUT );
-      timeout.ord      = res->ord;
-      timeout.queue_us = res->queue_us;
+      timeout.ord          = res->ord;
+      timeout.queue_us     = res->queue_us;
+      timeout.not_ready_us = res->not_ready_us;
+      timeout.head_us      = res->head_us;
       fd_yucacl_result_publish( stem, ro->idx, ro->mem, &ro->chunk, ro->chunk0, ro->wmark, &timeout );
       y->stale_answered++;
     }

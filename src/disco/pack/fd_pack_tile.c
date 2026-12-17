@@ -960,6 +960,7 @@ after_credit( fd_pack_ctx_t *     ctx,
     fd_txn_e_t * microblock_dst = fd_chunk_to_laddr( execle_out->mem, execle_out->chunk );
     long schedule_duration = -fd_tickcount();
     ulong schedule_cnt = fd_pack_schedule_next_microblock_with_bundle_hint( ctx->pack, CUS_PER_MICROBLOCK, (ulong)i, flags, yucacl_hint, microblock_dst );
+    if( FD_UNLIKELY( yucacl_override && !schedule_cnt ) ) schedule_cnt = pack_tile_yucacl_overtake( ctx, (ulong)i, flags, microblock_dst );
     schedule_duration      += fd_tickcount();
     fd_histf_sample( (schedule_cnt>0UL) ? ctx->schedule_duration : ctx->no_sched_duration, (ulong)schedule_duration );
 
@@ -1014,7 +1015,7 @@ after_credit( fd_pack_ctx_t *     ctx,
     }
     if( FD_UNLIKELY( yucacl_override ) ) pack_tile_yucacl_schedule_done( ctx, schedule_cnt, flags );
   } else if( FD_UNLIKELY( yucacl_override ) ) {
-    pack_tile_yucacl_head_wait( ctx, PACK_YUCACL_WAIT( EXECLE_BUSY ) );
+    pack_tile_yucacl_head_busy( ctx );
   }
 
   update_metric_state( ctx, now, FD_PACK_METRIC_STATE_EXECLES,     any_ready     );
@@ -1172,7 +1173,7 @@ during_frag( fd_pack_ctx_t * ctx,
       ctx->current_bundle->min_blockhash_height = fd_ulong_min( ctx->current_bundle->min_blockhash_height, block_height_to_use );
     } else {
       ctx->is_bundle = 0;
-      if( FD_UNLIKELY( ctx->yucacl_status && pack_tile_yucacl_drop_local_txn( ctx ) ) ) return;
+      if( FD_UNLIKELY( ctx->yucacl_status && pack_tile_yucacl_drop_local_txn( ctx, source_tpu, fd_txn_m_payload( txnm )+txn->signature_off ) ) ) return;
       ctx->cur_spot = fd_pack_insert_txn_init( ctx->pack );
     }
 
@@ -1214,6 +1215,7 @@ after_frag( fd_pack_ctx_t *     ctx,
             fd_stem_context_t * stem ) {
   (void)seq;
   (void)sz;
+  ctx->yucacl_overtake_due = 1; /* any input may free an account or add a batch (pack_tile_yucacl_overtake) */
   (void)tsorig;
   (void)tspub;
   (void)stem;

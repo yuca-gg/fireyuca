@@ -458,21 +458,46 @@ fd_pack_delete_yucacl_bundle( fd_pack_t *              pack,
   }
 }
 
-/* fd_pack_yucacl_next_mark marks in bundle_temp_map, recorded in
-   inserted, that the bundle member cur uses its accounts: who (1 the
-   head, 2 the next batch) in last_use_in, which of them writes it in
-   ref_cnt, the next batch's write cost in carried_cost.  For the next
-   batch (who 2), first checks each account as
-   fd_pack_try_schedule_bundle checks it: no account the head uses
-   that either writes, the per-account write cost, none in use by work
-   in flight.  Returns 0 if the member is blocked. */
+/* The lookahead of fd_pack_yucacl_peek_overtake keeps in
+   bundle_temp_map the accounts of the batches it passed: an entry is
+   an account one of them uses, ref_cnt set if one of them writes it.
+   fd_pack_yucacl_overtake_mark adds a member's.
+   fd_pack_yucacl_overtake_blocked returns 1 if a member of a batch of
+   bundle_cost cost units in all may not run now, ahead of those: it
+   writes an account one of them uses or reads one that one of them
+   writes, or fd_pack_try_schedule_bundle would refuse it for an
+   account in use by work in flight or over its write cost limit
+   (checked with the whole batch's cost on each account it writes: the
+   safe side). */
+
+static void
+fd_pack_yucacl_overtake_mark( fd_pack_t *               pack,
+                              fd_pack_ord_txn_t const * cur,
+                              fd_pack_addr_use_t **     inserted,
+                              ulong *                   inserted_cnt ) {
+  fd_txn_t const *       txn     = TXN(cur->txn);
+  fd_acct_addr_t const * accts   = fd_txn_get_acct_addrs( txn, cur->txn->payload );
+  fd_acct_addr_t const * alt_adj = cur->txn_e->alt_accts - fd_txn_account_cnt( txn, FD_TXN_ACCT_CAT_IMM );
+  for( int writable=1; writable>=0; writable-- ) {
+    for( fd_txn_acct_iter_t iter=fd_txn_acct_iter_init( txn, writable ? FD_TXN_ACCT_CAT_WRITABLE : FD_TXN_ACCT_CAT_READONLY );
+         iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
+      fd_acct_addr_t acct = *ACCT_ITER_TO_PTR( iter );
+      if( !writable && fd_pack_unwritable_contains( &acct ) ) continue;
+      fd_pack_addr_use_t * use = acct_uses_query( pack->bundle_temp_map, acct, NULL );
+      if( !use ) {
+        use    = acct_uses_insert( pack->bundle_temp_map, acct );
+        use->_ = 0UL;
+        inserted[ (*inserted_cnt)++ ] = use;
+      }
+      if( writable ) use->ref_cnt = 1;
+    }
+  }
+}
 
 static int
-fd_pack_yucacl_next_mark( fd_pack_t *                 pack,
-                          fd_pack_ord_txn_t const *   cur,
-                          ushort                      who,
-                          fd_pack_addr_use_t **       inserted,
-                          ulong *                     inserted_cnt ) {
+fd_pack_yucacl_overtake_blocked( fd_pack_t *               pack,
+                                 fd_pack_ord_txn_t const * cur,
+                                 ulong                     bundle_cost ) {
   fd_pack_addr_use_t     null_use[1]   = {{{{ 0 }}, { 0 }}};
   fd_pack_wcost_ele_t    null_wcost[1] = { 0 };
   fd_txn_t const *       txn     = TXN(cur->txn);
@@ -483,78 +508,83 @@ fd_pack_yucacl_next_mark( fd_pack_t *                 pack,
          iter!=fd_txn_acct_iter_end(); iter=fd_txn_acct_iter_next( iter ) ) {
       fd_acct_addr_t acct = *ACCT_ITER_TO_PTR( iter );
       if( !writable && fd_pack_unwritable_contains( &acct ) ) continue;
-      fd_pack_addr_use_t * use = acct_uses_query( pack->bundle_temp_map, acct, null_use );
-      if( who==2 ) {
-        if( FD_UNLIKELY( use!=null_use && ( ( writable && (use->last_use_in & 1) ) || ( !writable && (use->ref_cnt & 1) ) ) ) ) return 0;
-        ulong in_use = acct_uses_query( pack->acct_in_use, acct, null_use )->in_use_by;
-        if( FD_UNLIKELY( writable ? !!in_use : !!(in_use & FD_PACK_IN_USE_WRITABLE) ) ) return 0;
-        if( writable ) {
-          ulong current_cost = wcost_map_ele_query_const( pack->writer_costs, &acct, null_wcost, pack->writers )->total_cost;
-          if( FD_UNLIKELY( current_cost+(ulong)use->carried_cost+cur->compute_est>pack->lim->max_write_cost_per_acct ) ) return 0;
-        }
-      }
-      if( use==null_use ) {
-        use    = acct_uses_insert( pack->bundle_temp_map, acct );
-        use->_ = 0UL;
-        inserted[ (*inserted_cnt)++ ] = use;
-      }
-      use->last_use_in = (ushort)( use->last_use_in | who );
+      fd_pack_addr_use_t const * use = acct_uses_query( pack->bundle_temp_map, acct, NULL );
+      if( FD_UNLIKELY( use && ( writable || use->ref_cnt ) ) ) return 1;
+      ulong in_use = acct_uses_query( pack->acct_in_use, acct, null_use )->in_use_by;
+      if( FD_UNLIKELY( writable ? !!in_use : !!(in_use & FD_PACK_IN_USE_WRITABLE) ) ) return 1;
       if( writable ) {
-        use->ref_cnt = (ushort)( use->ref_cnt | who );
-        if( who==2 ) use->carried_cost += (uint)cur->compute_est;
+        ulong current_cost = wcost_map_ele_query_const( pack->writer_costs, &acct, null_wcost, pack->writers )->total_cost;
+        if( FD_UNLIKELY( current_cost+bundle_cost>pack->lim->max_write_cost_per_acct ) ) return 1;
       }
     }
   }
-  return 1;
+  return 0;
 }
 
-int
-fd_pack_yucacl_next_runnable( fd_pack_t * pack ) {
+fd_txn_e_t const *
+fd_pack_yucacl_peek_overtake( fd_pack_t * pack,
+                              ulong *     bundle_hint ) {
+  *bundle_hint = ULONG_MAX;
   fd_pack_ord_txn_t * pool    = pack->pool;
   ulong               skipped = 0UL;
   treap_rev_iter_t    iter    = fd_pack_bundle_candidate( pack, 1, &skipped );
-  if( FD_UNLIKELY( treap_rev_iter_done( iter ) || (pool[ iter ].txn->flags & FD_TXN_P_FLAGS_INITIALIZER_BUNDLE) ) ) return FD_PACK_YUCACL_NEXT_NONE;
+  if( FD_UNLIKELY( treap_rev_iter_done( iter ) ) ) return NULL;
 
-  fd_pack_addr_use_t * inserted[ 2UL*FD_PACK_MAX_TXN_PER_BUNDLE*FD_TXN_ACCT_ADDR_MAX ];
+  fd_pack_addr_use_t * inserted[ FD_PACK_YUCACL_OVERTAKE_ACCT_MAX ];
   ulong inserted_cnt = 0UL;
 
-  /* The head's accounts */
-  ulong head_idx = RC_TO_REL_BUNDLE_IDX( pool[ iter ].rewards, pool[ iter ].compute_est );
-  for( ; !treap_rev_iter_done( iter ) && RC_TO_REL_BUNDLE_IDX( pool[ iter ].rewards, pool[ iter ].compute_est )==head_idx;
-       iter=treap_rev_iter_next( iter, pool ) ) {
-    fd_pack_yucacl_next_mark( pack, pool+iter, 1, inserted, &inserted_cnt );
-  }
+  /* The block's room left once every batch passed has run */
+  ulong cu_limit         = pack->lim->max_cost_per_block           - pack->cumulative_block_cost;
+  ulong byte_limit       = pack->lim->max_data_bytes_per_block     - pack->data_bytes_consumed;
+  ulong microblock_limit = pack->lim->max_microblocks_per_block    - pack->microblock_cnt;
+  ulong alloc_limit      = pack->lim->max_allocated_data_per_block - pack->alloc_consumed;
 
-  /* The next Yuca batch, as fd_pack_try_schedule_bundle would take it:
-     the block's limits, then each account */
-  int result = FD_PACK_YUCACL_NEXT_NONE;
-  if( !treap_rev_iter_done( iter ) && pool[ iter ].txn->source_tpu==FD_TXN_M_TPU_SOURCE_YUCA &&
-      !(pool[ iter ].txn->flags & FD_TXN_P_FLAGS_INITIALIZER_BUNDLE) ) {
-    result = FD_PACK_YUCACL_NEXT_RUNNABLE;
-    ulong next_idx         = RC_TO_REL_BUNDLE_IDX( pool[ iter ].rewards, pool[ iter ].compute_est );
-    ulong cu_limit         = pack->lim->max_cost_per_block           - pack->cumulative_block_cost;
-    ulong byte_limit       = pack->lim->max_data_bytes_per_block     - pack->data_bytes_consumed;
-    ulong microblock_limit = pack->lim->max_microblocks_per_block    - pack->microblock_cnt;
-    ulong alloc_limit      = pack->lim->max_allocated_data_per_block - pack->alloc_consumed;
-    for( ; !treap_rev_iter_done( iter ) && RC_TO_REL_BUNDLE_IDX( pool[ iter ].rewards, pool[ iter ].compute_est )==next_idx;
-         iter=treap_rev_iter_next( iter, pool ) ) {
-      fd_pack_ord_txn_t const * cur = pool+iter;
-      ulong bytes = cur->txn->payload_sz+MICROBLOCK_DATA_OVERHEAD;
-      if( FD_UNLIKELY( cur->compute_est>cu_limit || !microblock_limit || bytes>byte_limit || cur->txn->pack_alloc>alloc_limit ||
-                       !FD_PACK_BITSET_INTERSECT4_EMPTY( pack->bitset_rw_in_use, pack->bitset_w_in_use, cur->w_bitset, cur->rw_bitset ) ||
-                       !fd_pack_yucacl_next_mark( pack, cur, 2, inserted, &inserted_cnt ) ) ) {
-        result = FD_PACK_YUCACL_NEXT_BLOCKED;
-        break;
-      }
-      cu_limit         -= cur->compute_est;
-      microblock_limit -= 1UL;
-      byte_limit       -= bytes;
-      alloc_limit      -= cur->txn->pack_alloc;
+  fd_txn_e_t const * found = NULL;
+  for( ulong k=0UL; k<=FD_PACK_YUCACL_OVERTAKE_BATCH_MAX && !treap_rev_iter_done( iter ); k++ ) {
+    fd_pack_ord_txn_t const * lead = pool+iter;
+    /* The Yuca initializer runs before any batch; behind the batches
+       are the kept bundles, never a candidate */
+    if( FD_UNLIKELY( lead->txn->source_tpu!=FD_TXN_M_TPU_SOURCE_YUCA || (lead->txn->flags & FD_TXN_P_FLAGS_INITIALIZER_BUNDLE) ) ) break;
+
+    ulong bundle_idx = RC_TO_REL_BUNDLE_IDX( lead->rewards, lead->compute_est );
+    ulong cu = 0UL, bytes = 0UL, alloc = 0UL, txn_cnt = 0UL, acct_cnt = 0UL;
+    int   blocked = !k; /* the head: the schedule just refused it */
+    treap_rev_iter_t end = iter;
+    for( ; !treap_rev_iter_done( end ) && RC_TO_REL_BUNDLE_IDX( pool[ end ].rewards, pool[ end ].compute_est )==bundle_idx;
+         end=treap_rev_iter_next( end, pool ) ) {
+      fd_pack_ord_txn_t const * cur = pool+end;
+      cu       += cur->compute_est;
+      bytes    += cur->txn->payload_sz+MICROBLOCK_DATA_OVERHEAD;
+      alloc    += cur->txn->pack_alloc;
+      txn_cnt  += 1UL;
+      acct_cnt += fd_txn_account_cnt( TXN(cur->txn), FD_TXN_ACCT_CAT_ALL );
+      blocked  |= !FD_PACK_BITSET_INTERSECT4_EMPTY( pack->bitset_rw_in_use, pack->bitset_w_in_use, cur->w_bitset, cur->rw_bitset );
     }
+    blocked |= (cu>cu_limit) | (txn_cnt>microblock_limit) | (bytes>byte_limit) | (alloc>alloc_limit);
+    for( treap_rev_iter_t it=iter; !blocked && it!=end; it=treap_rev_iter_next( it, pool ) ) {
+      blocked = fd_pack_yucacl_overtake_blocked( pack, pool+it, cu );
+    }
+    if( !blocked ) {
+      found        = lead->txn_e;
+      *bundle_hint = (ulong)iter | (1UL<<32) | pack->bundle_hint_generation;
+      break;
+    }
+
+    /* It stays ahead: its accounts and its room in the block are its
+       own, if the lookahead can still hold them */
+    if( FD_UNLIKELY( inserted_cnt+acct_cnt>FD_PACK_YUCACL_OVERTAKE_ACCT_MAX ) ) break;
+    for( treap_rev_iter_t it=iter; it!=end; it=treap_rev_iter_next( it, pool ) ) {
+      fd_pack_yucacl_overtake_mark( pack, pool+it, inserted, &inserted_cnt );
+    }
+    cu_limit         = fd_ulong_sat_sub( cu_limit,         cu      );
+    byte_limit       = fd_ulong_sat_sub( byte_limit,       bytes   );
+    microblock_limit = fd_ulong_sat_sub( microblock_limit, txn_cnt );
+    alloc_limit      = fd_ulong_sat_sub( alloc_limit,      alloc   );
+    iter = end;
   }
 
   /* Removed last first, as fd_pack_try_schedule_bundle clears it */
   for( ulong i=0UL; i<inserted_cnt; i++ ) acct_uses_remove( pack->bundle_temp_map, inserted[ inserted_cnt-i-1UL ] );
   FD_TEST( acct_uses_key_cnt( pack->bundle_temp_map )==0UL );
-  return result;
+  return found;
 }

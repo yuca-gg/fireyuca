@@ -28,6 +28,8 @@ yucacl_result_start( fd_execle_tile_t const * ctx,
   res->execution_success = 1U;
   res->ord               = ctx->_yucacl.ord;
   res->queue_us          = ctx->_yucacl.queue_us;
+  res->not_ready_us      = ctx->_yucacl.not_ready_us;
+  res->head_us           = ctx->_yucacl.head_us;
   return 1;
 }
 

@@ -120,6 +120,8 @@ ref_encode_results( pb_ostream_t *     stream,
     r.seq_id              = res->seq_id;
     r.leader_residence_us = ref_residence_us( sess, res, a->now );
     r.leader_queue_us     = res->queue_us;
+    r.leader_not_ready_us = res->not_ready_us;
+    r.leader_head_us      = res->head_us;
     if( FD_LIKELY( res->execution_success ) ) {
       r.which_result = yuca_types_AtomicTxnBatchResult_committed_tag;
       r.result.committed.transaction_results.funcs.encode = ref_encode_committed;
@@ -222,7 +224,9 @@ gen_result( fd_rng_t * rng ) {
     }
     break;
   }
-  res.queue_us = (ushort)val( rng, USHORT_MAX );
+  res.queue_us     = (ushort)val( rng, USHORT_MAX );
+  res.not_ready_us = (ushort)val( rng, USHORT_MAX );
+  res.head_us      = (ushort)val( rng, USHORT_MAX );
   return res;
 }
 
@@ -324,7 +328,7 @@ main( int     argc,
       res->consumed_cus[ j ] = UINT_MAX; res->feepayer_balance[ j ] = ULONG_MAX; res->loaded_accounts_data_size[ j ] = UINT_MAX;
       res->sanitize_success[ j ] = 1U;
     }
-    res->queue_us = USHORT_MAX;
+    res->queue_us = res->not_ready_us = res->head_us = USHORT_MAX;
     sess->residence[ res->seq_id & (FD_YUCACL_RESIDENCE_CNT-1UL) ] = (fd_yucacl_residence_t){ .seq_id = res->seq_id, .scheduler_gen = sess->scheduler_gen, .rx_ns = 1L };
   }
   ulong max_sz = check( FD_YUCACL_RESULTS_PER_MSG, now );
@@ -336,7 +340,7 @@ main( int     argc,
     *res = i&1UL ? fd_yucacl_result_sched_err( res->seq_id, sess->scheduler_gen, 0UL, FD_YUCACL_TXN_MAX, USHORT_MAX-1 ) :
                    fd_yucacl_result_base     ( res->seq_id, sess->scheduler_gen, 0UL, FD_YUCACL_TXN_MAX );
     fd_yucacl_result_mark_sanitize_success_all( res );
-    res->queue_us = USHORT_MAX;
+    res->queue_us = res->not_ready_us = res->head_us = USHORT_MAX;
   }
   FD_TEST( check( FD_YUCACL_RESULTS_PER_MSG, now )<=FD_YUCACL_RESULT_MSG_MAX );
 
@@ -348,6 +352,17 @@ main( int     argc,
   FD_TEST( ref_buf[ q_sz-3UL ]==0x28 && ref_buf[ q_sz-2UL ]==0xd2 && ref_buf[ q_sz-1UL ]==0x09 );
   sess->result[ 0 ].queue_us = 0;
   FD_TEST( check( 1UL, now )==q_sz-3UL );
+
+  /* Its two parts at the head are fields 6 and 7, after it, and a 0 is
+     not written */
+  sess->result[ 0 ].queue_us     = 1234;
+  sess->result[ 0 ].not_ready_us = 300;
+  sess->result[ 0 ].head_us      = 5;
+  ulong h_sz = check( 1UL, now );
+  FD_TEST( h_sz==q_sz+5UL && ref_buf[ q_sz-3UL ]==0x28 );
+  FD_TEST( ref_buf[ q_sz ]==0x30 && ref_buf[ q_sz+1UL ]==0xac && ref_buf[ q_sz+2UL ]==0x02 && ref_buf[ q_sz+3UL ]==0x38 && ref_buf[ q_sz+4UL ]==0x05 );
+  sess->result[ 0 ].not_ready_us = 0;
+  FD_TEST( check( 1UL, now )==q_sz+2UL );
 
   /* Random counts and heads */
   for( ulong r=0UL; r<iter; r++ ) {

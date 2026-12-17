@@ -52,9 +52,11 @@ fd_yucacl_bundle_push( fd_yucacl_tile_t *         ctx,
     ctx->metrics.bundle_dropped[ FD_METRICS_ENUM_YUCACL_BUNDLE_DROP_V_QUEUE_FULL_IDX ]++;
   }
   fd_yucacl_bundle_t * slot = &ctx->bundle_queue[ (ctx->bundle_head+ctx->bundle_cnt) % FD_YUCACL_BUNDLE_QUEUE_DEPTH ];
-  slot->bundle_id  = bundle->bundle_id;
-  slot->txn_cnt    = txn_cnt;
-  slot->commission = bundle->commission;
+  slot->bundle_id      = bundle->bundle_id;
+  slot->txn_cnt        = txn_cnt;
+  slot->commission     = bundle->commission;
+  slot->be_rx_delay_us = bundle->be_rx_delay_us;
+  slot->rx_ns          = bundle->rx_ns;
   fd_memcpy( slot->commission_pubkey, bundle->commission_pubkey, 32UL );
   for( ulong i=0UL; i<txn_cnt; i++ ) {
     slot->txn[ i ].payload_sz = bundle->txn[ i ].payload_sz;
@@ -64,15 +66,16 @@ fd_yucacl_bundle_push( fd_yucacl_tile_t *         ctx,
 }
 
 /* fd_yucacl_bundle_encode encodes the queue head as a
-   ForwardBundlesMessage into bundle_pb.  Returns its size, 0 if it does
-   not encode. */
+   ForwardBundlesMessage into bundle_pb, its hold_us measured to now.
+   Returns its size, 0 if it does not encode.  The ForwardedBundle is
+   encoded as the member it is, not through the message's union, which
+   the ForwardedTransactions member makes twice its size to zero. */
 
 static ulong
-fd_yucacl_bundle_encode( fd_yucacl_tile_t * ctx ) {
+fd_yucacl_bundle_encode( fd_yucacl_tile_t * ctx,
+                         long               now ) {
   fd_yucacl_bundle_t const * bundle = &ctx->bundle_queue[ ctx->bundle_head ];
-  yuca_api_ForwardBundlesMessage msg = yuca_api_ForwardBundlesMessage_init_zero;
-  msg.which_msg = yuca_api_ForwardBundlesMessage_forwarded_bundle_tag;
-  yuca_types_ForwardedBundle * fb = &msg.msg.forwarded_bundle;
+  yuca_types_ForwardedBundle fb[1] = { yuca_types_ForwardedBundle_init_zero };
   fb->packets_count = (pb_size_t)bundle->txn_cnt;
   for( ulong i=0UL; i<bundle->txn_cnt; i++ ) {
     ulong               sz  = bundle->txn[ i ].payload_sz;
@@ -88,9 +91,12 @@ fd_yucacl_bundle_encode( fd_yucacl_tile_t * ctx ) {
   fb->bundle_id  = bundle->bundle_id;
   fb->commission = bundle->commission;
   fd_base58_encode_32( bundle->commission_pubkey, NULL, fb->commission_pubkey );
+  fb->be_rx_delay_us = bundle->be_rx_delay_us;
+  fb->hold_us        = bundle->rx_ns ? (uint)fd_ulong_min( (ulong)fd_long_max( now-bundle->rx_ns, 0L )/1000UL, UINT_MAX ) : 0U;
 
   pb_ostream_t os = pb_ostream_from_buffer( ctx->bundle_pb, sizeof(ctx->bundle_pb) );
-  if( FD_UNLIKELY( !pb_encode( &os, &yuca_api_ForwardBundlesMessage_msg, &msg ) ) ) return 0UL;
+  if( FD_UNLIKELY( !pb_encode_tag( &os, PB_WT_STRING, yuca_api_ForwardBundlesMessage_forwarded_bundle_tag ) ||
+                   !pb_encode_submessage( &os, &yuca_types_ForwardedBundle_msg, fb ) ) ) return 0UL;
   return os.bytes_written;
 }
 
@@ -101,9 +107,10 @@ fd_yucacl_bundle_encode( fd_yucacl_tile_t * ctx ) {
 
 static void
 fd_yucacl_bundle_send( fd_yucacl_tile_t *    ctx,
-                       fd_yucacl_session_t * sess ) {
+                       fd_yucacl_session_t * sess,
+                       long                  now ) {
   if( FD_UNLIKELY( !ctx->bundle_pb_sz ) ) {
-    ctx->bundle_pb_sz = fd_yucacl_bundle_encode( ctx );
+    ctx->bundle_pb_sz = fd_yucacl_bundle_encode( ctx, now );
     if( FD_UNLIKELY( !ctx->bundle_pb_sz ) ) {
       FD_LOG_WARNING(( "yucacl: dropping bundle %lu: it does not encode", ctx->bundle_queue[ ctx->bundle_head ].bundle_id ));
       ctx->metrics.bundle_dropped[ FD_METRICS_ENUM_YUCACL_BUNDLE_DROP_V_MALFORMED_IDX ]++;
@@ -158,7 +165,7 @@ fd_yucacl_bundle_step( fd_yucacl_session_t * sess,
   /* The queue goes to the active session only */
   while( sess->idx==ctx->active_idx && ctx->bundle_cnt ) {
     ulong cnt = ctx->bundle_cnt;
-    fd_yucacl_bundle_send( ctx, sess );
+    fd_yucacl_bundle_send( ctx, sess, now );
     if( cnt==ctx->bundle_cnt ) break;
     busy = 1;
   }

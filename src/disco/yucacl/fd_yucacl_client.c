@@ -83,6 +83,7 @@ fd_yucacl_close( fd_yucacl_session_t * sess,
   sess->config_wait    = 0;
   sess->config_ok      = 0;
   sess->standby        = 0;
+  sess->caps           = 0UL;
   sess->pong_pending   = 0;
   memset( sess->rtt, 0, sizeof(fd_rtt_estimate_t) ); /* the RTT gauges are this connection's */
   fd_yucacl_bundle_close( sess );
@@ -268,6 +269,7 @@ fd_yucacl_client_leader_state( fd_yucacl_tile_t *               ctx,
     ctx->leader_unsent    = ctx->leader_owned && pub_ticks;
   }
   fd_yucacl_ingress_leader( ctx, state->slot, state->slot_end_ns, ctx->leader_owned );
+  if( FD_UNLIKELY( new_slot ) ) fd_yucacl_report_open( ctx, state->slot );
   ctx->leader_state   = *state;
   ctx->leader_pending = ctx->leader_owned;
   if( FD_UNLIKELY( !ctx->leader_owned ) ) {
@@ -424,6 +426,7 @@ fd_yucacl_session_drive( fd_yucacl_session_t * sess,
   now = fd_yucacl_now( ctx );
   *charge_busy |= fd_yucacl_session_step( sess, now );
   *charge_busy |= fd_yucacl_bundle_step( sess, now );
+  *charge_busy |= fd_yucacl_txn_step( sess, now );
   *charge_busy |= fd_yucacl_ping( sess, now );
 
   if( fd_grpc_client_tx_pending( sess->grpc_client ) &&
@@ -436,8 +439,9 @@ fd_yucacl_session_drive( fd_yucacl_session_t * sess,
 ulong
 fd_yucacl_client_step( fd_yucacl_tile_t * ctx,
                        ulong              drive_mask ) {
-  if( FD_UNLIKELY( ctx->halted || !ctx->enabled ) ) return 0UL;
   long  now  = fd_yucacl_now( ctx );
+  fd_yucacl_report_step( ctx, now ); /* first: a report due is the tile's deadline, with or without sessions */
+  if( FD_UNLIKELY( ctx->halted || !ctx->enabled ) ) return 0UL;
   ulong busy = 0UL;
   for( ulong i=0UL; i<ctx->session_cnt; i++ ) {
     if( !( drive_mask & (1UL<<i) ) ) continue;
@@ -651,6 +655,8 @@ fd_yucacl_metrics_write( fd_yucacl_tile_t * ctx ) {
   FD_MCNT_ENUM_COPY  ( YUCACL, BUNDLE_SENT,          m->bundle_sent          );
   FD_MCNT_ENUM_COPY  ( YUCACL, BUNDLE_STREAM_FULL,   m->bundle_stream_full   );
   FD_MCNT_ENUM_COPY  ( YUCACL, BUNDLE_DROPPED,       m->bundle_dropped       );
+  FD_MCNT_ENUM_COPY  ( YUCACL, LOCAL_TXN,            m->local_txn            );
+  FD_MCNT_ENUM_COPY  ( YUCACL, SLOT_REPORT,          m->slot_report          );
   ulong bundle_active[ FD_YUCACL_BUNDLE_STREAM_MAX ] = {0};
   for( ulong i=0UL; i<FD_YUCACL_BUNDLE_STREAM_MAX && ctx->active_idx!=ULONG_MAX; i++ ) bundle_active[ i ] = !!ctx->session[ ctx->active_idx ].bundle_stream[ i ];
   FD_MGAUGE_ENUM_COPY( YUCACL, BUNDLE_STREAM_ACTIVE, bundle_active           );
@@ -972,9 +978,13 @@ fd_yucacl_refresh_active( fd_yucacl_tile_t * ctx ) {
      - The Jito bundles go to the active session's ForwardBundles
        streams (fd_yucacl_bundle_step), open on both sessions; what
        waits goes to the next active one, and what comes while none is
-       active is dropped. */
+       active is dropped.
+     - The leader's own transactions waiting for prev are dropped
+       (fd_yucacl_txn_flush): next gets those pack drops from its own
+       block on. */
 
   fd_yucacl_leader_disown( ctx );
+  fd_yucacl_txn_flush( ctx );
   if( prev!=ULONG_MAX ) fd_yucacl_block_release( ctx );
 }
 
@@ -1026,6 +1036,7 @@ fd_yucacl_on_challenge( fd_yucacl_session_t * sess,
      FD_YUCACL_HOLD_SLOTS_AHEAD ahead, until that slot and runs it only
      there */
   sess->proof.holds_later_slot_batches = FD_YUCACL_HOLD_SLOTS_AHEAD>0UL;
+  sess->proof.capabilities             = FD_YUCACL_CAP_FORWARD_TXNS | FD_YUCACL_CAP_SLOT_REPORT;
   sess->proof_ready = 1;
 }
 
@@ -1089,6 +1100,7 @@ fd_yucacl_on_scheduler( fd_yucacl_session_t * sess,
       FD_LOG_NOTICE(( "yucacl: the " FD_YUCACL_BUILDER_FMT " says it is %s", FD_YUCACL_BUILDER_ARGS( sess ), standby ? "standby" : "active" ));
     }
     sess->standby = standby;
+    sess->caps    = resp.versioned_msg.v0.resp.heart_beat.capabilities;
     fd_yucacl_refresh_active( ctx );
     break;
   }

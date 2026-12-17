@@ -4,7 +4,7 @@
 #include "fd_yucacl_private.h"
 #include "../../ballet/pb/fd_pb_wire.h"
 
-static fd_yucacl_session_t *
+fd_yucacl_session_t *
 fd_yucacl_result_session( fd_yucacl_tile_t * ctx,
                           ushort             gen ) {
   fd_yucacl_session_t * sess = NULL;
@@ -265,7 +265,9 @@ fd_yucacl_results_encode( fd_yucacl_session_t const * sess,
                  fd_yucacl_pb_len_sz ( w->kind==FD_METRICS_ENUM_YUCACL_RESULT_V_COMMITTED_IDX ? yuca_types_AtomicTxnBatchResult_committed_tag :
                                                                                                yuca_types_AtomicTxnBatchResult_not_committed_tag, body_sz ) +
                  fd_yucacl_pb_uint_sz( yuca_types_AtomicTxnBatchResult_leader_residence_us_tag, w->residence_us ) +
-                 fd_yucacl_pb_uint_sz( yuca_types_AtomicTxnBatchResult_leader_queue_us_tag,     res->queue_us   );
+                 fd_yucacl_pb_uint_sz( yuca_types_AtomicTxnBatchResult_leader_queue_us_tag,     res->queue_us   ) +
+                 fd_yucacl_pb_uint_sz( yuca_types_AtomicTxnBatchResult_leader_not_ready_us_tag, res->not_ready_us ) +
+                 fd_yucacl_pb_uint_sz( yuca_types_AtomicTxnBatchResult_leader_head_us_tag,      res->head_us      );
     multi_sz += fd_yucacl_pb_len_sz( yuca_types_MultipleAtomicTxnBatchResult_results_tag, w->sz );
   }
   ulong v0_sz = fd_yucacl_pb_len_sz( yuca_api_SchedulerMessageV0_multiple_atomic_txn_batch_result_tag, multi_sz );
@@ -313,6 +315,8 @@ fd_yucacl_results_encode( fd_yucacl_session_t const * sess,
     }
     p = fd_yucacl_pb_uint( p, yuca_types_AtomicTxnBatchResult_leader_residence_us_tag, w->residence_us );
     p = fd_yucacl_pb_uint( p, yuca_types_AtomicTxnBatchResult_leader_queue_us_tag,     res->queue_us   );
+    p = fd_yucacl_pb_uint( p, yuca_types_AtomicTxnBatchResult_leader_not_ready_us_tag, res->not_ready_us );
+    p = fd_yucacl_pb_uint( p, yuca_types_AtomicTxnBatchResult_leader_head_us_tag,      res->head_us      );
   }
   return sz;
 }

@@ -38,6 +38,8 @@ struct fd_txn_yucacl {
   uchar  revert_on_error;
   uint   ord;             /* the number pack gave the batch when it scheduled it (fd_yucacl.h), on its first member */
   ushort queue_us;        /* its arrival to that scheduling (fd_yucacl_result_t's queue_us), on its first member */
+  ushort not_ready_us;    /* fd_yucacl_result_t's not_ready_us, on its first member */
+  ushort head_us;         /* fd_yucacl_result_t's head_us, on its first member */
 };
 
 typedef struct fd_txn_yucacl fd_txn_yucacl_t;

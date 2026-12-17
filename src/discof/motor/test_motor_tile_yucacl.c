@@ -355,7 +355,9 @@ test_committed( void ) {
   test_txn( &txns[ 0 ], 13, 1, 0 );
   res = test_committed_res( 43U );
   res.ord      = 77U;
-  res.queue_us = 1234;
+  res.queue_us     = 1234;
+  res.not_ready_us = 56;
+  res.head_us      = 78;
   FD_TEST( !test_frag( LEADER_SLOT, 1U, test_microblock( chunk, txns, 1UL, &res ) ) );
   FD_TEST( seqs[ OUT_SHRED ]==2UL && seqs[ OUT_YUCACL ]==2UL && seqs[ OUT_EXEC ]==2UL );
   fd_yucacl_result_t const * out = test_result( 1UL );
@@ -363,6 +365,7 @@ test_committed( void ) {
   FD_TEST( !out->execution_success && out->scheduling_error==yuca_types_SchedulingError_POH_TIMEOUT );
   /* its answer number and queue time kept, the number in the sig, not a COMMITTED */
   FD_TEST( out->ord==77U && out->queue_us==1234 && mcaches[ OUT_YUCACL ][ 1 ].sig==FD_YUCACL_RESULT_SIG( 3, 77U, 0 ) );
+  FD_TEST( out->not_ready_us==56 && out->head_us==78 );
   FD_TEST( mcaches[ OUT_YUCACL ][ 0 ].sig==FD_YUCACL_RESULT_SIG( 3, 0U, 1 ) );
   test_exec( 1UL, FD_YUCACL_EXECUTED_TXN_UNLANDED, 13 );
   FD_TEST( ctx->yucacl->result_published==1UL && ctx->yucacl->stale_answered==1UL );

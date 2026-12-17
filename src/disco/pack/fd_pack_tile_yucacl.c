@@ -13,12 +13,16 @@
    - The builder's batches arrive from resolv:0, in order, and go into
      pack as bundles (fd_pack_yucacl.h), tracked here
      (pack_yucacl_work_t) until they land.  Pack schedules only them,
-     strictly in their order, an atomic one whole or not at all, every
+     in their order, an atomic one whole or not at all, every
      idle execle taking the head; the tip crank stays local.
-     None runs before every batch that came before it ran or was
-     answered, the answer published: one that does not fit the
-     block holds the head while cost in flight could make room, then is
-     answered with the cost error (pack_tile_yucacl_schedule_done).
+     None runs before a batch that came before it and shares an account
+     with it that either writes ran or was answered, the answer
+     published: the builder ran them in that order.  One that shares
+     none with the batches before it runs ahead of a head that waits
+     for an account in use (pack_tile_yucacl_overtake), the block being
+     the same either way.  A head that does not fit the
+     block holds every batch while cost in flight could make room, then
+     is answered with the cost error (pack_tile_yucacl_schedule_done).
    - The validator's own transactions are dropped (gossip
      advertises the builder's TPU).  The Block Engine's bundles, which the
      bundle tile also tees to the builder, are deleted when the builder
@@ -85,6 +89,13 @@ pack_tile_yucacl_now_ns( fd_pack_ctx_t const * ctx ) {
 
 #define PACK_YUCACL_WAIT( v ) FD_METRICS_ENUM_YUCACL_BATCH_WAIT_V_##v##_IDX
 
+/* pack_tile_yucacl_us: ns in microseconds, saturated */
+
+static inline ushort
+pack_tile_yucacl_us( ulong ns ) {
+  return (ushort)fd_ulong_min( ns/1000UL, USHORT_MAX );
+}
+
 /* pack_tile_yucacl_first_outcome samples the first outcome in pack
    (dropped, for any reason) of a batch pack never tracked, its message
    having arrived at rx_ns (0 if unknown): all of its wait is the
@@ -96,7 +107,9 @@ pack_tile_yucacl_now_ns( fd_pack_ctx_t const * ctx ) {
    the yucacl tile's clock is not ahead of pack's by more than the
    pipeline (a part under 0 counts 0).  Both return the sample in
    microseconds, saturated, for the result's queue_us (fd_yucacl.h), 0
-   if unknown. */
+   if unknown.  pack_tile_yucacl_work_outcome also sets *not_ready_us
+   and *head_us to the result's parts of that name: the batch's time at
+   the head by what it waited on, 0 for a batch never timed there. */
 
 static inline ushort
 pack_tile_yucacl_first_outcome( fd_pack_ctx_t * ctx,
@@ -105,15 +118,19 @@ pack_tile_yucacl_first_outcome( fd_pack_ctx_t * ctx,
   ulong wait = (ulong)fd_long_max( pack_tile_yucacl_now_ns( ctx )-rx_ns, 0L );
   fd_histf_sample( ctx->yucacl_rx_to_first_outcome, wait );
   ctx->yucacl_wait_ns[ PACK_YUCACL_WAIT( PIPELINE ) ] += wait;
-  return (ushort)fd_ulong_min( wait/1000UL, USHORT_MAX );
+  return pack_tile_yucacl_us( wait );
 }
 
 static inline ushort
 pack_tile_yucacl_work_outcome( fd_pack_ctx_t * ctx,
-                               ulong           work_idx ) {
+                               ulong           work_idx,
+                               ushort *        not_ready_us,
+                               ushort *        head_us ) {
   pack_yucacl_work_t const * work = &ctx->yucacl_work[ work_idx ];
   int head = work_idx==ctx->yucacl_head_idx;
   if( head ) ctx->yucacl_head_idx = ULONG_MAX;
+  *not_ready_us = 0;
+  *head_us      = 0;
   if( FD_UNLIKELY( work->rx_ns<=0L ) ) return 0;
   long  now_ns = pack_tile_yucacl_now_ns( ctx );
   ulong total  = (ulong)fd_long_max( now_ns-work->rx_ns, 0L );
@@ -124,10 +141,12 @@ pack_tile_yucacl_work_outcome( fd_pack_ctx_t * ctx,
     wait[ PACK_YUCACL_WAIT( QUEUED ) ] += (ulong)fd_long_max( ctx->yucacl_head_ns-work->insert_ns, 0L );
     ctx->yucacl_head_acc[ ctx->yucacl_head_state ] += (ulong)fd_long_max( now_ns-ctx->yucacl_head_state_ns, 0L );
     for( ulong i=0UL; i<FD_METRICS_ENUM_YUCACL_BATCH_WAIT_CNT; i++ ) wait[ i ] += ctx->yucacl_head_acc[ i ];
+    *not_ready_us = pack_tile_yucacl_us( ctx->yucacl_head_acc[ PACK_YUCACL_WAIT( NOT_READY ) ]+ctx->yucacl_head_acc[ PACK_YUCACL_WAIT( EXECLE_BUSY  ) ] );
+    *head_us      = pack_tile_yucacl_us( ctx->yucacl_head_acc[ PACK_YUCACL_WAIT( CONFLICT  ) ]+ctx->yucacl_head_acc[ PACK_YUCACL_WAIT( DOES_NOT_FIT ) ] );
   } else {
     wait[ PACK_YUCACL_WAIT( QUEUED ) ] += (ulong)fd_long_max( now_ns-work->insert_ns, 0L );
   }
-  return (ushort)fd_ulong_min( total/1000UL, USHORT_MAX );
+  return pack_tile_yucacl_us( total );
 }
 
 static inline ulong
@@ -158,6 +177,19 @@ pack_tile_yucacl_head_wait( fd_pack_ctx_t * ctx,
   ctx->yucacl_head_state    = state;
   ctx->yucacl_head_state_ns = now_ns;
   return 1;
+}
+
+/* pack_tile_yucacl_head_busy: no execle is idle for the head.  A head
+   that waits on a conflict still does: the work it conflicts with is
+   in flight until an execle is idle again, and a batch that ran ahead
+   of it took the last one. */
+
+static inline void
+pack_tile_yucacl_head_busy( fd_pack_ctx_t * ctx ) {
+  if( FD_UNLIKELY( !pack_tile_yucacl_pending_cnt( ctx ) ) ) return;
+  ulong head = pack_yucacl_work_dlist_idx_peek_head( ctx->yucacl_pending, ctx->yucacl_work );
+  if( head==ctx->yucacl_head_idx && ctx->yucacl_head_state==PACK_YUCACL_WAIT( CONFLICT ) ) return;
+  pack_tile_yucacl_head_wait( ctx, PACK_YUCACL_WAIT( EXECLE_BUSY ) );
 }
 
 static inline int
@@ -376,7 +408,7 @@ pack_tile_yucacl_retire_pending_by_sig( fd_pack_ctx_t * ctx,
     if( FD_LIKELY( work_idx==ULONG_MAX ) ) break;
     pack_yucacl_work_t const * work = &ctx->yucacl_work[ work_idx ];
     fd_yucacl_result_t res = fd_yucacl_result_base( work->seq_id, work->scheduler_gen, work->max_schedule_slot, work->txn_cnt );
-    res.queue_us = pack_tile_yucacl_work_outcome( ctx, work_idx );
+    res.queue_us = pack_tile_yucacl_work_outcome( ctx, work_idx, &res.not_ready_us, &res.head_us );
     pack_tile_yucacl_work_remove( ctx, work_idx );
     /* the rest of the batch goes too */
     fd_yucacl_result_mark_not_committed_txn_error( &res, matched_idx, yuca_types_TransactionErrorReason_ALREADY_PROCESSED );
@@ -414,9 +446,8 @@ pack_tile_yucacl_evict_pending( fd_pack_ctx_t * ctx,
     }
 
     /* Delete it from pack at once; its result waits in the queue */
-    ushort queue_us = pack_tile_yucacl_work_outcome( ctx, src );
     fd_yucacl_result_t res = fd_yucacl_result_base( work->seq_id, work->scheduler_gen, work->max_schedule_slot, work->txn_cnt );
-    res.queue_us = queue_us;
+    res.queue_us = pack_tile_yucacl_work_outcome( ctx, src, &res.not_ready_us, &res.head_us );
     if( by_pack ) {
       /* Pack dropped it to make room: as an insert that lost on priority */
       res.scheduling_error = yuca_types_SchedulingError_CONTAINER_FULL;
@@ -555,7 +586,8 @@ pack_tile_yucacl_sync_gen_slow( fd_pack_ctx_t * ctx,
       pack_yucacl_work_t const * work = &ctx->yucacl_work[ work_idx ];
       ulong deleted = fd_pack_delete_yucacl_bundle( ctx->pack, (fd_ed25519_sig_t const *)(void const *)work->sig[ 0 ], work->seq_id, work->scheduler_gen );
       FD_MCNT_INC( PACK, TXN_EVICTED, deleted );
-      pack_tile_yucacl_work_outcome( ctx, work_idx );
+      ushort not_ready_us, head_us; /* dropped unanswered */
+      pack_tile_yucacl_work_outcome( ctx, work_idx, &not_ready_us, &head_us );
       pack_tile_yucacl_work_remove( ctx, work_idx );
       ctx->yucacl_dropped[ FD_METRICS_ENUM_YUCACL_PACK_DROP_V_HANDBACK_IDX ]++;
     }
@@ -574,6 +606,66 @@ pack_tile_yucacl_sync_gen( fd_pack_ctx_t * ctx ) {
   ulong gen_state = fd_fseq_query( ctx->yucacl_gen );
   if( FD_LIKELY( (ushort)(gen_state>>1)==ctx->yucacl_ownership_gen && !(gen_state & 1UL) ) ) return;
   pack_tile_yucacl_sync_gen_slow( ctx, gen_state );
+}
+
+/* pack_tile_yucacl_slot_open starts the leader slot's fd_yucacl_slot_t
+   as the slot opens: the local transactions dropped and their sampled
+   signatures count from here (those dropped while another validator
+   led are no slot's).  pack_tile_yucacl_slot_close fills the rest as
+   the slot ends: the batches' counts since the last slot closed (a
+   slot's batches come from before it opens).  It is published at the
+   next credit (pack_tile_yucacl_slot_publish); one still waiting then
+   (a slot that opened and ended with no credit between) keeps its
+   slot, and its counts go with the next. */
+
+FD_STATIC_ASSERT( sizeof(((fd_yucacl_slot_t *)0)->local_dropped)==sizeof(((fd_pack_ctx_t *)0)->yucacl_local_dropped), yucacl_slot_local_dropped );
+FD_STATIC_ASSERT( sizeof(((fd_yucacl_slot_t *)0)->batch        )==sizeof(((fd_pack_ctx_t *)0)->yucacl_batch        ), yucacl_slot_batch         );
+FD_STATIC_ASSERT( sizeof(((fd_yucacl_slot_t *)0)->wait_ns      )==sizeof(((fd_pack_ctx_t *)0)->yucacl_wait_ns      ), yucacl_slot_wait_ns       );
+FD_STATIC_ASSERT( sizeof(((fd_yucacl_slot_t *)0)->head_conflict)==sizeof(((fd_pack_ctx_t *)0)->yucacl_head_conflict), yucacl_slot_head_conflict );
+
+static inline void
+pack_tile_yucacl_slot_open( fd_pack_ctx_t * ctx ) {
+  if( FD_UNLIKELY( !ctx->yucacl_slot_out.mem ) ) return;
+  fd_memcpy( ctx->yucacl_slot_base->local_dropped, ctx->yucacl_local_dropped, sizeof(ctx->yucacl_slot_base->local_dropped) );
+  if( FD_LIKELY( !ctx->yucacl_slot_due ) ) ctx->yucacl_slot->sig_sampled = 0UL;
+}
+
+static inline void
+pack_tile_yucacl_slot_close( fd_pack_ctx_t * ctx ) {
+  if( FD_UNLIKELY( !ctx->yucacl_slot_out.mem || ctx->yucacl_slot_due ) ) return;
+  fd_yucacl_slot_t * slot = ctx->yucacl_slot;
+  fd_yucacl_slot_t * base = ctx->yucacl_slot_base;
+# define DELTA( dst, cum ) do {                                  \
+    for( ulong i=0UL; i<sizeof(slot->dst)/sizeof(ulong); i++ ) { \
+      slot->dst[ i ] = (cum)[ i ]-base->dst[ i ];                \
+      base->dst[ i ] = (cum)[ i ];                               \
+    }                                                            \
+  } while(0)
+  DELTA( local_dropped, ctx->yucacl_local_dropped );
+  DELTA( batch,         ctx->yucacl_batch         );
+  DELTA( wait_ns,       ctx->yucacl_wait_ns       );
+  DELTA( head_conflict, ctx->yucacl_head_conflict );
+# undef DELTA
+  slot->slot                    = ctx->leader_slot;
+  slot->owned                   = (uchar)!!ctx->yucacl_override;
+  slot->first_schedule_delay_ns = ctx->yucacl_first_schedule_ns ? fd_long_max( ctx->yucacl_first_schedule_ns-ctx->yucacl_became_leader_ns, 0L ) : 0L;
+  ctx->yucacl_slot_due          = 1;
+}
+
+/* pack_tile_yucacl_slot_publish publishes the fd_yucacl_slot_t of the
+   leader slot that ended, if one waits.  yucacl_slot has no
+   reliable consumer: it takes no credit. */
+
+static inline void
+pack_tile_yucacl_slot_publish( fd_pack_ctx_t *     ctx,
+                               fd_stem_context_t * stem ) {
+  if( FD_LIKELY( !ctx->yucacl_slot_due ) ) return;
+  fd_pack_out_ctx_t * out = &ctx->yucacl_slot_out;
+  *(fd_yucacl_slot_t *)fd_chunk_to_laddr( out->mem, out->chunk ) = *ctx->yucacl_slot;
+  fd_stem_publish( stem, out->out_idx, 0UL, out->chunk, sizeof(fd_yucacl_slot_t), 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
+  out->chunk = fd_dcache_compact_next( out->chunk, sizeof(fd_yucacl_slot_t), out->chunk0, out->wmark );
+  ctx->yucacl_slot->sig_sampled = 0UL;
+  ctx->yucacl_slot_due          = 0;
 }
 
 /* pack_tile_yucacl_end_slot is the yucacl part of ending a leader slot,
@@ -602,6 +694,7 @@ pack_tile_yucacl_end_slot( fd_pack_ctx_t * ctx ) {
   if( FD_UNLIKELY( !pack_tile_yucacl_kept_past_slot_end( ctx, ctx->yucacl_cur->max_schedule_slot ) ) ) {
     pack_tile_yucacl_abandon_cur( ctx, PACK_YUCACL_ABANDON_SLOT_END );
   }
+  pack_tile_yucacl_slot_close( ctx );
 }
 
 /* pack_tile_yucacl_after_credit_begin: the start of each credit, the
@@ -620,6 +713,7 @@ pack_tile_yucacl_after_credit_begin( fd_pack_ctx_t *     ctx,
                                      fd_stem_context_t * stem,
                                      int *               charge_busy ) {
   pack_tile_yucacl_sync_gen( ctx );
+  pack_tile_yucacl_slot_publish( ctx, stem );
   int override = pack_tile_yucacl_override_active( ctx );
   if( FD_UNLIKELY( override && !ctx->yucacl_override && ctx->leader_slot!=ULONG_MAX ) ) {
     if( ctx->yucacl_deferred_slot!=ctx->leader_slot ) {
@@ -778,7 +872,7 @@ pack_tile_yucacl_scheduled( fd_pack_ctx_t * ctx,
   }
   ulong work_idx = pack_tile_yucacl_work_find( ctx, fd_txn_get_signatures( TXN(txnp), txnp->payload ), 0, NULL );
   if( FD_UNLIKELY( work_idx==ULONG_MAX ) ) return;
-  microblock->yucacl.queue_us = pack_tile_yucacl_work_outcome( ctx, work_idx );
+  microblock->yucacl.queue_us = pack_tile_yucacl_work_outcome( ctx, work_idx, &microblock->yucacl.not_ready_us, &microblock->yucacl.head_us );
   pack_yucacl_work_t * work = pack_tile_yucacl_work_mark_scheduled( ctx, work_idx );
   work->max_schedule_slot = ctx->leader_slot;
   /* a rebate made room for the head that waited for one */
@@ -814,44 +908,111 @@ pack_tile_yucacl_dnf_err( int reason ) {
    because a rebate made room during it.
 
    A schedule that scheduled nothing also says what the head waits on
-   (pack_tile_yucacl_head_wait, flags the schedule's): not ready, a
-   conflict with work in flight, or not fitting the block.  When it
-   starts waiting on a conflict, YucaclHeadConflict counts whether the
-   batch behind it could have run instead (fd_pack_yucacl_next_runnable,
-   once per such wait), the next batch only, and only one for this
-   slot. */
+   (pack_tile_yucacl_head_wait, flags the schedule's): not ready, not
+   fitting the block, or a conflict with work in flight, which
+   pack_tile_yucacl_overtake, called first, noted. */
 
-static void
-pack_tile_yucacl_head_conflict( fd_pack_ctx_t * ctx ) {
-  ulong next = pack_yucacl_work_dlist_iter_fwd_next( ctx->yucacl_head_idx, ctx->yucacl_pending, ctx->yucacl_work );
-  int   r    = FD_PACK_YUCACL_NEXT_NONE;
-  if( !pack_yucacl_work_dlist_iter_done( next, ctx->yucacl_pending, ctx->yucacl_work ) &&
-      ctx->yucacl_work[ next ].max_schedule_slot==ctx->leader_slot ) {
-    r = fd_pack_yucacl_next_runnable( ctx->pack );
+/* pack_tile_yucacl_overtake follows a schedule in client mode (flags
+   its own) that scheduled nothing for the execle bank_tile, and
+   returns the number of transactions it scheduled there in its place
+   (into microblock), 0 if none.  When the head, ready, waits for an
+   account in use by work in flight, the first later batch for this
+   slot that pack finds free to run ahead of every batch before it
+   (fd_pack_yucacl_peek_overtake) runs now.  Only then, the one wait
+   in which running it leaves the block as the builder built it:
+
+   - a head that is not ready (an answer unpublished, the slot not
+     open, a batch for a later slot) holds every batch, as before: no
+     batch runs before the answers ahead of it are out, nor in a slot
+     that is not its own;
+   - so does a head that does not fit the block: what fits a block
+     nearly full depends on what ran before, and the builder ran the
+     head first;
+   - and a batch for a later slot behind the head: the builder was told
+     it holds those behind it (holds_later_slot_batches).
+
+   The accounts compared are those pack resolved at insert, address
+   lookup tables included, as for every conflict pack checks.
+
+   The search is not repeated while nothing changed: only once per
+   wait of a head, and again after an input was read, a batch was
+   scheduled (yucacl_overtake_due) or an execle finished its work (the
+   idle ones are not those of the last search), which is all that can
+   free an account, make room in the block or add a batch.
+
+   YucaclHeadConflict counts, once per wait of a head on a conflict,
+   what the first search found: a batch that ran ahead, batches for
+   this slot behind the head and none free, or no batch for this slot
+   behind it.  YucaclOvertake counts every search. */
+
+static ulong
+pack_tile_yucacl_overtake( fd_pack_ctx_t * ctx,
+                           ulong           bank_tile,
+                           int             flags,
+                           fd_txn_e_t *    microblock ) {
+  if( FD_LIKELY( !fd_pack_yucacl_head_conflicts( ctx->pack ) ) ) return 0UL; /* only a ready head does */
+  if( FD_UNLIKELY( !pack_tile_yucacl_pending_cnt( ctx ) ) ) return 0UL;        /* the head is the Yuca initializer */
+  int new_wait = pack_tile_yucacl_head_wait( ctx, PACK_YUCACL_WAIT( CONFLICT ) );
+  if( FD_LIKELY( !new_wait && !ctx->yucacl_overtake_due && ctx->execle_idle_bitset==ctx->yucacl_overtake_idle ) ) return 0UL;
+  ctx->yucacl_overtake_due  = 0;
+  ctx->yucacl_overtake_idle = ctx->execle_idle_bitset;
+
+  ulong hint;
+  fd_txn_e_t const * candidate = fd_pack_yucacl_peek_overtake( ctx->pack, &hint );
+  int   runs = 0;
+  if( candidate ) {
+    ulong idx = pack_tile_yucacl_work_find( ctx, fd_txn_get_signatures( TXN(candidate->txnp), candidate->txnp->payload ), 0, NULL );
+    /* It runs if it and every batch it passes are for this slot: one
+       for a later slot holds those behind it wherever it waits */
+    ulong cur = ctx->yucacl_head_idx;
+    for( ulong k=0UL; k<FD_PACK_YUCACL_OVERTAKE_BATCH_MAX && idx!=ULONG_MAX; k++ ) {
+      cur = pack_yucacl_work_dlist_iter_fwd_next( cur, ctx->yucacl_pending, ctx->yucacl_work );
+      if( FD_UNLIKELY( pack_yucacl_work_dlist_iter_done( cur, ctx->yucacl_pending, ctx->yucacl_work ) ) ) break;
+      if( ctx->yucacl_work[ cur ].max_schedule_slot!=ctx->leader_slot ) break;
+      if( cur==idx ) {
+        runs = ctx->yucacl_work[ idx ].seq_id==candidate->yucacl.seq_id && ctx->yucacl_work[ idx ].scheduler_gen==candidate->yucacl.scheduler_gen;
+        break;
+      }
+    }
   }
-  ctx->yucacl_head_conflict[ r==FD_PACK_YUCACL_NEXT_RUNNABLE ? FD_METRICS_ENUM_YUCACL_HEAD_CONFLICT_V_NEXT_RUNNABLE_IDX :
-                             r==FD_PACK_YUCACL_NEXT_BLOCKED  ? FD_METRICS_ENUM_YUCACL_HEAD_CONFLICT_V_NEXT_BLOCKED_IDX  :
-                                                               FD_METRICS_ENUM_YUCACL_HEAD_CONFLICT_V_NO_NEXT_IDX ]++;
+  if( new_wait ) {
+    ulong next = pack_yucacl_work_dlist_iter_fwd_next( ctx->yucacl_head_idx, ctx->yucacl_pending, ctx->yucacl_work );
+    int   none = pack_yucacl_work_dlist_iter_done( next, ctx->yucacl_pending, ctx->yucacl_work ) ||
+                 ctx->yucacl_work[ next ].max_schedule_slot!=ctx->leader_slot;
+    ctx->yucacl_head_conflict[ runs ? FD_METRICS_ENUM_YUCACL_HEAD_CONFLICT_V_NEXT_RUNNABLE_IDX :
+                               none ? FD_METRICS_ENUM_YUCACL_HEAD_CONFLICT_V_NO_NEXT_IDX       :
+                                      FD_METRICS_ENUM_YUCACL_HEAD_CONFLICT_V_NEXT_BLOCKED_IDX ]++;
+  }
+  if( FD_LIKELY( !runs ) ) {
+    ctx->yucacl_overtake[ FD_METRICS_ENUM_YUCACL_OVERTAKE_V_NONE_IDX ]++;
+    return 0UL;
+  }
+  ulong cnt = fd_pack_schedule_next_microblock_with_bundle_hint( ctx->pack, CUS_PER_MICROBLOCK, bank_tile, flags, hint, microblock );
+  ctx->yucacl_overtake_tried = 1; /* that schedule's failure, if any, is not the head's */
+  ctx->yucacl_overtake[ cnt ? FD_METRICS_ENUM_YUCACL_OVERTAKE_V_RAN_IDX : FD_METRICS_ENUM_YUCACL_OVERTAKE_V_REFUSED_IDX ]++;
+  return cnt;
 }
 
 static void
 pack_tile_yucacl_schedule_done( fd_pack_ctx_t * ctx,
                                 ulong           cnt,
                                 int             flags ) {
-  if( !cnt ) {
+  int tried = ctx->yucacl_overtake_tried;
+  ctx->yucacl_overtake_tried = 0;
+  if( FD_LIKELY( cnt ) ) ctx->yucacl_overtake_due = 1;
+  if( !cnt && !tried && !fd_pack_yucacl_head_conflicts( ctx->pack ) ) {
     ulong dnf_idx;
     int state = !(flags & FD_PACK_SCHEDULE_YUCA_READY)                                    ? PACK_YUCACL_WAIT( NOT_READY    ) :
-                fd_pack_yucacl_head_conflicts( ctx->pack )                                ? PACK_YUCACL_WAIT( CONFLICT     ) :
                 fd_pack_yucacl_does_not_fit( ctx->pack, &dnf_idx )!=FD_PACK_YUCACL_DNF_NONE ? PACK_YUCACL_WAIT( DOES_NOT_FIT ) :
                                                                                             PACK_YUCACL_WAIT( NOT_READY    );
-    if( pack_tile_yucacl_head_wait( ctx, state ) && state==PACK_YUCACL_WAIT( CONFLICT ) ) pack_tile_yucacl_head_conflict( ctx );
+    pack_tile_yucacl_head_wait( ctx, state );
   }
   int idle = ctx->execle_idle_bitset==fd_ulong_mask_lsb( (int)ctx->execle_cnt );
   if( FD_LIKELY( cnt || !idle ) ) {
     ctx->yucacl_dnf_idle_ns = 0L;
     ctx->yucacl_dnf_held    = ULONG_MAX;
   }
-  if( FD_LIKELY( cnt ) ) return;
+  if( FD_LIKELY( cnt || tried ) ) return;
 
   ulong txn_idx;
   int   reason = fd_pack_yucacl_does_not_fit( ctx->pack, &txn_idx );
@@ -886,20 +1047,38 @@ pack_tile_yucacl_schedule_done( fd_pack_ctx_t * ctx,
   fd_yucacl_result_mark_sanitize_success_all( &res );
   ulong deleted = fd_pack_delete_yucacl_bundle( ctx->pack, (fd_ed25519_sig_t const *)(void const *)work->sig[ 0 ], work->seq_id, work->scheduler_gen );
   FD_MCNT_INC( PACK, TXN_EVICTED, deleted );
-  res.queue_us = pack_tile_yucacl_work_outcome( ctx, work_idx );
+  res.queue_us = pack_tile_yucacl_work_outcome( ctx, work_idx, &res.not_ready_us, &res.head_us );
   pack_tile_yucacl_work_remove( ctx, work_idx );
   ctx->yucacl_dropped[ FD_METRICS_ENUM_YUCACL_PACK_DROP_V_DOES_NOT_FIT_IDX ]++;
   pack_tile_yucacl_enqueue_result( ctx, &res );
 }
 
-/* pack_tile_yucacl_drop_local_txn: in client mode a transaction of
-   the validator's own TPU is dropped: gossip advertises the builder's
-   TPU, which takes that traffic.  Those already pending stay. */
+/* pack_tile_yucacl_drop_local_txn: in client mode a transaction that
+   is neither a bundle member nor the builder's is dropped, counted by
+   its source_tpu (a FD_TXN_M_TPU_SOURCE_*): gossip advertises the
+   builder's TPU, which takes that traffic, and the yucacl tile forwards
+   a copy of what still comes here to a builder that takes it
+   (fd_yucacl_txn.c).  Those already pending stay.  The labels of
+   YucaclLocalDrop are in the order of the sources, so the source is
+   the index. */
+
+FD_STATIC_ASSERT( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_QUIC_IDX        ==FD_TXN_M_TPU_SOURCE_QUIC,   yucacl_local_drop );
+FD_STATIC_ASSERT( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_UDP_IDX         ==FD_TXN_M_TPU_SOURCE_UDP,    yucacl_local_drop );
+FD_STATIC_ASSERT( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_GOSSIP_IDX      ==FD_TXN_M_TPU_SOURCE_GOSSIP, yucacl_local_drop );
+FD_STATIC_ASSERT( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_BLOCK_ENGINE_IDX==FD_TXN_M_TPU_SOURCE_BUNDLE, yucacl_local_drop );
+FD_STATIC_ASSERT( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_OWN_SEND_IDX    ==FD_TXN_M_TPU_SOURCE_TXSEND, yucacl_local_drop );
 
 static inline int
-pack_tile_yucacl_drop_local_txn( fd_pack_ctx_t * ctx ) {
+pack_tile_yucacl_drop_local_txn( fd_pack_ctx_t * ctx,
+                                 uchar           source_tpu,
+                                 uchar const *   sig ) {
   if( FD_LIKELY( !ctx->yucacl_override ) ) return 0;
-  ctx->yucacl_local_dropped[ FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_TRANSACTION_IDX ]++;
+  ctx->yucacl_local_dropped[ fd_ulong_if( source_tpu<FD_METRICS_ENUM_YUCACL_LOCAL_DROP_CNT, source_tpu, FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_OTHER_IDX ) ]++;
+  if( FD_UNLIKELY( sig[ 0 ]<FD_YUCACL_SIG_SAMPLE_BELOW && !ctx->yucacl_slot_due ) ) { /* due: the slot ended, its frag is complete */
+    fd_yucacl_slot_t * slot = ctx->yucacl_slot;
+    if( slot->sig_sampled<FD_YUCACL_SLOT_SIG_MAX ) fd_memcpy( slot->sig[ slot->sig_sampled ], sig, 64UL );
+    slot->sig_sampled++;
+  }
   return 1;
 }
 
@@ -1015,6 +1194,8 @@ pack_tile_yucacl_bundle_spot( fd_pack_ctx_t *    ctx,
   ctx->cur_spot->yucacl.batch_idx       = txnm->yucacl.batch_idx;
   ctx->cur_spot->yucacl.revert_on_error = txnm->yucacl.revert_on_error;
   ctx->cur_spot->yucacl.queue_us        = 0;
+  ctx->cur_spot->yucacl.not_ready_us    = 0;
+  ctx->cur_spot->yucacl.head_us         = 0;
   ctx->yucacl_cur->min_blockhash_height = fd_ulong_min( ctx->yucacl_cur->min_blockhash_height, sig );
   return 1;
 }
@@ -1183,6 +1364,7 @@ pack_tile_yucacl_became_leader( fd_pack_ctx_t * ctx ) {
   ctx->yucacl_in_window         = ( ctx->leader_slot % FD_EPOCH_SLOTS_PER_ROTATION )!=0UL && bl->has_parent &&
                                   bl->parent_slot==ctx->yucacl_last_finished_slot;
   if( FD_LIKELY( !ctx->yucacl_status ) ) return;
+  pack_tile_yucacl_slot_open( ctx );
   ctx->yucacl_crank_ok_seq = ULONG_MAX; /* the slot's tip config is the bank's */
   pack_tile_yucacl_evict_pending( ctx, PACK_YUCACL_EVICT_MISSED );
   for( ulong i = pack_yucacl_work_dlist_iter_fwd_init( ctx->yucacl_pending, ctx->yucacl_work );
@@ -1238,6 +1420,7 @@ pack_tile_yucacl_metrics_write( fd_pack_ctx_t * ctx ) {
   FD_MHIST_COPY    ( PACK, YUCACL_RX_TO_FIRST_OUTCOME_NANOS,   ctx->yucacl_rx_to_first_outcome  );
   FD_MCNT_ENUM_COPY( PACK, YUCACL_BATCH_WAIT_DURATION_NANOS,   ctx->yucacl_wait_ns              );
   FD_MCNT_ENUM_COPY( PACK, YUCACL_HEAD_CONFLICT,               ctx->yucacl_head_conflict        );
+  FD_MCNT_ENUM_COPY( PACK, YUCACL_OVERTAKE,                    ctx->yucacl_overtake             );
   FD_MHIST_COPY    ( PACK, YUCACL_FIRST_SCHEDULE_DELAY_NANOS, ctx->yucacl_first_schedule_delay );
   FD_MHIST_COPY    ( PACK, YUCACL_WINDOW_FIRST_SCHEDULE_DELAY_NANOS, ctx->yucacl_window_first_schedule_delay );
   FD_MCNT_ENUM_COPY( PACK, YUCACL_BATCH,         ctx->yucacl_batch         );
@@ -1318,6 +1501,10 @@ pack_tile_yucacl_metrics_init( fd_pack_ctx_t * ctx ) {
   ctx->yucacl_head_idx           = ULONG_MAX;
   memset( ctx->yucacl_wait_ns,        0, sizeof(ctx->yucacl_wait_ns)        );
   memset( ctx->yucacl_head_conflict,  0, sizeof(ctx->yucacl_head_conflict)  );
+  memset( ctx->yucacl_overtake,       0, sizeof(ctx->yucacl_overtake)       );
+  ctx->yucacl_overtake_due            = 0;
+  ctx->yucacl_overtake_idle           = 0UL;
+  ctx->yucacl_overtake_tried          = 0;
   memset( ctx->yucacl_first_insert,   0, sizeof(ctx->yucacl_first_insert)   );
   memset( ctx->yucacl_first_schedule, 0, sizeof(ctx->yucacl_first_schedule) );
   FD_TEST( fd_histf_join( fd_histf_new( ctx->yucacl_rx_to_first_outcome,  FD_MHIST_MIN( PACK, YUCACL_RX_TO_FIRST_OUTCOME_NANOS ),
@@ -1358,6 +1545,10 @@ pack_tile_yucacl_init( fd_pack_ctx_t *        ctx,
   ctx->yucacl_result_head             = 0UL;
   ctx->yucacl_result_cnt              = 0UL;
   ctx->yucacl_result_dropped          = 0UL;
+  ctx->yucacl_slot_due                = 0;
+  ctx->yucacl_slot_out                = (fd_pack_out_ctx_t){ .out_idx = ULONG_MAX };
+  memset( ctx->yucacl_slot,      0, sizeof(ctx->yucacl_slot)      );
+  memset( ctx->yucacl_slot_base, 0, sizeof(ctx->yucacl_slot_base) );
   ctx->yucacl_evicted_cnt             = fd_pack_bundle_evicted_cnt( ctx->pack );
   memset( ctx->yucacl_cur,           0, sizeof(ctx->yucacl_cur)           );
   memset( ctx->yucacl_fee_meta,      0, sizeof(ctx->yucacl_fee_meta)      );
@@ -1374,6 +1565,17 @@ pack_tile_yucacl_init( fd_pack_ctx_t *        ctx,
   ctx->yucacl_out.chunk0 = fd_dcache_compact_chunk0( ctx->yucacl_out.mem, link->dcache );
   ctx->yucacl_out.wmark  = fd_dcache_compact_wmark ( ctx->yucacl_out.mem, link->dcache, link->mtu );
   ctx->yucacl_out.chunk  = ctx->yucacl_out.chunk0;
+
+  fd_pack_out_ctx_t * slot_out = &ctx->yucacl_slot_out;
+  FD_STATIC_ASSERT( sizeof("yucacl_slot")<=sizeof(((fd_topo_link_t *)0)->name), yucacl_slot_link_name );
+  slot_out->out_idx = fd_topo_find_tile_out_link( topo, tile, "yucacl_slot", 0UL );
+  FD_TEST( slot_out->out_idx!=ULONG_MAX );
+  link = &topo->links[ tile->out_link_id[ slot_out->out_idx ] ];
+  FD_TEST( link->mtu==sizeof(fd_yucacl_slot_t) );
+  slot_out->mem    = topo->workspaces[ topo->objs[ link->dcache_obj_id ].wksp_id ].wksp;
+  slot_out->chunk0 = fd_dcache_compact_chunk0( slot_out->mem, link->dcache );
+  slot_out->wmark  = fd_dcache_compact_wmark ( slot_out->mem, link->dcache, link->mtu );
+  slot_out->chunk  = slot_out->chunk0;
 
   ulong status_obj_id = fd_pod_query_ulong( topo->props, "yucacl_status", ULONG_MAX );
   ulong gen_obj_id    = fd_pod_query_ulong( topo->props, "yucacl_gen",    ULONG_MAX );

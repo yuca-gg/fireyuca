@@ -6,14 +6,17 @@
      (at once on a new slot, otherwise at most every 5 ms and only when
      it changed), with the block cost read from the test.
    - fd_pack's client mode (fd_pack_yucacl.h): the builder's batches go
-     out strictly in the order they came, an atomic one whole in one
-     microblock, a busy head blocking the batches behind it; Yuca-only
+     out in the order they came, an atomic one whole in one
+     microblock, a busy head blocking the batches behind it but one
+     that shares no account with those before it
+     (fd_pack_yucacl_peek_overtake); Yuca-only
      scheduling takes only batches; a batch needs the caller's
      YUCA_READY and a live hint; no capacity failure defers a batch;
      bundle ordinals are reclaimed when pending bundles never go
      empty.
    - The pack tile in client mode: fd_pack_tile.c's callbacks on a heap
-     pack with two execle tiles, its links heap mcaches and dcaches.
+     pack with two execle tiles (three in a case of test_tile_overtake),
+     its links heap mcaches and dcaches.
      The crank in client mode (a signer stub), no room to track a batch,
      a batch that does not fit the block, and a seeded property test (--seed, --seeds, --steps) over a stream
      of batches, local traffic, motor's reports, hand-backs and slot
@@ -209,7 +212,7 @@ FD_IMPORT_BINARY( sample_vote, "src/disco/pack/sample_vote.bin" );
 static char const WORK_PROGRAM_ID[ FD_TXN_ACCT_ADDR_SZ ] = "Work Program Id Consumes 1<<j CU";
 
 #define DEPTH (256UL)
-#define BANKS (2UL)
+#define BANKS (3UL)
 
 static fd_rng_t   _rng[1];
 static void *     pack_mem;
@@ -468,8 +471,9 @@ test_head_blocks( void ) {
 
   FD_TEST( sched( pack, 0UL, CLIENT, 1 )==1UL && out[ 0 ].yucacl.seq_id==1U );
 
-  /* Batch 2 conflicts with batch 1 on execle 0: execle 1 idles rather
-     than take batch 3 */
+  /* Batch 2 conflicts with batch 1 on execle 0: the schedule gives
+     execle 1 nothing (batch 3 is the caller's to find,
+     fd_pack_yucacl_peek_overtake) */
   FD_TEST( sched( pack, 1UL, CLIENT, 1 )==0UL );
   FD_TEST( sched( pack, 1UL, FD_PACK_SCHEDULE_YUCA_ONLY|FD_PACK_SCHEDULE_BUNDLE|FD_PACK_SCHEDULE_YUCA_SINGLE, 1 )==0UL );
   fd_pack_microblock_complete( pack, 0UL );
@@ -477,12 +481,11 @@ test_head_blocks( void ) {
   FD_TEST( sched( pack, 0UL, CLIENT, 1 )==1UL && out[ 0 ].yucacl.seq_id==3U );
 }
 
-/* t_next: the dry run of the Yuca batch behind the head
-   (fd_pack_yucacl_next_runnable), with a batch writing A and B in
-   flight on bank 0, the head writing head_w and reading head_r, the
-   next batch writing next_w and reading next_r, in a block of mb_max
-   microblocks (0: the default).  The dry run changes nothing: the
-   head still conflicts, the next one still waits behind it. */
+/* t_insert_rw inserts a one transaction batch of signer id that
+   writes one account per character of writes and reads one per
+   character of reads */
+
+static uint t_rw_compute = 10000U; /* the CUs it requests */
 
 static void
 t_insert_rw( fd_pack_t *  pack,
@@ -492,44 +495,96 @@ t_insert_rw( fd_pack_t *  pack,
              char const * reads ) {
   fd_txn_e_t * _bundle[ 1 ];
   fd_txn_e_t * const * bundle = fd_pack_insert_bundle_init( pack, _bundle, 1UL );
-  make_txn( bundle[ 0 ]->txnp, id, 10000U, 1.0, writes, reads );
+  make_txn( bundle[ 0 ]->txnp, id, t_rw_compute, 1.0, writes, reads );
   bundle[ 0 ]->txnp->source_tpu = FD_TXN_M_TPU_SOURCE_YUCA;
   bundle[ 0 ]->yucacl = (fd_txn_yucacl_t){ .seq_id = seq_id, .revert_on_error = 1 };
   ulong deleted;
   FD_TEST( fd_pack_insert_bundle_fini( pack, bundle, 1UL, 1UL, FD_PACK_IB_TYPE_NONE, NULL, &deleted )>=0 );
 }
 
-static int
-t_next( char const * head_w,
-        char const * head_r,
-        char const * next_w,
-        char const * next_r,
-        ulong        mb_max ) {
-  fd_pack_t * pack = new_pack();
-  if( mb_max ) {
-    fd_pack_limits_t lim[1];
-    fd_pack_get_block_limits( pack, NULL, lim );
-    lim->max_microblocks_per_block = mb_max;
-    fd_pack_set_block_limits( pack, lim );
+/* t_insert_wide inserts a batch of 5 transactions that write 30
+   accounts each, all its own (of tag), but the first, A, if shared */
+
+static void
+t_insert_wide( fd_pack_t * pack,
+               uint        seq_id,
+               ulong       id0,
+               uchar       tag,
+               int         shared ) {
+  fd_txn_e_t * _bundle[ FD_PACK_MAX_TXN_PER_BUNDLE ];
+  fd_txn_e_t * const * bundle = fd_pack_insert_bundle_init( pack, _bundle, 5UL );
+  for( ulong j=0UL; j<5UL; j++ ) {
+    make_txn( bundle[ j ]->txnp, id0+j, 10000U, 1.0, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcd", "" );
+    for( ulong k=( shared && !j ); k<30UL; k++ ) {
+      uchar * acct = bundle[ j ]->txnp->payload+1UL+FD_TXN_SIGNATURE_SZ+FD_TXN_ACCT_ADDR_SZ*(1UL+k);
+      acct[ 1 ] = tag;
+      acct[ 2 ] = (uchar)j;
+    }
+    bundle[ j ]->txnp->source_tpu = FD_TXN_M_TPU_SOURCE_YUCA;
+    bundle[ j ]->yucacl = (fd_txn_yucacl_t){ .seq_id = seq_id, .batch_idx = (uchar)j, .revert_on_error = 1 };
   }
+  ulong deleted;
+  FD_TEST( fd_pack_insert_bundle_fini( pack, bundle, 5UL, 1UL, FD_PACK_IB_TYPE_NONE, NULL, &deleted )>=0 );
+}
+
+/* t_over_new starts a pack with a batch (seq_id 1) writing A and B in
+   flight on bank 0, in a block of lim's limits if lim.  t_over returns
+   the seq_id of the batch the search finds free to run ahead of the
+   head (fd_pack_yucacl_peek_overtake), 0 if none.  The search changes
+   nothing, the head still conflicts, and the schedule that follows
+   with its hint takes that very batch, whole, on bank 1. */
+
+static ulong t_over_cost; /* the cost of the batch in flight */
+
+static fd_pack_t *
+t_over_new( fd_pack_limits_t const * lim ) {
+  fd_pack_t * pack = new_pack();
+  if( lim ) fd_pack_set_block_limits( pack, lim );
   static char const * w_ab[2] = { "A", "B" };
   FD_TEST( insert_batch( pack, 1U, 0, 2UL, 1, 10UL, w_ab )>=0 );
   FD_TEST( sched( pack, 0UL, CLIENT, 1 )==2UL );
+  t_over_cost = fd_pack_current_block_cost( pack );
+  return pack;
+}
+
+static uint
+t_over( fd_pack_t * pack ) {
+  ulong avail = fd_pack_avail_txn_cnt( pack );
+  FD_TEST( sched( pack, 1UL, CLIENT, 1 )==0UL && fd_pack_yucacl_head_conflicts( pack ) );
+  ulong hint;
+  fd_txn_e_t const * cand = fd_pack_yucacl_peek_overtake( pack, &hint );
+  FD_TEST( fd_pack_avail_txn_cnt( pack )==avail && !!cand==( hint!=ULONG_MAX ) );
+  if( !cand ) return 0U;
+  uint  seq_id = cand->yucacl.seq_id;
+  ulong cnt    = fd_pack_schedule_next_microblock_with_bundle_hint( pack, 1500000UL, 1UL, CLIENT|FD_PACK_SCHEDULE_YUCA_READY, hint, out );
+  FD_TEST( cnt && fd_pack_avail_txn_cnt( pack )==avail-cnt );
+  for( ulong j=0UL; j<cnt; j++ ) FD_TEST( out[ j ].yucacl.seq_id==seq_id && out[ j ].yucacl.batch_idx==j );
+  return seq_id;
+}
+
+/* t_over1: the search with the head writing head_w and reading head_r
+   and one batch (seq_id 3) behind it writing next_w and reading
+   next_r */
+
+static uint
+t_over1( char const * head_w,
+         char const * head_r,
+         char const * next_w,
+         char const * next_r ) {
+  fd_pack_t * pack = t_over_new( NULL );
   t_insert_rw( pack, 2U, 20UL, head_w, head_r );
   t_insert_rw( pack, 3U, 30UL, next_w, next_r );
-  int r = fd_pack_yucacl_next_runnable( pack );
-  FD_TEST( fd_pack_avail_txn_cnt( pack )==2UL );
-  if( !mb_max ) FD_TEST( sched( pack, 1UL, CLIENT, 1 )==0UL && fd_pack_yucacl_head_conflicts( pack ) );
-  return r;
+  return t_over( pack );
 }
 
 static void
-test_next_runnable( void ) {
+test_overtake( void ) {
   fd_pack_t * pack = new_pack();
   static char const * w_a[1] = { "A" };
-  FD_TEST( fd_pack_yucacl_next_runnable( pack )==FD_PACK_YUCACL_NEXT_NONE );
+  ulong hint;
+  FD_TEST( !fd_pack_yucacl_peek_overtake( pack, &hint ) && hint==ULONG_MAX );
   FD_TEST( insert_batch( pack, 1U, 0, 1UL, 1, 10UL, w_a )>=0 );
-  FD_TEST( fd_pack_yucacl_next_runnable( pack )==FD_PACK_YUCACL_NEXT_NONE ); /* a head alone */
+  FD_TEST( !fd_pack_yucacl_peek_overtake( pack, &hint ) && hint==ULONG_MAX ); /* a head alone */
   FD_TEST( !fd_pack_yucacl_head_conflicts( pack ) );
 
   /* The Yuca initializer at the head: what waits behind it is a batch,
@@ -538,24 +593,153 @@ test_next_runnable( void ) {
   fd_txn_e_t * _ib[ 1 ];
   fd_txn_e_t * const * ib = fd_pack_insert_bundle_init( pack, _ib, 1UL );
   make_txn( ib[ 0 ]->txnp, 5UL, 10000U, 1.0, "T", "" );
+  ib[ 0 ]->txnp->source_tpu = FD_TXN_M_TPU_SOURCE_YUCA;
   ulong deleted;
   FD_TEST( fd_pack_insert_bundle_fini( pack, ib, 1UL, 1UL, FD_PACK_IB_TYPE_YUCACL, NULL, &deleted )>=0 );
   static char const * w_c[1] = { "C" };
   FD_TEST( insert_batch( pack, 1U, 0, 1UL, 1, 10UL, w_c )>=0 );
-  ulong hint;
   FD_TEST( fd_pack_peek_bundle_candidate( pack, 1, &hint )->txnp->flags & FD_TXN_P_FLAGS_INITIALIZER_BUNDLE );
-  FD_TEST( fd_pack_yucacl_next_runnable( pack )==FD_PACK_YUCACL_NEXT_NONE );
+  FD_TEST( !fd_pack_yucacl_peek_overtake( pack, &hint ) && hint==ULONG_MAX );
 
-  /* The head writes A, in flight */
-  FD_TEST( t_next( "A",  "",  "C", "",  0UL )==FD_PACK_YUCACL_NEXT_RUNNABLE ); /* disjoint */
-  FD_TEST( t_next( "A",  "",  "C", "E", 0UL )==FD_PACK_YUCACL_NEXT_RUNNABLE );
-  FD_TEST( t_next( "A",  "",  "B", "",  0UL )==FD_PACK_YUCACL_NEXT_BLOCKED  ); /* writes what is in flight */
-  FD_TEST( t_next( "A",  "",  "C", "B", 0UL )==FD_PACK_YUCACL_NEXT_BLOCKED  ); /* reads what is in flight, written */
-  FD_TEST( t_next( "AD", "",  "D", "",  0UL )==FD_PACK_YUCACL_NEXT_BLOCKED  ); /* writes what the head writes */
-  FD_TEST( t_next( "AD", "",  "C", "D", 0UL )==FD_PACK_YUCACL_NEXT_BLOCKED  ); /* reads what the head writes */
-  FD_TEST( t_next( "A",  "D", "D", "",  0UL )==FD_PACK_YUCACL_NEXT_BLOCKED  ); /* writes what the head reads */
-  FD_TEST( t_next( "A",  "D", "C", "D", 0UL )==FD_PACK_YUCACL_NEXT_RUNNABLE ); /* both only read it */
-  FD_TEST( t_next( "A",  "",  "C", "",  2UL )==FD_PACK_YUCACL_NEXT_BLOCKED  ); /* no microblock left in the block */
+  /* The head writes A, in flight.  The batch behind it against the
+     work in flight and against the head: an account both use that
+     either writes blocks it, whichever of the two writes */
+  FD_TEST( t_over1( "A",  "",  "C", ""  )==3U ); /* disjoint */
+  FD_TEST( t_over1( "A",  "",  "C", "E" )==3U );
+  FD_TEST( t_over1( "A",  "",  "B", ""  )==0U ); /* writes what is in flight */
+  FD_TEST( t_over1( "A",  "",  "C", "B" )==0U ); /* reads what is in flight, written */
+  FD_TEST( t_over1( "AD", "",  "D", ""  )==0U ); /* writes what the head writes */
+  FD_TEST( t_over1( "AD", "",  "C", "D" )==0U ); /* reads what the head writes */
+  FD_TEST( t_over1( "A",  "D", "D", ""  )==0U ); /* writes what the head reads */
+  FD_TEST( t_over1( "A",  "D", "C", "D" )==3U ); /* both only read it */
+
+  /* A batch passed over is ahead as the head is: the third runs if it
+     shares nothing with the head nor with the second, and the batches
+     that share an account keep their order */
+  pack = t_over_new( NULL );
+  t_insert_rw( pack, 2U, 20UL, "AD", ""  );
+  t_insert_rw( pack, 3U, 30UL, "DE", "GK" ); /* blocked by the head's D */
+  t_insert_rw( pack, 4U, 40UL, "E",  ""  ); /* writes what the third writes */
+  t_insert_rw( pack, 5U, 50UL, "H",  "E" ); /* reads what the third writes */
+  t_insert_rw( pack, 6U, 60UL, "G",  ""  ); /* writes what the third reads */
+  t_insert_rw( pack, 7U, 70UL, "F",  "K" ); /* reads what the third reads */
+  t_insert_rw( pack, 8U, 80UL, "F",  ""  ); /* free now, but the seventh, also free, is first */
+  FD_TEST( t_over( pack )==7U );
+  FD_TEST( t_over( pack )==0U ); /* the eighth writes F, now in flight */
+  fd_pack_microblock_complete( pack, 1UL );
+  FD_TEST( t_over( pack )==8U );
+  fd_pack_microblock_complete( pack, 1UL );
+  FD_TEST( t_over( pack )==0U );
+  /* The rest in the builder's order, each once the one before it that
+     it shares an account with is done */
+  fd_pack_microblock_complete( pack, 0UL );
+  for( uint s=2U; s<=6U; s++ ) {
+    FD_TEST( sched( pack, 0UL, CLIENT, 1 )==1UL && out[ 0 ].yucacl.seq_id==s );
+    fd_pack_microblock_complete( pack, 0UL );
+  }
+  FD_TEST( !fd_pack_avail_txn_cnt( pack ) );
+
+  /* An atomic batch runs ahead whole */
+  pack = t_over_new( NULL );
+  t_insert_rw( pack, 2U, 20UL, "A", "" );
+  static char const * w_cdc[3] = { "C", "D", "C" };
+  FD_TEST( insert_batch( pack, 3U, 0, 3UL, 1, 30UL, w_cdc )>=0 );
+  FD_TEST( t_over( pack )==3U && fd_pack_avail_txn_cnt( pack )==1UL );
+  /* and not at all if one member is blocked */
+  pack = t_over_new( NULL );
+  t_insert_rw( pack, 2U, 20UL, "A", "" );
+  static char const * w_cdb[3] = { "C", "D", "B" };
+  FD_TEST( insert_batch( pack, 3U, 0, 3UL, 1, 30UL, w_cdb )>=0 );
+  t_insert_rw( pack, 4U, 40UL, "D", "" ); /* behind the blocked batch's D */
+  FD_TEST( t_over( pack )==0U );
+
+  /* The block keeps room for every batch passed: a batch that fits
+     alone does not run if the head then would not (microblocks, data
+     bytes; each transaction here is of the same size) */
+  for( ulong k=0UL; k<4UL; k++ ) {
+    fd_pack_limits_t lim[1];
+    fd_pack_get_block_limits( new_pack(), NULL, lim );
+    ulong room = k&1UL; /* for the head too */
+    ulong sz   = out[ 0 ].txnp->payload_sz+48UL; /* fd_pack.c's MICROBLOCK_DATA_OVERHEAD */
+    if( k<2UL ) lim->max_microblocks_per_block = 2UL+1UL+room; /* 2 in flight */
+    else        lim->max_data_bytes_per_block  = 2UL*sz+sz+sz/2UL+room*sz;
+    pack = t_over_new( lim );
+    t_insert_rw( pack, 2U, 20UL, "A", "" );
+    t_insert_rw( pack, 3U, 30UL, "C", "" );
+    FD_TEST( t_over( pack )==fd_uint_if( (int)room, 3U, 0U ) );
+  }
+
+  /* and the block's cost: 22 large transactions ran, then room for
+     one small one and a half, or two and a half */
+  for( ulong room=0UL; room<2UL; room++ ) {
+    pack = new_pack();
+    t_rw_compute = 1400000U;
+    for( ulong k=0UL; k<22UL; k++ ) {
+      char w[2] = { (char)( 'a'+(char)k ), 0 };
+      t_insert_rw( pack, 100U+(uint)k, 1000UL+k, w, "" );
+      FD_TEST( sched( pack, 0UL, CLIENT, 1 )==1UL );
+      fd_pack_microblock_complete( pack, 0UL );
+    }
+    t_rw_compute = 10000U;
+    ulong before = fd_pack_current_block_cost( pack );
+    static char const * w_ab[2] = { "A", "B" };
+    FD_TEST( insert_batch( pack, 1U, 0, 2UL, 1, 10UL, w_ab )>=0 );
+    FD_TEST( sched( pack, 0UL, CLIENT, 1 )==2UL );
+    ulong cost = ( fd_pack_current_block_cost( pack )-before )/2UL;
+    fd_pack_limits_t lim[1];
+    fd_pack_get_block_limits( pack, NULL, lim );
+    lim->max_cost_per_block = fd_pack_current_block_cost( pack )+cost+cost/2UL+room*cost;
+    fd_pack_set_block_limits( pack, lim );
+    t_insert_rw( pack, 2U, 20UL, "A", "" );
+    t_insert_rw( pack, 3U, 30UL, "C", "" );
+    FD_TEST( t_over( pack )==fd_uint_if( (int)room, 3U, 0U ) );
+  }
+
+  /* An account's write cost limit: C, written 7 or 8 times before */
+  for( ulong prior=7UL; prior<=8UL; prior++ ) {
+    pack = new_pack();
+    t_rw_compute = 1400000U;
+    for( ulong k=0UL; k<prior; k++ ) {
+      t_insert_rw( pack, 100U+(uint)k, 1000UL+k, "C", "" );
+      FD_TEST( sched( pack, 0UL, CLIENT, 1 )==1UL );
+      fd_pack_microblock_complete( pack, 0UL );
+    }
+    static char const * w_ab[2] = { "A", "B" };
+    FD_TEST( insert_batch( pack, 1U, 0, 2UL, 1, 10UL, w_ab )>=0 );
+    FD_TEST( sched( pack, 0UL, CLIENT, 1 )==2UL );
+    t_insert_rw( pack, 2U, 20UL, "A", "" );
+    t_insert_rw( pack, 3U, 30UL, "C", "" );
+    t_rw_compute = 10000U;
+    FD_TEST( t_over( pack )==fd_uint_if( prior==7UL, 3U, 0U ) );
+  }
+
+  /* The lookahead ends FD_PACK_YUCACL_OVERTAKE_BATCH_MAX batches behind
+     the head */
+  for( ulong extra=0UL; extra<2UL; extra++ ) {
+    pack = t_over_new( NULL );
+    t_insert_rw( pack, 2U, 20UL, "A", "" );
+    for( ulong k=0UL; k<FD_PACK_YUCACL_OVERTAKE_BATCH_MAX-1UL+extra; k++ ) t_insert_rw( pack, 10U+(uint)k, 100UL+k, "A", "" );
+    t_insert_rw( pack, 3U, 30UL, "C", "" );
+    FD_TEST( t_over( pack )==fd_uint_if( !extra, 3U, 0U ) );
+  }
+
+  /* or once the batches passed use FD_PACK_YUCACL_OVERTAKE_ACCT_MAX
+     accounts: three wide ones behind the head are more, two are not */
+  for( ulong extra=0UL; extra<2UL; extra++ ) {
+    pack = t_over_new( NULL );
+    t_insert_wide( pack, 2U, 200UL, 1, 1 );
+    for( ulong k=0UL; k<2UL+extra; k++ ) t_insert_wide( pack, 10U+(uint)k, 300UL+100UL*k, (uchar)(2UL+k), 1 );
+    t_insert_rw( pack, 3U, 30UL, "z", "" );
+    FD_TEST( t_over( pack )==fd_uint_if( !extra, 3U, 0U ) );
+  }
+
+  /* A Block Engine bundle kept behind the batches is never taken, nor
+     passed */
+  pack = t_over_new( NULL );
+  fd_pack_set_yucacl_owned( pack, 1 );
+  t_insert_rw( pack, 2U, 20UL, "A", "" );
+  FD_TEST( insert_be_bundle( pack, 901UL, "M" )>=0 );
+  FD_TEST( t_over( pack )==0U );
 }
 
 static void
@@ -983,7 +1167,9 @@ test_keep_rebase( void ) {
 #define T_OUT_YUCACL (0UL)
 #define T_OUT_POH    (1UL)
 #define T_OUT_EXECLE (2UL) /* and 3 */
-#define T_OUT_CNT    (4UL)
+#define T_OUT_SLOT   (4UL)
+#define T_OUT_EXECLE2 (5UL) /* a third execle (t_third_execle) */
+#define T_OUT_CNT    (6UL)
 #define T_IN_RESOLV  (0UL)
 #define T_IN_REPLAY  (1UL)
 #define T_IN_EXEC    (2UL)
@@ -1010,7 +1196,7 @@ static fd_pack_ctx_t *   tctx;
 static void *            t_scratch;
 static ulong             t_status;
 static ulong             t_gen;
-static ulong             t_execle_current[ 2 ];
+static ulong             t_execle_current[ 3 ];
 static ulong             t_yucacl_cons; /* the yucacl tile's fseq of pack_yucacl: what the test read */
 static uchar             t_in_buf[ FD_TPU_RESOLVED_MTU ] __attribute__((aligned(FD_CHUNK_ALIGN)));
 
@@ -1092,7 +1278,7 @@ static fd_txn_e_t const *
 t_microblock( ulong   i,
               ulong * cnt ) {
   ulong sz;
-  fd_txn_e_t const * mb = tlink_next( T_OUT_EXECLE+i, NULL, &sz );
+  fd_txn_e_t const * mb = tlink_next( i<2UL ? T_OUT_EXECLE+i : T_OUT_EXECLE2, NULL, &sz );
   if( mb ) *cnt = (sz-sizeof(fd_microblock_execle_trailer_t))/sizeof(fd_txn_e_t);
   return mb;
 }
@@ -1142,6 +1328,7 @@ tile_new( void ) {
   FD_TEST( t_scratch && pack_tile_yucacl_scratch_new( ctx, &tile, (ulong)t_scratch, 1UL )<=footprint );
   FD_TEST( ctx->yucacl_work_max==DEPTH );
   ctx->yucacl_out               = tlink_new( T_OUT_YUCACL, fd_ulong_max( sizeof(fd_yucacl_leader_state_t), sizeof(fd_yucacl_result_t) ) );
+  ctx->yucacl_slot_out          = tlink_new( T_OUT_SLOT, sizeof(fd_yucacl_slot_t) );
   ctx->yucacl_last_leader_state = (fd_yucacl_leader_state_t){ .slot = ULONG_MAX };
   t_status                      = 0UL;
   t_gen                         = 0UL;
@@ -1171,6 +1358,17 @@ t_frag( ulong        in_idx,
   tctx->in[ in_idx ] = (fd_pack_in_ctx_t){ .mem = (fd_wksp_t *)t_in_buf, .chunk0 = 0UL, .wmark = 1UL<<20 };
   during_frag( tctx, in_idx, 0UL, sig, 0UL, sz, 0UL );
   after_frag( tctx, in_idx, 0UL, sig, sz, 0UL, 0UL, tstem );
+}
+
+/* t_third_execle gives the tile of tile_new a third execle */
+
+static void
+t_third_execle( void ) {
+  t_execle_current[ 2 ]     = ULONG_MAX;
+  tctx->execle_current[ 2 ] = &t_execle_current[ 2 ];
+  tctx->execle_out[ 2 ]     = tlink_new( T_OUT_EXECLE2, MAX_MICROBLOCK_SZ );
+  tctx->execle_cnt          = 3UL;
+  tctx->execle_idle_bitset  = 7UL;
 }
 
 /* t_credit is one turn of the stem loop's credit part */
@@ -1204,11 +1402,30 @@ t_send_txnm( fd_txn_m_t * m ) {
 }
 
 static void
-t_local( ulong        id,
-         char const * writes ) {
+t_local_from( ulong        id,
+              char const * writes,
+              uchar        source_tpu ) {
   fd_txn_p_t txnp[1];
   make_txn( txnp, id, 10000U, 5.0, writes, "" );
-  t_send_txnm( t_txnm( txnp, FD_TXN_M_TPU_SOURCE_QUIC ) );
+  t_send_txnm( t_txnm( txnp, source_tpu ) );
+}
+
+static void
+t_local( ulong        id,
+         char const * writes ) {
+  t_local_from( id, writes, FD_TXN_M_TPU_SOURCE_QUIC );
+}
+
+/* t_local_dropped is the local transactions dropped from every source,
+   t_local_drop those of the source of label i */
+
+static ulong t_local_drop( ulong i ) { return tctx->yucacl_local_dropped[ i ]; }
+
+static ulong
+t_local_dropped( void ) {
+  ulong cnt = 0UL;
+  for( ulong i=0UL; i<FD_METRICS_ENUM_YUCACL_LOCAL_DROP_CNT; i++ ) cnt += t_local_drop( i );
+  return cnt;
 }
 
 static void
@@ -1365,7 +1582,7 @@ test_tile_local_traffic( void ) {
   t_local( 900UL, "L" );
   t_be_bundle( 77UL, 901UL, "M" );
   FD_TEST( fd_pack_avail_txn_cnt( tctx->pack )==2UL );
-  FD_TEST( !tctx->yucacl_local_dropped[ FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_TRANSACTION_IDX ] );
+  FD_TEST( !t_local_dropped() );
 
   /* The takeover deletes the pending Block Engine bundle */
   t_own( 1 );
@@ -1373,7 +1590,22 @@ test_tile_local_traffic( void ) {
   t_local( 902UL, "N" );
   t_vote( 0UL );
   FD_TEST( fd_pack_avail_txn_cnt( tctx->pack )==1UL ); /* 900 */
-  FD_TEST( tctx->yucacl_local_dropped[ FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_TRANSACTION_IDX ]==2UL ); /* 902 and the vote */
+  FD_TEST( t_local_dropped()==2UL ); /* 902 and the vote, each counted by its source */
+  FD_TEST( t_local_drop( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_QUIC_IDX   )==1UL );
+  FD_TEST( t_local_drop( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_GOSSIP_IDX )==1UL );
+  /* A Block Engine packet (no bundle id), a UDP one, this validator's
+     own send, and a source pack does not know */
+  t_local_from( 904UL, "N", FD_TXN_M_TPU_SOURCE_BUNDLE );
+  t_local_from( 905UL, "N", FD_TXN_M_TPU_SOURCE_BUNDLE );
+  t_local_from( 906UL, "N", FD_TXN_M_TPU_SOURCE_UDP    );
+  t_local_from( 907UL, "N", FD_TXN_M_TPU_SOURCE_TXSEND );
+  t_local_from( 908UL, "N", 200UL                      );
+  FD_TEST( fd_pack_avail_txn_cnt( tctx->pack )==1UL );
+  FD_TEST( t_local_drop( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_BLOCK_ENGINE_IDX )==2UL );
+  FD_TEST( t_local_drop( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_UDP_IDX          )==1UL );
+  FD_TEST( t_local_drop( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_OWN_SEND_IDX     )==1UL );
+  FD_TEST( t_local_drop( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_OTHER_IDX        )==1UL );
+  FD_TEST( t_local_dropped()==7UL );
 
   /* Leader in client mode: not what was pending before */
   t_become_leader( 10UL );
@@ -1520,7 +1752,9 @@ test_tile_pool_full( void ) {
 }
 
 /* The builder's batches through the tile: in order, every idle execle
-   taking the head, an atomic one whole; each landed tracked to the end */
+   taking the head, an atomic one whole, one that shares no account with
+   those before it ahead of a head that waits; each landed tracked to
+   the end */
 
 static void
 test_tile_client_mode( void ) {
@@ -1544,17 +1778,18 @@ test_tile_client_mode( void ) {
   mb = t_microblock( 0UL, &cnt );
   FD_TEST( mb && cnt==2UL && mb[ 0 ].yucacl.seq_id==1U && mb[ 1 ].yucacl.batch_idx==1U && (mb[ 1 ].txnp->flags & FD_TXN_P_FLAGS_BUNDLE) );
 
-  /* Batch 2 waits on batch 1's account, and batch 3 behind it */
+  /* Batch 2 waits on batch 1's account; batch 3 shares none with
+     either and runs ahead of it */
+  t_credit();
+  mb = t_microblock( 1UL, &cnt );
+  FD_TEST( mb && cnt==1UL && mb->yucacl.seq_id==3U && mb->yucacl.ord==1U );
   for( ulong k=0UL; k<4UL; k++ ) t_credit();
   FD_TEST( !t_microblock( 1UL, &cnt ) && !t_microblock( 0UL, &cnt ) );
 
   t_execle_done( 0UL );
-  t_credit();
+  t_credit(); t_credit(); /* a credit polls one busy execle */
   mb = t_microblock( 0UL, &cnt );
-  FD_TEST( mb && cnt==1UL && mb->yucacl.seq_id==2U && !(mb->txnp->flags & FD_TXN_P_FLAGS_BUNDLE) );
-  t_credit();
-  mb = t_microblock( 1UL, &cnt );
-  FD_TEST( mb && cnt==1UL && mb->yucacl.seq_id==3U );
+  FD_TEST( mb && cnt==1UL && mb->yucacl.seq_id==2U && mb->yucacl.ord==2U && !(mb->txnp->flags & FD_TXN_P_FLAGS_BUNDLE) );
   FD_TEST( tctx->yucacl_scheduled_cnt==3UL && tctx->yucacl_work_cnt==3UL );
   FD_TEST( tctx->yucacl_batch[ FD_METRICS_ENUM_YUCACL_BATCH_STAGE_V_SCHEDULED_IDX ]==3UL );
 
@@ -1629,7 +1864,7 @@ test_tile_handback( void ) {
   ulong seen = 0UL, local = 0UL;
   for( ulong i=0UL; i<2UL; i++ ) while( (mb = t_microblock( i, &cnt )) ) { seen += mb->yucacl.seq_id==5U && mb->txnp->source_tpu==FD_TXN_M_TPU_SOURCE_YUCA; local += sig_id( mb )==901UL; }
   FD_TEST( !seen && local==1UL && !tctx->yucacl_override );
-  FD_TEST( !tctx->yucacl_local_dropped[ FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_TRANSACTION_IDX ] );
+  FD_TEST( !t_local_dropped() );
   FD_TEST( tctx->yucacl_takeover_deferred==1UL );
   pack_tile_yucacl_publish_leader_state( tctx, tstem, LONG_MAX/2L ); /* the slot's state says it is pack's */
   FD_TEST( tctx->yucacl_last_leader_state.slot==10UL && !tctx->yucacl_last_leader_state.owned && tctx->yucacl_last_leader_state.ownership_gen==3 );
@@ -1913,7 +2148,177 @@ t_spin( long ns ) {
    pipeline to pack's insert, queued behind earlier batches, and at the
    head by what it waited on (a conflict, no execle idle); its parts add
    up to the histogram's sum.  The head waiting on a conflict counts, once
-   per wait, whether the batch behind it could have run instead. */
+   per wait, whether a batch behind it ran ahead. */
+
+/* A batch ahead of a head that waits on a conflict: never one that
+   shares an account with a batch it passes, nor past a batch for a
+   later slot, nor while the head is not ready; searched for once per
+   change; numbered as it runs, and what it passed still answered at
+   the slot's end */
+
+#define OV( v ) tctx->yucacl_overtake[ FD_METRICS_ENUM_YUCACL_OVERTAKE_V_##v##_IDX ]
+
+static void
+test_tile_overtake( void ) {
+  static char const * w_a[1] = { "A" };
+  static char const * w_b[1] = { "B" };
+  static char const * w_c[1] = { "C" };
+  static char const * w_d[1] = { "D" };
+  ulong cnt;
+  fd_txn_e_t const * mb;
+
+  tile_new();
+  t_own( 1 );
+  t_become_leader( 10UL );
+  t_batch( 1U, 1, 10UL, 1, 1, 10UL, w_a );
+  t_credit();
+  mb = t_microblock( 0UL, &cnt );
+  FD_TEST( mb && mb->yucacl.seq_id==1U );
+  uint ord0 = mb->yucacl.ord;
+
+  /* 2 waits on 1's A, 3 on 2's: searched once */
+  t_batch( 2U, 1, 10UL, 1, 1, 20UL, w_a );
+  t_batch( 3U, 1, 10UL, 1, 1, 30UL, w_a );
+  for( ulong k=0UL; k<8UL; k++ ) t_credit();
+  FD_TEST( !t_microblock( 0UL, &cnt ) && !t_microblock( 1UL, &cnt ) );
+  FD_TEST( OV( NONE )==1UL && !OV( RAN ) && !OV( REFUSED ) && HC( NEXT_BLOCKED )==1UL );
+
+  /* 4 comes, free: searched again, it runs, on the idle execle */
+  t_batch( 4U, 1, 10UL, 1, 1, 40UL, w_c );
+  t_credit();
+  mb = t_microblock( 1UL, &cnt );
+  FD_TEST( mb && cnt==1UL && mb->yucacl.seq_id==4U && mb->yucacl.ord==ord0+1U );
+  FD_TEST( !mb->yucacl.head_us && !mb->yucacl.not_ready_us );
+  FD_TEST( OV( NONE )==1UL && OV( RAN )==1UL && HC( NEXT_BLOCKED )==1UL && !HC( NEXT_RUNNABLE ) );
+
+  /* 5 comes with no execle idle; 4's is done: searched again */
+  t_batch( 5U, 1, 10UL, 1, 1, 50UL, w_d );
+  for( ulong k=0UL; k<4UL; k++ ) t_credit();
+  FD_TEST( !t_microblock( 0UL, &cnt ) && !t_microblock( 1UL, &cnt ) && OV( RAN )==1UL );
+  t_execle_done( 1UL );
+  for( ulong k=0UL; k<4UL; k++ ) t_credit();
+  mb = t_microblock( 1UL, &cnt );
+  FD_TEST( mb && cnt==1UL && mb->yucacl.seq_id==5U && mb->yucacl.ord==ord0+2U && OV( RAN )==2UL );
+  FD_TEST( tctx->yucacl_head_state==FD_METRICS_ENUM_YUCACL_BATCH_WAIT_V_CONFLICT_IDX );
+  FD_TEST( pack_tile_yucacl_pending_cnt( tctx )==2UL && !t_result() );
+
+  /* The slot ends: 2 and 3, passed, are answered, once, in order; 4
+     and 5 are the execles' to answer */
+  tctx->slot_end_ns = pack_tile_yucacl_now_ns( tctx )-1L;
+  t_execle_done( 0UL ); t_execle_done( 1UL );
+  for( ulong k=0UL; k<4UL; k++ ) t_credit();
+  for( uint s=2U; s<=3U; s++ ) {
+    fd_yucacl_result_t const * res = t_result();
+    FD_TEST( res && res->seq_id==s && res->slot==10UL && !res->execution_success && res->ord==ord0+1U+s );
+  }
+  FD_TEST( !t_result() && !pack_tile_yucacl_pending_cnt( tctx ) && tctx->leader_slot==ULONG_MAX );
+  FD_TEST( !t_microblock( 0UL, &cnt ) && !t_microblock( 1UL, &cnt ) );
+
+  /* A batch for a later slot behind the head holds those behind it: 4,
+     free, does not pass 3 */
+  tile_new();
+  t_own( 1 );
+  t_become_leader( 10UL );
+  t_batch( 1U, 1, 10UL, 1, 1, 10UL, w_a );
+  t_credit();
+  FD_TEST( t_microblock( 0UL, &cnt ) );
+  t_batch( 2U, 1, 10UL, 1, 1, 20UL, w_a );
+  t_batch( 3U, 1, 11UL, 1, 1, 30UL, w_c );
+  t_batch( 4U, 1, 10UL, 1, 1, 40UL, w_d );
+  for( ulong k=0UL; k<8UL; k++ ) t_credit();
+  FD_TEST( !t_microblock( 0UL, &cnt ) && !t_microblock( 1UL, &cnt ) );
+  FD_TEST( OV( NONE )==1UL && !OV( RAN ) && HC( NO_NEXT )==1UL );
+  t_execle_done( 0UL );
+  for( ulong k=0UL; k<8UL; k++ ) t_credit();
+  mb = t_microblock( 0UL, &cnt );
+  if( !mb ) mb = t_microblock( 1UL, &cnt );
+  FD_TEST( mb && mb->yucacl.seq_id==2U );
+  FD_TEST( !t_microblock( 0UL, &cnt ) && !t_microblock( 1UL, &cnt ) );
+  FD_TEST( pack_tile_yucacl_pending_cnt( tctx )==2UL && OV( NONE )==1UL && !OV( RAN ) );
+
+  /* and at the head, not ready, holds them all */
+  tile_new();
+  t_own( 1 );
+  t_become_leader( 10UL );
+  t_batch( 1U, 1, 11UL, 1, 1, 10UL, w_a );
+  t_batch( 2U, 1, 10UL, 1, 1, 20UL, w_b );
+  for( ulong k=0UL; k<8UL; k++ ) t_credit();
+  FD_TEST( !t_microblock( 0UL, &cnt ) && !t_microblock( 1UL, &cnt ) );
+  FD_TEST( !OV( NONE ) && !OV( RAN ) && !OV( REFUSED ) && pack_tile_yucacl_pending_cnt( tctx )==2UL );
+
+  /* So does a head that does not fit, here its account's write cost
+     limit (K, written 8 times before), while work in flight may still
+     make room for it */
+  tile_new();
+  t_own( 1 );
+  t_become_leader( 10UL );
+  static char const * w_k[1] = { "K" };
+  t_compute = 1400000U;
+  for( uint s=0U; s<8U; s++ ) {
+    t_batch( 100U+s, 1, 10UL, 1, 1, 1000UL+s, w_k );
+    t_credit();
+    FD_TEST( t_microblock( 0UL, &cnt ) );
+    t_execle_done( 0UL );
+    t_credit();
+  }
+  t_compute = 10000U;
+  t_batch( 1U, 1, 10UL, 1, 1, 10UL, w_a );
+  t_credit();
+  FD_TEST( t_microblock( 0UL, &cnt ) );
+  t_compute = 1400000U;
+  t_batch( 2U, 1, 10UL, 1, 1, 20UL, w_k );
+  t_compute = 10000U;
+  t_batch( 3U, 1, 10UL, 1, 1, 30UL, w_d );
+  for( ulong k=0UL; k<8UL; k++ ) t_credit();
+  ulong dnf_idx;
+  FD_TEST( fd_pack_yucacl_does_not_fit( tctx->pack, &dnf_idx )==FD_PACK_YUCACL_DNF_WRITE_COST );
+  FD_TEST( !t_microblock( 0UL, &cnt ) && !t_microblock( 1UL, &cnt ) && !t_result() );
+  FD_TEST( !OV( NONE ) && !OV( RAN ) && !OV( REFUSED ) && pack_tile_yucacl_pending_cnt( tctx )==2UL );
+
+  /* An execle done frees accounts with no input read: with a third
+     execle, 1 (A) and 2 (C) in flight, 3 waits on A and 4 on C, until
+     2 is done */
+  tile_new();
+  t_third_execle();
+  t_own( 1 );
+  t_become_leader( 10UL );
+  t_batch( 1U, 1, 10UL, 1, 1, 10UL, w_a );
+  t_batch( 2U, 1, 10UL, 1, 1, 20UL, w_c );
+  for( ulong k=0UL; k<2UL; k++ ) t_credit();
+  FD_TEST( t_microblock( 0UL, &cnt ) && t_microblock( 1UL, &cnt ) );
+  t_batch( 3U, 1, 10UL, 1, 1, 30UL, w_a );
+  t_batch( 4U, 1, 10UL, 1, 1, 40UL, w_c );
+  for( ulong k=0UL; k<8UL; k++ ) t_credit();
+  FD_TEST( !t_microblock( 0UL, &cnt ) && !t_microblock( 1UL, &cnt ) && !t_microblock( 2UL, &cnt ) );
+  FD_TEST( OV( NONE )==1UL && !OV( RAN ) );
+  t_execle_done( 1UL );
+  for( ulong k=0UL; k<8UL; k++ ) t_credit();
+  mb = t_microblock( 1UL, &cnt );
+  if( !mb ) mb = t_microblock( 2UL, &cnt );
+  FD_TEST( mb && mb->yucacl.seq_id==4U && OV( RAN )==1UL );
+
+  /* A batch that ran ahead leaves the next free one to the next idle
+     execle, even one idle again as at the last search: 3 runs on
+     execle 1 and is done before the next credit, then 4 */
+  tile_new();
+  t_third_execle();
+  t_own( 1 );
+  t_become_leader( 10UL );
+  t_batch( 1U, 1, 10UL, 1, 1, 10UL, w_a );
+  t_credit();
+  FD_TEST( t_microblock( 0UL, &cnt ) );
+  t_batch( 2U, 1, 10UL, 1, 1, 20UL, w_a );
+  t_batch( 3U, 1, 10UL, 1, 1, 30UL, w_c );
+  t_batch( 4U, 1, 10UL, 1, 1, 40UL, w_d );
+  t_credit();
+  mb = t_microblock( 1UL, &cnt );
+  FD_TEST( mb && mb->yucacl.seq_id==3U && tctx->execle_idle_bitset==4UL );
+  t_execle_done( 1UL );
+  tctx->poll_cursor = 0; /* execle 1 is polled next */
+  t_credit();
+  mb = t_microblock( 1UL, &cnt );
+  FD_TEST( mb && mb->yucacl.seq_id==4U && OV( RAN )==2UL );
+}
 
 static void
 test_tile_wait_split( void ) {
@@ -1933,25 +2338,33 @@ test_tile_wait_split( void ) {
   t_credit();
   FD_TEST( t_microblock( 0UL, &cnt ) && cnt==2UL );
 
-  /* Batch 2 waits on batch 1's A; batch 3, disjoint, could run: counted
-     once for the wait */
+  /* Batch 2 waits on batch 1's A; batch 3, disjoint, runs ahead of it:
+     counted once for the wait.  It never waited at the head. */
   for( ulong k=0UL; k<4UL; k++ ) t_credit();
   FD_TEST( HC( NEXT_RUNNABLE )==1UL && !HC( NEXT_BLOCKED ) && !HC( NO_NEXT ) );
+  fd_txn_e_t const * mb = t_microblock( 1UL, &cnt );
+  FD_TEST( mb && cnt==1UL && mb->yucacl.seq_id==3U && !mb->yucacl.head_us && !mb->yucacl.not_ready_us );
   t_spin( 20000L );
   t_execle_done( 0UL );
-  t_credit();
-  FD_TEST( t_microblock( 0UL, &cnt ) && cnt==1UL );
+  t_credit(); t_credit();
+  mb = t_microblock( 0UL, &cnt );
+  FD_TEST( mb && cnt==1UL );
   FD_TEST( WAIT( CONFLICT )>=20000UL );
-  t_credit();
-  FD_TEST( t_microblock( 1UL, &cnt ) && cnt==1UL );
+  /* The result of batch 2 says so: at the head 20 us on a conflict,
+     through batch 3 running ahead, none of it on the leader not being
+     ready */
+  FD_TEST( mb->yucacl.seq_id==2U && mb->yucacl.head_us>=20 && !mb->yucacl.not_ready_us && mb->yucacl.head_us<=mb->yucacl.queue_us );
+  FD_TEST( (ulong)mb->yucacl.head_us==fd_ulong_min( ( WAIT( CONFLICT )+WAIT( DOES_NOT_FIT ) )/1000UL, USHORT_MAX ) );
 
   /* Both execles busy: batch 4 waits for one */
   t_batch( 4U, 1, 10UL, 1, 1, 40UL, w_e );
   t_credit();
   t_spin( 20000L );
   t_execle_done( 1UL );
-  for( ulong k=0UL; k<4UL && !t_microblock( 1UL, &cnt ); k++ ) t_credit();
+  mb = NULL;
+  for( ulong k=0UL; k<4UL && !(mb = t_microblock( 1UL, &cnt )); k++ ) t_credit();
   FD_TEST( WAIT( EXECLE_BUSY )>=20000UL );
+  FD_TEST( mb && mb->yucacl.seq_id==4U && mb->yucacl.not_ready_us>=20 && !mb->yucacl.head_us && mb->yucacl.not_ready_us<=mb->yucacl.queue_us );
   FD_TEST( WAIT( PIPELINE )>=4UL*1000000UL && t_hist_cnt( tctx->yucacl_rx_to_first_outcome )==4UL );
   ulong sum = 0UL;
   for( ulong i=0UL; i<FD_METRICS_ENUM_YUCACL_BATCH_WAIT_CNT; i++ ) sum += tctx->yucacl_wait_ns[ i ];
@@ -2036,6 +2449,122 @@ test_tile_wait_split( void ) {
 }
 #undef WAIT
 #undef HC
+
+/* t_local_sig is t_local with the first byte of the transaction's
+   signature */
+
+static void
+t_local_sig( ulong id,
+             uchar sig0,
+             uchar source_tpu ) {
+  fd_txn_p_t txnp[1];
+  make_txn( txnp, id, 10000U, 5.0, "N", "" );
+  txnp->payload[ 1 ] = sig0;
+  t_send_txnm( t_txnm( txnp, source_tpu ) );
+}
+
+static fd_yucacl_slot_t const *
+t_slot( void ) {
+  ulong sig = 1UL, sz = 0UL;
+  fd_yucacl_slot_t const * slot = tlink_next( T_OUT_SLOT, &sig, &sz );
+  FD_TEST( !slot || ( !sig && sz==sizeof(fd_yucacl_slot_t) ) );
+  return slot;
+}
+
+/* What pack counted in each leader slot, for the builder that owned it:
+   one frag as the slot ends.  The local transactions dropped and the
+   signatures sampled of them (first byte below 4) are those of the
+   slot, the batches' counts those since the slot before. */
+
+static void
+test_tile_slot_counts( void ) {
+#define LD( v ) FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_##v##_IDX
+#define BS( v ) FD_METRICS_ENUM_YUCACL_BATCH_STAGE_V_##v##_IDX
+  tile_new();
+  t_own( 1 );
+  static char const * w_a[1] = { "A" };
+  static char const * w_b[1] = { "B" };
+  t_local_sig( 1UL, 0, FD_TXN_M_TPU_SOURCE_QUIC ); /* dropped while another validator leads: no slot's */
+  t_local_sig( 2UL, 9, FD_TXN_M_TPU_SOURCE_QUIC );
+  t_rx_ns = pack_tile_yucacl_now_ns( tctx )-1000000L;
+  t_batch( 1U, 1, 10UL, 1, 1, 10UL, w_a ); /* for slot 10, before it opens */
+  t_rx_ns = 0L;
+  FD_TEST( t_local_dropped()==2UL && !t_slot() );
+
+  t_become_leader( 10UL );
+  t_local_sig( 3UL, 3,   FD_TXN_M_TPU_SOURCE_QUIC   );
+  t_local_sig( 4UL, 4,   FD_TXN_M_TPU_SOURCE_QUIC   ); /* not sampled */
+  t_local_sig( 5UL, 0,   FD_TXN_M_TPU_SOURCE_UDP    );
+  t_local_sig( 6UL, 255, FD_TXN_M_TPU_SOURCE_BUNDLE );
+  t_local_sig( 7UL, 2,   200UL                      );
+  ulong cnt;
+  t_credit();
+  FD_TEST( t_microblock( 0UL, &cnt ) && cnt==1UL );
+  FD_TEST( !t_slot() );
+  tctx->slot_end_ns = pack_tile_yucacl_now_ns( tctx )-1L;
+  t_credit();
+  FD_TEST( tctx->leader_slot==ULONG_MAX );
+  t_credit(); /* published at the credit after the one that ended the slot */
+  fd_yucacl_slot_t const * slot = t_slot();
+  FD_TEST( slot && slot->slot==10UL && slot->owned==1 && !t_slot() );
+  FD_TEST( slot->local_dropped[ LD( QUIC ) ]==2UL && slot->local_dropped[ LD( UDP ) ]==1UL && slot->local_dropped[ LD( BLOCK_ENGINE ) ]==1UL &&
+           slot->local_dropped[ LD( OTHER ) ]==1UL && !slot->local_dropped[ LD( GOSSIP ) ] && !slot->local_dropped[ LD( OWN_SEND ) ] );
+  FD_TEST( slot->sig_sampled==3UL && slot->sig[ 0 ][ 0 ]==3 && slot->sig[ 1 ][ 0 ]==0 && slot->sig[ 2 ][ 0 ]==2 );
+  fd_txn_p_t txnp[1];
+  make_txn( txnp, 5UL, 10000U, 5.0, "N", "" );
+  txnp->payload[ 1 ] = 0;
+  FD_TEST( fd_memeq( slot->sig[ 1 ], txnp->payload+1UL, 64UL ) );
+  FD_TEST( slot->batch[ BS( RECEIVED ) ]==1UL && slot->batch[ BS( ACCEPTED ) ]==1UL && slot->batch[ BS( SCHEDULED ) ]==1UL );
+  FD_TEST( slot->first_schedule_delay_ns>0L );
+  ulong wait = 0UL;
+  for( ulong i=0UL; i<6UL; i++ ) wait += slot->wait_ns[ i ];
+  FD_TEST( wait==fd_histf_sum( tctx->yucacl_rx_to_first_outcome ) && wait>0UL );
+
+  /* The next slot's counts are its own: a batch, no local transaction
+     dropped in it (one between the slots), more sampled signatures
+     than the frag lists */
+  t_execle_done( 0UL );
+  t_credit();
+  t_local_sig( 8UL, 1, FD_TXN_M_TPU_SOURCE_QUIC );
+  t_become_leader( 11UL );
+  t_batch( 2U, 1, 11UL, 1, 1, 20UL, w_b );
+  t_credit();
+  FD_TEST( t_microblock( 0UL, &cnt ) || t_microblock( 1UL, &cnt ) );
+  for( ulong id=100UL; id<100UL+FD_YUCACL_SLOT_SIG_MAX+8UL; id++ ) t_local_sig( id, 1, FD_TXN_M_TPU_SOURCE_TXSEND );
+  tctx->slot_end_ns = pack_tile_yucacl_now_ns( tctx )-1L;
+  t_credit(); t_credit();
+  slot = t_slot();
+  FD_TEST( slot && slot->slot==11UL && slot->owned==1 );
+  FD_TEST( slot->local_dropped[ LD( OWN_SEND ) ]==FD_YUCACL_SLOT_SIG_MAX+8UL && !slot->local_dropped[ LD( QUIC ) ] && !slot->local_dropped[ LD( UDP ) ] );
+  FD_TEST( slot->sig_sampled==FD_YUCACL_SLOT_SIG_MAX+8UL );
+  for( ulong i=0UL; i<FD_YUCACL_SLOT_SIG_MAX; i++ ) {
+    ulong id; fd_memcpy( &id, slot->sig[ i ], 8UL );
+    FD_TEST( ( id>>8 )==( ( 100UL+i )>>8 ) && slot->sig[ i ][ 0 ]==1 && slot->sig[ i ][ 8 ]=='g' );
+  }
+  FD_TEST( slot->batch[ BS( RECEIVED ) ]==1UL && slot->batch[ BS( SCHEDULED ) ]==1UL );
+
+  /* A slot that schedules nothing: no delay, no counts, and no
+     signature of a transaction dropped after it ended, before its
+     frag is published */
+  t_become_leader( 12UL );
+  tctx->slot_end_ns = pack_tile_yucacl_now_ns( tctx )-1L;
+  t_credit();
+  t_local_sig( 300UL, 1, FD_TXN_M_TPU_SOURCE_QUIC );
+  t_credit();
+  slot = t_slot();
+  FD_TEST( slot && slot->slot==12UL && !slot->first_schedule_delay_ns && !slot->sig_sampled && !slot->batch[ BS( RECEIVED ) ] );
+  for( ulong i=0UL; i<6UL; i++ ) FD_TEST( !slot->local_dropped[ i ] && !slot->wait_ns[ i ] );
+
+  /* A slot pack packs with the block its own says so */
+  tile_new();
+  t_become_leader( 20UL );
+  tctx->slot_end_ns = pack_tile_yucacl_now_ns( tctx )-1L;
+  t_credit(); t_credit();
+  slot = t_slot();
+  FD_TEST( slot && slot->slot==20UL && !slot->owned );
+#undef LD
+#undef BS
+}
 
 /* The first schedule's delay in the slots 2 to 4 of a leader window,
    each on our previous slot, apart from the window's first slot: not
@@ -2481,7 +3010,7 @@ static ulong     p_ran_cnt;
 static ushort    p_gen;                 /* the generation pack acknowledged last */
 static ulong     p_next_slot;
 static ulong     p_order;
-static ulong     p_last_sched;          /* order+1 of the last batch scheduled, 0 if none */
+static ulong     p_overtake_cnt;        /* batches scheduled ahead of an earlier one of their slot */
 static ulong     p_local_id;
 static ulong     p_vote_id;
 static ulong     p_sched_cnt;
@@ -2597,14 +3126,19 @@ p_read( void ) {
         if( FD_UNLIKELY( b->state!=P_SENT ) ) FD_LOG_ERR(( "batch %u scheduled in state %u", seq, b->state ));
         FD_TEST( cnt==b->cnt );
         FD_TEST( b->ogen==p_gen && b->slot==tctx->leader_slot );
-        if( FD_UNLIKELY( b->order+1UL<=p_last_sched ) ) FD_LOG_ERR(( "batch %u (arrival %lu) scheduled after arrival %lu", seq, b->order, p_last_sched-1UL ));
+        /* Ahead of an earlier batch only if that one is of this
+           generation and slot and they share no account */
+        int ahead = 0;
         for( ulong k=0UL; k<p_open_cnt; k++ ) {
           p_batch_t const * a = &p_batch[ p_open[ k ] ];
-          if( FD_UNLIKELY( p_open[ k ]!=seq && a->order<b->order && (a->writes & b->writes) ) ) {
+          if( p_open[ k ]==seq || a->order>b->order || a->ogen!=p_gen ) continue;
+          if( FD_UNLIKELY( a->writes & b->writes ) ) {
             FD_LOG_ERR(( "order: batch %u scheduled before batch %u, earlier on its accounts, was answered", seq, p_open[ k ] ));
           }
+          if( FD_UNLIKELY( a->slot>b->slot ) ) FD_LOG_ERR(( "batch %u scheduled ahead of batch %u, held for slot %lu", seq, p_open[ k ], a->slot ));
+          ahead = 1;
         }
-        p_last_sched = b->order+1UL;
+        p_overtake_cnt += (ulong)ahead;
         FD_TEST( mb[ 0 ].yucacl.ord==p_ord++ ); /* in the same sequence as the answers, before the microblock went out */
         for( ulong j=0UL; j<cnt; j++ ) {
           FD_TEST( mb[ j ].txnp->source_tpu==FD_TXN_M_TPU_SOURCE_YUCA );
@@ -2852,7 +3386,7 @@ test_tile_property( uint  seed,
   t_answered_track = 0;
   fd_rng_t _prng[1];
   fd_rng_t * rng = fd_rng_join( fd_rng_new( _prng, seed, 0UL ) );
-  p_batch_cnt = 0U; p_open_cnt = 0UL; p_ran_cnt = 0UL; p_last_sched = 0UL; p_order = 0UL;
+  p_batch_cnt = 0U; p_open_cnt = 0UL; p_ran_cnt = 0UL; p_overtake_cnt = 0UL; p_order = 0UL;
   p_gen = 0; p_next_slot = 100UL; p_local_id = P_LOCAL_BASE; memset( p_local_owned, 0, sizeof(p_local_owned) ); p_vote_id = 0UL;
   p_be_cnt = 0UL; p_be_sent = 0UL; p_be_last = 0UL; p_takeovers = 0UL; p_last_override = 0; p_be_sched_cnt = 0UL;
   p_open_slot = ULONG_MAX; p_open_owned = 0; p_squeezed = 0; p_ord = tctx->yucacl_ord;
@@ -2985,8 +3519,9 @@ test_tile_property( uint  seed,
   FD_TEST( !p_open_cnt );
   FD_TEST( !pack_tile_yucacl_pending_cnt( tctx ) );
 
-  FD_LOG_NOTICE(( "property seed %u: %lu steps, %u batches: %lu ran, %lu answered by pack, %lu retired; %lu hand-backs; %lu local and %lu votes scheduled",
-                  seed, step_cnt, p_batch_cnt, p_sched_cnt, p_answer_cnt, p_retire_cnt, p_handback_cnt, p_local_sched_cnt, p_vote_sched_cnt ));
+  FD_LOG_NOTICE(( "property seed %u: %lu steps, %u batches: %lu ran (%lu ahead of an earlier one), %lu answered by pack, %lu retired; %lu hand-backs; %lu local and %lu votes scheduled",
+                  seed, step_cnt, p_batch_cnt, p_sched_cnt, p_overtake_cnt, p_answer_cnt, p_retire_cnt, p_handback_cnt, p_local_sched_cnt, p_vote_sched_cnt ));
+  FD_TEST( p_overtake_cnt && p_overtake_cnt==tctx->yucacl_overtake[ FD_METRICS_ENUM_YUCACL_OVERTAKE_V_RAN_IDX ] );
   ulong const * be = fd_pack_yucacl_be_bundle_metrics( tctx->pack );
   FD_LOG_NOTICE(( "property seed %u: %lu Block Engine bundles, %lu scheduled; %lu takeovers (%lu slots one waited for): kept %lu, scheduled after hand-back %lu, deleted at takeover %lu, evicted for a batch %lu",
                   seed, p_be_cnt, p_be_sched_cnt, p_takeovers, tctx->yucacl_takeover_deferred, be[ BE_KEPT ], be[ BE_HANDBACK ], be[ BE_TAKEOVER ], be[ BE_EVICTED ] ));
@@ -3144,6 +3679,9 @@ t_dnf_setup( int rebates ) {
   t_member( 901U, 5, 1, 10UL, 1, 2, 1, 9011UL, "K", 0 );
   t_compute = 10000U;
   t_member( 902U, 5, 1, 10UL, 0, 1, 1, 9020UL, "K", 0 );
+  /* C shares no account with any and fits: it does not run ahead of a
+     head that does not fit */
+  t_member( 903U, 5, 1, 10UL, 0, 1, 1, 9030UL, "J", 0 );
 
   for( ulong k=0UL; k<200UL; k++ ) {
     t_credit();
@@ -3163,9 +3701,10 @@ t_dnf_finish( int   a_answered,
               ulong a_fails ) {
   int a_done = 0;
   int b_ran  = 0;
+  int c_ran  = 0;
   ulong cnt;
   fd_txn_e_t const * mb;
-  for( ulong k=0UL; k<8UL && !b_ran; k++ ) {
+  for( ulong k=0UL; k<8UL && !( b_ran && c_ran ); k++ ) {
     t_credit();
     fd_yucacl_result_t const * res;
     while( (res = t_result()) ) {
@@ -3185,11 +3724,13 @@ t_dnf_finish( int   a_answered,
         t_execle_done( i ); /* B waits on its account */
         continue;
       }
-      FD_TEST( a_done && cnt==1UL && mb->yucacl.seq_id==902U );
+      FD_TEST( a_done && cnt==1UL );
+      if( mb->yucacl.seq_id==903U ) { c_ran = 1; t_execle_done( i ); continue; }
+      FD_TEST( mb->yucacl.seq_id==902U );
       b_ran = 1;
     }
   }
-  FD_TEST( a_done && b_ran );
+  FD_TEST( a_done && b_ran && c_ran );
   FD_TEST( t_dropped( FD_METRICS_ENUM_YUCACL_PACK_DROP_V_DOES_NOT_FIT_IDX )==(ulong)a_answered );
   FD_TEST( tctx->yucacl_work_cnt==tctx->yucacl_scheduled_cnt );
 }
@@ -3410,7 +3951,7 @@ main( int     argc,
   test_defer_budget();
   test_lookup();
   test_ordinal_rebase();
-  test_next_runnable();
+  test_overtake();
   test_keep();
   test_pre_rotation();
   test_keep_cap();
@@ -3422,7 +3963,9 @@ main( int     argc,
   test_tile_results();
   test_tile_crank_builder();
   test_tile_timing();
+  test_tile_overtake();
   test_tile_wait_split();
+  test_tile_slot_counts();
   test_tile_window_timing();
   test_tile_crank_client();
   test_tile_slot_end_keeps_later();

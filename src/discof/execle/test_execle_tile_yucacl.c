@@ -80,7 +80,8 @@ test_yucacl_run( test_env_t * env,
     in_txn[ i ].txnp->source_tpu = FD_TXN_M_TPU_SOURCE_YUCA;
     if( atomic ) in_txn[ i ].txnp->flags |= FD_TXN_P_FLAGS_BUNDLE;
     in_txn[ i ].yucacl = (fd_txn_yucacl_t){ .seq_id = seq_id, .scheduler_gen = 7, .batch_idx = (uchar)i, .revert_on_error = (uchar)atomic,
-                                            .ord = seq_id+1000U, .queue_us = (ushort)( seq_id+2000U ) }; /* pack numbers the batch and times its queue */
+                                            .ord = seq_id+1000U, .queue_us = (ushort)( seq_id+2000U ),
+                                            .not_ready_us = (ushort)( seq_id+3000U ), .head_us = (ushort)( seq_id+4000U ) }; /* pack numbers the batch and times its queue */
   }
   fd_microblock_execle_trailer_t * in_trailer = (fd_microblock_execle_trailer_t *)( in_txn+txn_cnt );
   *in_trailer = (fd_microblock_execle_trailer_t){ .bank_idx = env->bank_idx, .is_bundle = atomic };
@@ -188,6 +189,7 @@ FD_UNIT_TEST( yucacl_single_committed_failed ) {
   FD_TEST( !test_yucacl_published( 0UL ) );
   fd_yucacl_result_t const * res = test_yucacl_attached( env, 0UL );
   FD_TEST( res && res->seq_id==43U && res->execution_success && res->ord==1043U && res->queue_us==2043 );
+  FD_TEST( res->not_ready_us==3043 && res->head_us==4043 );
   FD_TEST( res->transaction_err_cnt==1 && res->transaction_err[ 0 ]==yuca_types_TransactionErrorReason_INSTRUCTION_ERROR );
   FD_TEST( res->feepayer_balance[ 0 ]==1000000UL-5000UL );
   test_env_destroy( env );
@@ -243,6 +245,7 @@ FD_UNIT_TEST( yucacl_atomic_failed ) {
   FD_TEST( !test_yucacl_attached( env, 0UL ) && !test_yucacl_attached( env, 1UL ) );
   fd_yucacl_result_t const * res = test_yucacl_published( 0UL );
   FD_TEST( res && res->seq_id==45U && res->txn_cnt==2 && !res->execution_success && res->ord==1045U && res->queue_us==2045 );
+  FD_TEST( res->not_ready_us==3045 && res->head_us==4045 );
   FD_TEST( res->transaction_err_cnt==2 );
   FD_TEST( res->transaction_err[ 0 ]==yuca_types_TransactionErrorReason_COMMIT_CANCELLED );
   FD_TEST( res->transaction_err[ 1 ]==yuca_types_TransactionErrorReason_INSTRUCTION_ERROR );

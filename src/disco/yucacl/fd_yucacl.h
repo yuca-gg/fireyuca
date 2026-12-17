@@ -88,7 +88,12 @@ typedef struct fd_yucacl_shred fd_yucacl_shred_t;
 /* fd_yucacl_bundle_t is a frag of bundle_yucacl: one Jito bundle from
    the block engine, packets in execution order.  bundle_id is the
    bundle tile's, commission and commission_pubkey the block engine's
-   block builder (GetBlockBuilderFeeInfo), forwarded as they are. */
+   block builder (GetBlockBuilderFeeInfo), forwarded as they are.
+   rx_ns is when the bundle tile received it (wallclock), and
+   be_rx_delay_us the block engine's send timestamp of its message to
+   then, saturated, as the bundle tile samples it into
+   MessageRxDelayNanos: the ForwardedBundle's hold_us and
+   be_rx_delay_us. */
 
 #define FD_YUCACL_BUNDLE_TXN_MAX (5UL)
 
@@ -97,6 +102,8 @@ struct fd_yucacl_bundle {
   ulong txn_cnt;
   uchar commission;
   uchar commission_pubkey[ 32 ];
+  uint  be_rx_delay_us;
+  long  rx_ns;
   struct {
     ulong payload_sz;
     uchar payload[ FD_TXN_MTU ];
@@ -165,6 +172,7 @@ struct fd_yucacl_result {
   ushort scheduling_error;       /* FD_YUCACL_SCHED_ERR_NONE or a yuca_types_SchedulingError */
   uchar  transaction_err      [ FD_YUCACL_TXN_MAX ]; /* yuca_types_TransactionErrorReason, 0 (ACCOUNT_IN_USE) also when none: see transaction_err_cnt */
   uchar  transaction_err_cnt;    /* transactions with an error, 0 if none */
+  ushort not_ready_us;           /* the part of queue_us at the head of pack's queue, held by something not its own (below) */
   uint   consumed_cus         [ FD_YUCACL_TXN_MAX ]; /* execution CUs, 0 if it never executed */
   ulong  feepayer_balance     [ FD_YUCACL_TXN_MAX ]; /* lamports after it, for a committed result */
   uint   loaded_accounts_data_size[ FD_YUCACL_TXN_MAX ];
@@ -173,6 +181,7 @@ struct fd_yucacl_result {
   uchar  deser_index;
   uchar  deser_reason;           /* yuca_types_DeserializationErrorReason */
   uint   ord;                    /* the leader's answer number (below) */
+  ushort head_us;                /* the part of queue_us at the head, blocked by itself (below) */
 };
 
 typedef struct fd_yucacl_result fd_yucacl_result_t;
@@ -191,9 +200,21 @@ typedef struct fd_yucacl_result fd_yucacl_result_t;
    scheduled, or answered without running.  Pack sets it on the results
    it builds and on the batch it schedules (execle and motor carry it to
    the answer); the yucacl tile's own answers leave it 0.  Saturated at
-   USHORT_MAX, past any slot.  It fits the padding after scheduler_gen. */
+   USHORT_MAX, past any slot.  It fits the padding after scheduler_gen.
 
-FD_STATIC_ASSERT( sizeof(fd_yucacl_result_t)==120UL, yucacl_result_size );
+   not_ready_us and head_us are two parts of queue_us, for a batch pack
+   timed at the head of its pending queue, saturated as queue_us is and
+   carried as it is.  not_ready_us: nothing of the batch could be
+   scheduled for a reason that is not its own (the slot not open, an
+   earlier answer not published, the tip crank pending, no execle idle;
+   the NotReady and ExecleBusy parts of YucaclBatchWaitDurationNanos).
+   head_us: it was blocked by itself (a conflict with work in flight, or
+   not fitting the block while cost in flight could make room; the
+   Conflict and DoesNotFit parts).  The rest of queue_us is the pipeline
+   and the time behind other batches.  The result's size is two chunks
+   of a link, as it was without them. */
+
+FD_STATIC_ASSERT( sizeof(fd_yucacl_result_t)==128UL, yucacl_result_size );
 
 /* fd_yucacl_fee_t is the block builder the Jito block engine last
    reported (GetBlockBuilderFeeInfo), which pack names when it cranks the
@@ -283,6 +304,41 @@ fd_yucacl_fee_read( fd_yucacl_fee_t const * fee,
 
 #define FD_YUCACL_PACK_SIG_LEADER_STATE (0UL)
 #define FD_YUCACL_PACK_SIG_RESULT       (1UL)
+
+/* fd_yucacl_slot_t is the frag of yucacl_slot: what pack counted
+   for leader slot slot.  local_dropped and the signatures are of the
+   slot, from pack opening it to its end; the batches' counts (batch,
+   wait_ns, head_conflict) are since the leader slot pack closed before
+   (since boot for the first), as a slot's batches come before it
+   opens.  Pack publishes one as it closes each leader slot; the yucacl
+   tile sends it to the builder that owned the slot, with its own
+   counts, as a ClientSlotReport (fd_yucacl_report.c).
+   The arrays are in the order of pack's metrics enums: local_dropped
+   YucaclLocalDrop (the transaction's source), batch YucaclBatchStage,
+   wait_ns YucaclBatchWait, head_conflict YucaclHeadConflict.
+   sig_sampled counts the local transactions dropped whose first
+   signature's first byte is below FD_YUCACL_SIG_SAMPLE_BELOW (1 in
+   64, the same ones at every validator), sig the first
+   FD_YUCACL_SLOT_SIG_MAX of them. */
+
+#define FD_YUCACL_SIG_SAMPLE_BELOW (4)
+#define FD_YUCACL_SLOT_SIG_MAX     (32UL)
+
+struct fd_yucacl_slot {
+  ulong slot;
+  ulong local_dropped[ 6 ];
+  ulong batch        [ 6 ];
+  ulong wait_ns      [ 6 ];
+  ulong head_conflict[ 3 ];
+  long  first_schedule_delay_ns; /* pack opening the slot to its first batch scheduled, 0 if it scheduled none */
+  ulong sig_sampled;
+  uchar owned;                   /* pack packed the slot in client mode */
+  uchar sig[ FD_YUCACL_SLOT_SIG_MAX ][ 64 ];
+};
+
+typedef struct fd_yucacl_slot fd_yucacl_slot_t;
+
+#define FD_YUCACL_SLOT_DEPTH (128UL)
 
 #define FD_YUCACL_RESULT_SIG( gen, ord, committed ) \
   (FD_YUCACL_PACK_SIG_RESULT|((ulong)!!(committed)<<1)|((ulong)(gen)<<16)|((ulong)(ord)<<32))

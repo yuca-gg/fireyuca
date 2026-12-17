@@ -40,6 +40,17 @@
                   one execle idle (checks the crank is not checked again
                   on every iteration)
 
+   and what the search for a batch to run ahead of a head that waits on
+   a conflict costs (fd_pack_yucacl_peek_overtake, per search: the pack
+   tile makes one per change, not per iteration, see client-blocked),
+   with the whole window of FD_PACK_YUCACL_OVERTAKE_BATCH_MAX batches
+   behind the head, each sharing only its last account with the head:
+
+     overtake1-none   one transaction batches, none free
+     overtake1-last   the same, the last one free
+     overtake5-none   five transaction batches, none free
+     overtake5-last   the same, the last one free
+
    and, with the yucacl tile, the memory it adds and what encoding a
    results message for the builder costs (row results).
 
@@ -767,6 +778,80 @@ bench_be( fd_pack_t *  pack,
 }
 #endif
 
+#ifdef FD_PACK_SCHEDULE_YUCA_ONLY
+/* ov_batch inserts Yuca batch seq_id, of grp transactions, each of a
+   signer of its own (the one account it writes), but the first of
+   signer first and the last of signer last, if not 0 */
+
+#define OV_SHARED (1UL<<42)
+
+static void
+ov_batch( fd_pack_t * pack,
+          uint        seq_id,
+          ulong       grp,
+          ulong       first,
+          ulong       last ) {
+  fd_txn_e_t * _bundle[ FD_PACK_MAX_TXN_PER_BUNDLE ];
+  fd_txn_e_t * const * bundle = fd_pack_insert_bundle_init( pack, _bundle, grp );
+  for( ulong j=0UL; j<grp; j++ ) {
+    ulong id = 2000UL+16UL*seq_id+j;
+    make_txn( bundle[ j ]->txnp, ( last && j==grp-1UL ) ? last : ( first && !j ) ? first : id );
+    fd_memcpy( bundle[ j ]->txnp->payload+1UL+16UL, &id, sizeof(ulong) ); /* its signature its own */
+    bundle[ j ]->txnp->source_tpu = FD_TXN_M_TPU_SOURCE_YUCA;
+    bundle[ j ]->yucacl = (fd_txn_yucacl_t){ .seq_id = seq_id, .scheduler_gen = 1, .batch_idx = (uchar)j, .revert_on_error = 1 };
+  }
+  ulong deleted;
+  FD_TEST( fd_pack_insert_bundle_fini( pack, bundle, grp, 1000UL, 0, NULL, &deleted )>=0 && !deleted );
+}
+
+static void
+bench_overtake( char const * name,
+                ulong        grp,
+                int          found,
+                ulong        cnt,
+                ulong        rounds ) {
+  if( only && strcmp( only, name ) ) return;
+  ulong  footprint = fd_pack_footprint( DEPTH, 1UL, 2UL, limits );
+  void * mem       = aligned_alloc( fd_pack_align(), fd_ulong_align_up( footprint, fd_pack_align() ) );
+  FD_TEST( mem );
+  fd_pack_t * pack = fd_pack_join( fd_pack_new( mem, DEPTH, 1UL, 2UL, limits, NULL, 0UL, _rng ) );
+  FD_TEST( pack );
+  fd_pack_set_rotation_end_ns( pack, LONG_MAX );
+  fd_pack_set_initializer_bundles_ready( pack );
+  int flags = FD_PACK_SCHEDULE_BUNDLE|FD_PACK_SCHEDULE_TXN|FD_PACK_SCHEDULE_YUCA_ONLY|FD_PACK_SCHEDULE_YUCA_READY;
+
+  /* In flight: a writer of the account the head writes first.  The
+     head writes one more, which each batch behind it writes last. */
+  ulong hint;
+  ov_batch( pack, 0U, 1UL, 0UL, OV_SHARED );
+  FD_TEST( fd_pack_peek_bundle_candidate( pack, 1, &hint ) );
+  FD_TEST( fd_pack_schedule_next_microblock_with_bundle_hint( pack, 1500000UL, 0UL, flags, hint, out )==1UL );
+  ov_batch( pack, 1U, 2UL, OV_SHARED, OV_SHARED+1UL );
+  for( ulong k=0UL; k<FD_PACK_YUCACL_OVERTAKE_BATCH_MAX; k++ ) {
+    int free_one = found && k==FD_PACK_YUCACL_OVERTAKE_BATCH_MAX-1UL;
+    ov_batch( pack, 2U+(uint)k, grp, 0UL, free_one ? 0UL : OV_SHARED+1UL );
+  }
+  FD_TEST( fd_pack_peek_bundle_candidate( pack, 1, &hint ) );
+  FD_TEST( !fd_pack_schedule_next_microblock_with_bundle_hint( pack, 1500000UL, 1UL, flags, hint, out ) && fd_pack_yucacl_head_conflicts( pack ) );
+
+  long * run = malloc( rounds*sizeof(long) );
+  FD_TEST( run );
+  for( ulong r=0UL; r<rounds+2UL; r++ ) { /* 2 to warm up */
+    long t0 = fd_tickcount();
+    for( ulong i=0UL; i<cnt; i++ ) {
+      fd_txn_e_t const * cand = fd_pack_yucacl_peek_overtake( pack, &hint );
+      FD_TEST( found ? ( cand && cand->yucacl.seq_id==(uint)(1UL+FD_PACK_YUCACL_OVERTAKE_BATCH_MAX) ) : !cand );
+    }
+    if( r>=2UL ) run[ r-2UL ] = fd_tickcount()-t0;
+  }
+  qsort( run, rounds, sizeof(long), cmp_long );
+  double d = (double)cnt*tick_per_ns;
+  FD_LOG_NOTICE(( "%-14s search %8.1f min %8.1f median ns per search", name, (double)run[ 0 ]/d, (double)run[ rounds/2UL ]/d ));
+  free( run );
+  free( mem );
+}
+#endif
+
 static void
 bench_tile( char const * name,
             int          mode,
@@ -835,6 +920,12 @@ main( int     argc,
   bench( pack, "emptyh",  MODE_EMPTYH,  1UL,                        txn_cnt, rounds );
 #endif
   free( mem );
+#ifdef FD_PACK_SCHEDULE_YUCA_ONLY
+  bench_overtake( "overtake1-none", 1UL,                        0, 10000UL, rounds );
+  bench_overtake( "overtake1-last", 1UL,                        1, 10000UL, rounds );
+  bench_overtake( "overtake5-none", FD_PACK_MAX_TXN_PER_BUNDLE, 0, 10000UL, rounds );
+  bench_overtake( "overtake5-last", FD_PACK_MAX_TXN_PER_BUNDLE, 1, 10000UL, rounds );
+#endif
 
   t_frags = aligned_alloc( FD_CHUNK_ALIGN, fd_ulong_align_up( sizeof(fd_became_leader_t), FD_CHUNK_ALIGN ) + txn_cnt*T_STRIDE );
   FD_TEST( t_frags );

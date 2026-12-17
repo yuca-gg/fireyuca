@@ -1,5 +1,5 @@
 ifdef FD_HAS_HOSTED
-$(call add-objs,fd_yucacl_batch fd_yucacl_bundle fd_yucacl_client fd_yucacl_ctl fd_yucacl_fanout fd_yucacl_ingress fd_yucacl_order fd_yucacl_results fd_yucacl_tile,fd_disco)
+$(call add-objs,fd_yucacl_batch fd_yucacl_bundle fd_yucacl_client fd_yucacl_ctl fd_yucacl_fanout fd_yucacl_ingress fd_yucacl_order fd_yucacl_report fd_yucacl_results fd_yucacl_tile fd_yucacl_txn,fd_disco)
 $(call make-unit-test,test_yucacl_client,test_yucacl_client,fd_disco fd_waltz fd_tls fd_flamenco fd_tango fd_ballet fd_util)
 $(call run-unit-test,test_yucacl_client)
 $(call make-unit-test,test_yucacl_results,test_yucacl_results,fd_disco fd_waltz fd_tls fd_flamenco fd_tango fd_ballet fd_util)

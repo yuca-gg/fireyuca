@@ -30,6 +30,15 @@ PB_BIND(yuca_types_LeaderState, yuca_types_LeaderState, AUTO)
 PB_BIND(yuca_types_ForwardedBundle, yuca_types_ForwardedBundle, 4)
 
 
+PB_BIND(yuca_types_ForwardedTransaction, yuca_types_ForwardedTransaction, 2)
+
+
+PB_BIND(yuca_types_ForwardedTransactions, yuca_types_ForwardedTransactions, 4)
+
+
+PB_BIND(yuca_types_ClientSlotReport, yuca_types_ClientSlotReport, 2)
+
+
 PB_BIND(yuca_types_AtomicTxnBatch, yuca_types_AtomicTxnBatch, AUTO)
 
 
@@ -73,6 +82,8 @@ PB_BIND(yuca_types_TransactionCommittedResult, yuca_types_TransactionCommittedRe
 
 
 PB_BIND(yuca_types_YucaConfig, yuca_types_YucaConfig, 2)
+
+
 
 
 

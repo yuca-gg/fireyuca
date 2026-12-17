@@ -112,6 +112,7 @@ struct srv {
   int                fd;        /* the accepted connection */
   int                eof;
   int                standby;   /* what its heartbeats say */
+  ulong              caps;      /* and the capabilities they announce */
   struct sockaddr_in addr;
   uchar              rx[ 1UL<<18 ];
   ulong              rx_sz;
@@ -394,6 +395,7 @@ srv_send( srv_t * b,
     resp.versioned_msg.v0.which_resp = yuca_api_SchedulerResponseV0_heart_beat_tag;
     resp.versioned_msg.v0.resp.heart_beat.time_sent_microseconds = (ulong)test_now/1000UL;
     resp.versioned_msg.v0.resp.heart_beat.standby                = !!b->standby;
+    resp.versioned_msg.v0.resp.heart_beat.capabilities           = b->caps;
   }
   srv_message( b, b->call[ METHOD_STREAM ], &yuca_api_SchedulerResponse_msg, &resp );
 }
@@ -642,6 +644,7 @@ check_proof( srv_t const *                b,
   fd_memcpy( signed_msg+FD_KEYGUARD_YUCA_AUTH_LABEL_SZ, ch,                    46UL );
   FD_TEST( fd_ed25519_verify( signed_msg, sizeof(signed_msg), sig, pubkey, test_sha )==FD_ED25519_SUCCESS );
   FD_TEST( proof->holds_later_slot_batches );
+  FD_TEST( proof->capabilities==( FD_YUCACL_CAP_FORWARD_TXNS | FD_YUCACL_CAP_SLOT_REPORT ) );
 }
 
 /* prove answers b's challenge and checks the proof the client opens
@@ -981,6 +984,8 @@ typedef struct {
   uint                                  seq_id;
   uint                                  residence_us;
   uint                                  queue_us;
+  uint                                  not_ready_us;
+  uint                                  head_us;
   int                                   committed;
   yuca_types_NotCommitted               nc;
   ulong                                 txn_cnt;
@@ -1012,6 +1017,8 @@ srv_results( srv_t * b ) {
       t->seq_id       = res.seq_id;
       t->residence_us = res.leader_residence_us;
       t->queue_us     = res.leader_queue_us;
+      t->not_ready_us = res.leader_not_ready_us;
+      t->head_us      = res.leader_head_us;
       t->committed    = res.which_result==yuca_types_AtomicTxnBatchResult_committed_tag;
       if( !t->committed ) {
         FD_TEST( res.which_result==yuca_types_AtomicTxnBatchResult_not_committed_tag );
@@ -1775,6 +1782,461 @@ test_block_builder( void ) {
   close_all();
 }
 
+/* The leader's own transactions (fd_yucacl_txn.c) *************************/
+
+/* txnm_make makes the dedup_resolv frag of a transaction: payload, as
+   verify parsed it, from source at rx_ns.  Returns its size.  A
+   payload over FD_TXN_MTU_V0 stands for a v1 transaction: it is parsed
+   as its first FD_TXN_MTU_V0 bytes, enough for the tile, which reads its
+   size and its instructions. */
+
+static uchar txnm_buf[ FD_TPU_PARSED_MTU ] __attribute__((aligned(alignof(fd_txn_m_t))));
+
+static ulong
+txnm_make( uchar const * payload,
+           ulong         payload_sz,
+           ulong         source,
+           long          rx_ns ) {
+  fd_txn_m_t * txnm = (fd_txn_m_t *)txnm_buf;
+  memset( txnm_buf, 0, sizeof(txnm_buf) );
+  txnm->payload_sz       = (ushort)payload_sz;
+  txnm->source_tpu       = (uchar)source;
+  txnm->first_seen_nanos = rx_ns;
+  fd_memcpy( fd_txn_m_payload( txnm ), payload, payload_sz );
+  txnm->txn_t_sz = (ushort)fd_txn_parse( payload, fd_ulong_min( payload_sz, FD_TXN_MTU_V0 ), fd_txn_m_txn_t( txnm ), NULL );
+  FD_TEST( txnm->txn_t_sz );
+  return fd_txn_m_realized_footprint( txnm, 1, 0 );
+}
+
+/* tx_make_sz is tx_make with instruction data that makes the
+   transaction sz bytes (at least 300) */
+
+static ulong
+tx_make_sz( uchar * buf,
+            ulong   id,
+            ulong   sz ) {
+  ulong base    = tx_make( buf, id );  /* its last byte the data length, 0 */
+  ulong data_sz = sz-base-1UL;         /* two bytes of length */
+  FD_TEST( sz>=300UL && data_sz>=128UL && data_sz<16384UL );
+  buf[ base-1UL ] = (uchar)( 0x80UL | ( data_sz & 0x7fUL ) );
+  buf[ base     ] = (uchar)( data_sz>>7 );
+  for( ulong i=0UL; i<data_sz; i++ ) buf[ base+1UL+i ] = (uchar)( id+i );
+  return sz;
+}
+
+/* local_txn hands the tile a transaction dedup passed, as its frag
+   callbacks do: wanted, then pushed.  Returns 1 if the tile read it. */
+
+static int
+local_txn( ulong id,
+           ulong sz,
+           ulong source,
+           long  rx_ns ) {
+  uchar payload[ FD_TPU_MTU ];
+  ulong payload_sz = sz ? tx_make_sz( payload, id, fd_ulong_min( sz, FD_TXN_MTU_V0 ) ) : tx_make( payload, id );
+  if( sz>FD_TXN_MTU_V0 ) { memset( payload+payload_sz, 0, sz-payload_sz ); payload_sz = sz; }
+  ulong frag_sz    = txnm_make( payload, payload_sz, source, rx_ns );
+  if( !fd_yucacl_txn_wanted( ctx ) ) return 0;
+  fd_yucacl_txn_push( ctx, (fd_txn_m_t const *)txnm_buf, frag_sz );
+  return 1;
+}
+
+#define LOCAL( r ) ctx->metrics.local_txn[ FD_METRICS_ENUM_YUCACL_LOCAL_TXN_V_##r##_IDX ]
+
+/* next_txns decodes the next ForwardBundlesMessage b received into
+   fbm, a ForwardedTransactions of at most FD_YUCACL_TXN_MSG_MAX bytes,
+   and returns how many it holds, 0 if none came */
+
+static ulong
+next_txns( srv_t * b ) {
+  ulong read = b->msg_read;
+  if( !srv_next_bundles( b, &fbm ) ) return 0UL;
+  FD_TEST( fbm.which_msg==yuca_api_ForwardBundlesMessage_forwarded_transactions_tag );
+  for( ulong i=read; i<b->msg_read; i++ ) FD_TEST( b->msgs[ i ].method!=METHOD_BUNDLES || b->msgs[ i ].sz<=FD_YUCACL_TXN_MSG_MAX );
+  FD_TEST( fbm.msg.forwarded_transactions.txns_count>=1 && fbm.msg.forwarded_transactions.txns_count<=FD_YUCACL_TXN_PER_MSG );
+  return fbm.msg.forwarded_transactions.txns_count;
+}
+
+/* check_txn checks a ForwardedTransaction is the transaction id of
+   local_txn */
+
+static void
+check_txn( yuca_types_ForwardedTransaction const * t,
+           ulong                                   id,
+           ulong                                   sz,
+           yuca_types_TxnSource                    source,
+           uint                                    age_us ) {
+  uchar payload[ FD_TPU_MTU ];
+  ulong payload_sz = sz ? tx_make_sz( payload, id, sz ) : tx_make( payload, id );
+  FD_TEST( t->data.size==payload_sz && fd_memeq( t->data.bytes, payload, payload_sz ) );
+  FD_TEST( t->source==source && t->age_us==age_us );
+}
+
+static void
+test_local_txns( void ) {
+  srv_t * b0 = &srvs[ 0 ];
+  close_all();
+  client_new( 1UL );
+  b0->standby = 0;
+  b0->caps    = 0UL;
+  fd_yucacl_session_t * sess = session_of( b0 );
+
+  /* No session: pack drops nothing, nothing to count */
+  FD_TEST( !local_txn( 1UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
+  for( ulong i=0UL; i<FD_METRICS_ENUM_YUCACL_LOCAL_TXN_CNT; i++ ) FD_TEST( !ctx->metrics.local_txn[ i ] );
+
+  /* A builder that does not announce the capability gets none: a
+     ForwardedTransactions would end its stream.  Counted, nothing
+     queued, the streams carry their proof only. */
+  connect_session( b0 );
+  prove( b0 );
+  go_live( b0 );
+  RUN_UNTIL( ctx->active_idx==0UL );
+  RUN_UNTIL( sess->bundle_stream[ 0 ] && sess->bundle_stream[ 1 ] );
+  RUN_UNTIL( srv_pending( b0, METHOD_BUNDLES )==2UL );
+  for( ulong i=0UL; i<2UL; i++ ) {
+    FD_TEST( srv_next_bundles( b0, &fbm ) && fbm.which_msg==yuca_api_ForwardBundlesMessage_auth_proof_tag );
+    check_proof( b0, &fbm.msg.auth_proof );
+  }
+  FD_TEST( !sess->caps );
+  FD_TEST( !local_txn( 1UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
+  FD_TEST( !local_txn( 2UL, 0UL, FD_TXN_M_TPU_SOURCE_UDP,  test_now ) );
+  FD_TEST( LOCAL( NO_CAPABILITY )==2UL && !ctx->txn_cnt && !ctx->txn_step_due );
+  RUN_FOR( 64UL );
+  FD_TEST( !srv_pending( b0, METHOD_BUNDLES ) );
+
+  /* Only the slot report's bit: still none */
+  b0->caps = FD_YUCACL_CAP_SLOT_REPORT;
+  srv_send( b0, 0, 0U );
+  RUN_UNTIL( sess->caps==FD_YUCACL_CAP_SLOT_REPORT );
+  FD_TEST( !local_txn( 3UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) && LOCAL( NO_CAPABILITY )==3UL );
+
+  /* Its heartbeat announces it: each transaction goes once, in order,
+     with its source and its age; a simple vote and one over 1232 bytes
+     never */
+  b0->caps = FD_YUCACL_CAP_FORWARD_TXNS;
+  srv_send( b0, 0, 0U );
+  RUN_UNTIL( sess->caps==FD_YUCACL_CAP_FORWARD_TXNS );
+  FD_TEST( !fd_yucacl_txn_step_due( ctx ) );
+  FD_TEST( local_txn( 10UL, 0UL,    FD_TXN_M_TPU_SOURCE_QUIC,   test_now-5000000L ) );
+  FD_TEST( fd_yucacl_txn_step_due( ctx ) ); /* no link to drain (a test): at once */
+  FD_TEST( local_txn( 11UL, 0UL,    FD_TXN_M_TPU_SOURCE_BUNDLE, test_now-1L       ) ); /* under a microsecond: 0, not written */
+  FD_TEST( local_txn( 12UL, 1232UL, FD_TXN_M_TPU_SOURCE_TXSEND, 0L                ) ); /* its arrival unknown */
+  FD_TEST( local_txn( 13UL, 1233UL, FD_TXN_M_TPU_SOURCE_UDP,    test_now          ) );
+  FD_TEST( local_txn( 14UL, 0UL,    200UL,                      test_now+1000L    ) ); /* a source the wire has no name for, a clock behind */
+  ulong vote_sz = txnm_make( sample_vote, sample_vote_sz, FD_TXN_M_TPU_SOURCE_GOSSIP, test_now );
+  FD_TEST( fd_yucacl_txn_wanted( ctx ) );
+  fd_yucacl_txn_push( ctx, (fd_txn_m_t const *)txnm_buf, vote_sz );
+  FD_TEST( ctx->txn_cnt==4UL && LOCAL( OVERSIZE )==1UL && LOCAL( VOTE )==1UL && !LOCAL( FORWARDED ) );
+  RUN_UNTIL( srv_pending( b0, METHOD_BUNDLES ) );
+  FD_TEST( next_txns( b0 )==4UL );
+  yuca_types_ForwardedTransaction const * ft = fbm.msg.forwarded_transactions.txns;
+  check_txn( &ft[ 0 ], 10UL, 0UL,    yuca_types_TxnSource_SOURCE_QUIC,         5000U );
+  check_txn( &ft[ 1 ], 11UL, 0UL,    yuca_types_TxnSource_SOURCE_BLOCK_ENGINE, 0U    );
+  check_txn( &ft[ 2 ], 12UL, 1232UL, yuca_types_TxnSource_SOURCE_SEND,         0U    );
+  check_txn( &ft[ 3 ], 14UL, 0UL,    yuca_types_TxnSource_SOURCE_OTHER,        0U    );
+  RUN_FOR( 64UL );
+  FD_TEST( LOCAL( FORWARDED )==4UL && !ctx->txn_cnt && !srv_pending( b0, METHOD_BUNDLES ) );
+  FD_TEST( LOCAL( NO_CAPABILITY )==3UL && !LOCAL( QUEUE_FULL ) && !LOCAL( NO_SESSION ) );
+
+  /* More than a message takes: FD_YUCACL_TXN_PER_MSG of them, then the
+     rest, none held back to fill one; of the largest, as many as
+     FD_YUCACL_TXN_MSG_MAX bytes take */
+  for( ulong id=100UL; id<140UL; id++ ) FD_TEST( local_txn( id, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
+  RUN_UNTIL( srv_pending( b0, METHOD_BUNDLES )==2UL );
+  FD_TEST( next_txns( b0 )==32UL );
+  for( ulong i=0UL; i<32UL; i++ ) check_txn( &ft[ i ], 100UL+i, 0UL, yuca_types_TxnSource_SOURCE_QUIC, 0U );
+  FD_TEST( next_txns( b0 )==8UL );
+  for( ulong i=0UL; i<8UL; i++ ) check_txn( &ft[ i ], 132UL+i, 0UL, yuca_types_TxnSource_SOURCE_QUIC, 0U );
+  for( ulong id=200UL; id<220UL; id++ ) FD_TEST( local_txn( id, 1232UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
+  RUN_UNTIL( LOCAL( FORWARDED )==64UL );
+  RUN_UNTIL( srv_pending( b0, METHOD_BUNDLES )==2UL );
+  ulong per_msg = ( FD_YUCACL_TXN_MSG_MAX-4UL )/FD_YUCACL_TXN_ENC_MAX;
+  FD_TEST( per_msg==13UL && next_txns( b0 )==per_msg );
+  for( ulong i=0UL; i<per_msg; i++ ) check_txn( &ft[ i ], 200UL+i, 1232UL, yuca_types_TxnSource_SOURCE_QUIC, 0U );
+  FD_TEST( next_txns( b0 )==20UL-per_msg );
+  for( ulong i=0UL; i<20UL-per_msg; i++ ) check_txn( &ft[ i ], 200UL+per_msg+i, 1232UL, yuca_types_TxnSource_SOURCE_QUIC, 0U );
+
+  /* The builder holds its ForwardBundles streams: the windows take what
+     they take, the queue the rest, and once it is full each new one
+     evicts the oldest, counted.  Nothing waits on it: every push
+     returns. */
+  RUN_FOR( 256UL ); /* the client has read the windows the builder opened */
+  b0->hold_bundles = 1;
+  ulong forwarded = LOCAL( FORWARDED );
+  for( ulong id=1000UL; id<1000UL+4UL*FD_YUCACL_TXN_QUEUE_DEPTH; id++ ) {
+    FD_TEST( local_txn( id, 1232UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
+    if( !( id & 31UL ) ) RUN_FOR( 4UL );
+  }
+  RUN_FOR( 256UL );
+  ulong in_flight = LOCAL( FORWARDED )-forwarded;
+  FD_TEST( in_flight && in_flight<=2UL*65535UL/1232UL ); /* two stream windows of them, at most */
+  FD_TEST( ctx->txn_cnt==FD_YUCACL_TXN_QUEUE_DEPTH );
+  FD_TEST( LOCAL( QUEUE_FULL )==4UL*FD_YUCACL_TXN_QUEUE_DEPTH-in_flight-FD_YUCACL_TXN_QUEUE_DEPTH );
+  ulong held = 0UL;
+  while( next_txns( b0 ) ) held += fbm.msg.forwarded_transactions.txns_count;
+  FD_TEST( held==in_flight );
+
+  /* The builder's next heartbeat takes the capability back: what waits
+     is dropped, counted, and nothing more is read */
+  ulong no_cap = LOCAL( NO_CAPABILITY );
+  b0->caps = 0UL;
+  srv_send( b0, 0, 0U );
+  RUN_UNTIL( !sess->caps );
+  RUN_UNTIL( !ctx->txn_cnt );
+  FD_TEST( LOCAL( NO_CAPABILITY )==no_cap+FD_YUCACL_TXN_QUEUE_DEPTH );
+  FD_TEST( !local_txn( 20UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) && LOCAL( NO_CAPABILITY )==no_cap+FD_YUCACL_TXN_QUEUE_DEPTH+1UL );
+
+  /* What waits as the active session goes is dropped, counted: the
+     next active builder gets what pack drops from its own block on */
+  b0->caps = FD_YUCACL_CAP_FORWARD_TXNS;
+  srv_send( b0, 0, 0U );
+  RUN_UNTIL( sess->caps==FD_YUCACL_CAP_FORWARD_TXNS );
+  for( ulong id=30UL; id<35UL; id++ ) FD_TEST( local_txn( id, 1232UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
+  FD_TEST( ctx->txn_cnt==5UL && !LOCAL( NO_SESSION ) );
+  heartbeat( b0, 1, ULONG_MAX );
+  FD_TEST( !ctx->txn_cnt && LOCAL( NO_SESSION )==5UL );
+  FD_TEST( !local_txn( 36UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) && LOCAL( NO_SESSION )==5UL ); /* pack drops none now */
+
+  /* A new connection starts with no capability, whatever the last one
+     had: none until its own heartbeat announces it */
+  heartbeat( b0, 0, 0UL );
+  FD_TEST( sess->caps==FD_YUCACL_CAP_FORWARD_TXNS );
+  srv_reset( b0 );
+  RUN_UNTIL( sess->tcp_sock<0 );
+  FD_TEST( !sess->caps );
+  b0->caps = 0UL; /* the builder came back older */
+  connect_session( b0 );
+  prove( b0 );
+  go_live( b0 );
+  RUN_UNTIL( ctx->active_idx==0UL );
+  no_cap = LOCAL( NO_CAPABILITY );
+  FD_TEST( !local_txn( 40UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) && LOCAL( NO_CAPABILITY )==no_cap+1UL );
+  RUN_FOR( 64UL );
+  while( srv_next_bundles( b0, &fbm ) ) FD_TEST( fbm.which_msg==yuca_api_ForwardBundlesMessage_auth_proof_tag );
+
+  /* The counters as the tile writes them */
+  fd_yucacl_metrics_write( ctx );
+  FD_TEST( FD_MCNT_GET( YUCACL, LOCAL_TXN_FORWARDED )==LOCAL( FORWARDED ) && FD_MCNT_GET( YUCACL, LOCAL_TXN_QUEUE_FULL )==LOCAL( QUEUE_FULL ) );
+  FD_TEST( FD_MCNT_GET( YUCACL, LOCAL_TXN_NO_CAPABILITY )==LOCAL( NO_CAPABILITY ) && FD_MCNT_GET( YUCACL, LOCAL_TXN_NO_SESSION )==5UL );
+  FD_TEST( FD_MCNT_GET( YUCACL, LOCAL_TXN_OVERSIZE )==1UL && FD_MCNT_GET( YUCACL, LOCAL_TXN_VOTE )==1UL );
+}
+
+/* The slot report (fd_yucacl_report.c) ************************************/
+
+#define REPORT( r ) ctx->metrics.slot_report[ FD_METRICS_ENUM_YUCACL_SLOT_REPORT_V_##r##_IDX ]
+
+/* next_report returns the next ClientSlotReport b received (the other
+   scheduler messages skipped), NULL if none came */
+
+static yuca_types_ClientSlotReport const *
+next_report( srv_t * b ) {
+  static yuca_api_SchedulerMessage msg;
+  pb_size_t tag;
+  while( (tag = srv_next_scheduler( b, &msg )) ) {
+    if( tag==yuca_api_SchedulerMessageV0_client_slot_report_tag ) return &msg.versioned_msg.v0.msg.client_slot_report;
+  }
+  return NULL;
+}
+
+/* slot_make fills pack's counts of slot, each derived from k */
+
+static fd_yucacl_slot_t test_slot;
+
+static fd_yucacl_slot_t const *
+slot_make( ulong slot,
+           ulong k,
+           ulong sig_cnt ) {
+  memset( &test_slot, 0, sizeof(test_slot) );
+  test_slot.slot  = slot;
+  test_slot.owned = 1;
+  for( ulong i=0UL; i<6UL; i++ ) {
+    test_slot.local_dropped[ i ] = k+i;
+    test_slot.batch        [ i ] = 10UL*k+i;
+    test_slot.wait_ns      [ i ] = 1000UL*( 100UL*k+i )+999UL;
+  }
+  for( ulong i=0UL; i<3UL; i++ ) test_slot.head_conflict[ i ] = 7UL*k+i;
+  test_slot.first_schedule_delay_ns = (long)( 1000UL*( 40UL+k )+1UL );
+  test_slot.sig_sampled             = sig_cnt;
+  for( ulong i=0UL; i<fd_ulong_min( sig_cnt, FD_YUCACL_SLOT_SIG_MAX ); i++ ) memset( test_slot.sig[ i ], (int)( k+i ), 64UL );
+  return &test_slot;
+}
+
+static void
+test_slot_report( void ) {
+  srv_t * b0 = &srvs[ 0 ];
+  close_all();
+  client_new( 1UL );
+  b0->standby = 0;
+  b0->caps    = FD_YUCACL_CAP_SLOT_REPORT;
+  fd_yucacl_session_t * sess = session_of( b0 );
+  connect_session( b0 );
+  prove( b0 );
+  go_live( b0 );
+  RUN_UNTIL( ctx->active_idx==0UL );
+  FD_TEST( sess->caps==FD_YUCACL_CAP_SLOT_REPORT );
+
+  /* What the bundle and execle tiles count, as the tile reads their
+     metrics */
+  static ulong bundle_m[ FD_METRICS_TOTAL_SZ/sizeof(ulong) ];
+  static ulong execle_m[ 2 ][ FD_METRICS_TOTAL_SZ/sizeof(ulong) ];
+  ctx->bundle_metrics      = bundle_m;
+  ctx->execle_metrics[ 0 ] = execle_m[ 0 ];
+  ctx->execle_metrics[ 1 ] = execle_m[ 1 ];
+  ctx->execle_cnt          = 2UL;
+  ctx->tick_per_ns         = 2.0;
+  ulong busy_idx = (ulong)fd_ulong_find_lsb( FD_METRICS_ENUM_TILE_REGIME_G_BUSY_MASK );
+
+  /* What was counted before the slot opened is not the slot's */
+  bundle_m[ MIDX( COUNTER, BUNDLE, BUNDLE_RX         ) ] = 9UL;
+  bundle_m[ MIDX( COUNTER, BUNDLE, STANDALONE_TXN_RX ) ] = 21UL;
+  execle_m[ 0 ][ MIDX( COUNTER, TILE, REGIME_DURATION_NANOS )+busy_idx ] = 2000UL*300UL; /* 300 us of ticks */
+  execle_m[ 1 ][ MIDX( COUNTER, TILE, REGIME_DURATION_NANOS )+busy_idx ] = 2000UL*50UL;
+  execle_m[ 1 ][ MIDX( COUNTER, TILE, REGIME_DURATION_NANOS )          ] = 77777UL;      /* a regime that is not busy */
+  FD_TEST( !( FD_METRICS_ENUM_TILE_REGIME_G_BUSY_MASK & 1UL ) );
+  ctx->metrics.bundle_sent[ 0 ] = 4UL; ctx->metrics.bundle_sent[ 1 ] = 3UL;
+  ctx->metrics.bundle_dropped[ FD_METRICS_ENUM_YUCACL_BUNDLE_DROP_V_NO_SESSION_IDX ] = 1UL;
+  ctx->metrics.bundle_dropped[ FD_METRICS_ENUM_YUCACL_BUNDLE_DROP_V_QUEUE_FULL_IDX ] = 2UL;
+  ctx->metrics.bundle_dropped[ FD_METRICS_ENUM_YUCACL_BUNDLE_DROP_V_MALFORMED_IDX  ] = 3UL;
+  LOCAL( FORWARDED ) = 50UL; LOCAL( NO_SESSION ) = 1UL; LOCAL( NO_CAPABILITY ) = 2UL; LOCAL( QUEUE_FULL ) = 4UL; LOCAL( OVERSIZE ) = 8UL;
+  LOCAL( VOTE ) = 1000UL; /* never forwarded: not a drop of the forward path */
+
+  /* A slot the builder owned to its end, its last batch 30 ms before
+     the end, one more 2 ms after it: the report goes
+     FD_YUCACL_REPORT_DELAY_NS after pack closed the slot, not before */
+  long ms = 1000000L;
+  fd_yucacl_leader_state_t ls = { .slot = 800UL, .slot_end_ns = test_now+400L*ms };
+  pack_state( &ls );
+  bundle_m[ MIDX( COUNTER, BUNDLE, BUNDLE_RX         ) ] += 9UL;
+  bundle_m[ MIDX( COUNTER, BUNDLE, STANDALONE_TXN_RX ) ] += 21UL;
+  execle_m[ 0 ][ MIDX( COUNTER, TILE, REGIME_DURATION_NANOS )+busy_idx ] += 2000UL*300UL;
+  execle_m[ 1 ][ MIDX( COUNTER, TILE, REGIME_DURATION_NANOS )+busy_idx ] += 2000UL*50UL;
+  execle_m[ 1 ][ MIDX( COUNTER, TILE, REGIME_DURATION_NANOS )          ] += 77777UL;
+  ctx->metrics.bundle_sent[ 0 ] += 4UL; ctx->metrics.bundle_sent[ 1 ] += 3UL;
+  for( ulong i=0UL; i<3UL; i++ ) ctx->metrics.bundle_dropped[ i ] += 1UL+i;
+  LOCAL( FORWARDED ) += 50UL; LOCAL( NO_SESSION ) += 1UL; LOCAL( NO_CAPABILITY ) += 2UL; LOCAL( QUEUE_FULL ) += 4UL; LOCAL( OVERSIZE ) += 8UL;
+  LOCAL( VOTE ) += 1000UL;
+  fd_yucacl_ingress_batch( ctx, 800UL, test_now+370L*ms, 2UL );
+  advance( 401L*ms );
+  fd_yucacl_report_slot( ctx, slot_make( 800UL, 3UL, 2UL ), test_now );
+  FD_TEST( ctx->report_cnt==1UL && fd_yucacl_report_deadline( ctx )==test_now+FD_YUCACL_REPORT_DELAY_NS );
+  fd_yucacl_ingress_batch( ctx, 800UL, test_now+1L*ms, 1UL ); /* 2 ms after the end */
+  advance( FD_YUCACL_REPORT_DELAY_NS-1L );
+  keep_alive( b0 );
+  FD_TEST( ctx->report_cnt==1UL && !next_report( b0 ) && !REPORT( SENT ) );
+  advance( 1L );
+  RUN_UNTIL( REPORT( SENT )==1UL );
+  yuca_types_ClientSlotReport const * r;
+  RUN_UNTIL( ( advance( FD_YUCACL_REPORT_RETRY_NS ), r = next_report( b0 ) ) ); /* a stream busy at the step is tried again */
+  FD_TEST( r->slot==800UL && !ctx->report_cnt && fd_yucacl_report_deadline( ctx )==LONG_MAX );
+  FD_TEST( r->local_dropped_count==6 && r->batches_count==6 && r->wait_us_count==6 && r->head_conflict_count==3 && r->bundles_dropped_count==3 );
+  for( ulong i=0UL; i<6UL; i++ ) FD_TEST( r->local_dropped[ i ]==3UL+i && r->batches[ i ]==30UL+i && r->wait_us[ i ]==300UL+i );
+  for( ulong i=0UL; i<3UL; i++ ) FD_TEST( r->head_conflict[ i ]==21UL+i && r->bundles_dropped[ i ]==1UL+i );
+  FD_TEST( r->be_bundles_rx==9U && r->be_packets_rx==21U && r->bundles_forwarded==7U );
+  FD_TEST( r->txns_forwarded==50U && r->txns_fwd_dropped==15U );
+  FD_TEST( r->last_ingress_lead_us==-2000 && r->first_schedule_delay_us==43U && r->execle_busy_us==350UL );
+  FD_TEST( r->dropped_sampled==2U && r->dropped_sigs_count==2 );
+  for( ulong i=0UL; i<64UL; i++ ) FD_TEST( r->dropped_sigs[ 0 ][ i ]==3 && r->dropped_sigs[ 1 ][ i ]==4 );
+
+  /* The next slot's counts are its own, not cumulative, and what was
+     counted between the slots is neither's; of the sampled signatures
+     the first FD_YUCACL_SLOT_SIG_MAX are listed, all counted; a slot
+     with no batch has no lead */
+  bundle_m[ MIDX( COUNTER, BUNDLE, STANDALONE_TXN_RX ) ] += 5UL;
+  ls = (fd_yucacl_leader_state_t){ .slot = 801UL, .slot_end_ns = test_now+400L*ms };
+  pack_state( &ls );
+  ls.slot_cu_budget_remaining = 1U; /* a later state of the slot does not start it again */
+  bundle_m[ MIDX( COUNTER, BUNDLE, BUNDLE_RX ) ] += 3UL;
+  pack_state( &ls );
+  execle_m[ 0 ][ MIDX( COUNTER, TILE, REGIME_DURATION_NANOS )+busy_idx ] += 2000UL*7UL;
+  ctx->metrics.bundle_sent[ 1 ] += 5UL;
+  LOCAL( FORWARDED ) += 1UL; LOCAL( QUEUE_FULL ) += 2UL;
+  advance( 400L*ms );
+  fd_yucacl_report_slot( ctx, slot_make( 801UL, 5UL, 40UL ), test_now );
+  advance( FD_YUCACL_REPORT_DELAY_NS );
+  RUN_UNTIL( ( advance( FD_YUCACL_REPORT_RETRY_NS ), r = next_report( b0 ) ) ); /* a stream busy at the step is tried again */
+  FD_TEST( r->slot==801UL && r->local_dropped[ 5 ]==10U && r->batches[ 0 ]==50U );
+  FD_TEST( r->be_bundles_rx==3U && !r->be_packets_rx && r->bundles_forwarded==5U && !r->bundles_dropped[ 0 ] && !r->bundles_dropped[ 2 ] );
+  FD_TEST( r->txns_forwarded==1U && r->txns_fwd_dropped==2U && r->execle_busy_us==7UL && !r->last_ingress_lead_us );
+  FD_TEST( r->dropped_sampled==40U && r->dropped_sigs_count==32 && r->dropped_sigs[ 31 ][ 63 ]==36 );
+  FD_TEST( REPORT( SENT )==2UL );
+
+  /* A slot no builder owned to its end gets none: pack opened it with
+     the block its own, the tile never saw its leader state, or the
+     active session changed in it.  Its counts are not the next slot's. */
+  ctx->metrics.bundle_sent[ 0 ] = 100UL;
+  ls = (fd_yucacl_leader_state_t){ .slot = 802UL, .slot_end_ns = test_now+400L*ms };
+  pack_state( &ls );
+  slot_make( 802UL, 1UL, 0UL ); test_slot.owned = 0;
+  fd_yucacl_report_slot( ctx, &test_slot, test_now );
+  fd_yucacl_report_slot( ctx, slot_make( 900UL, 1UL, 0UL ), test_now );
+  FD_TEST( REPORT( NOT_OWNED )==2UL && !ctx->report_cnt );
+  ls = (fd_yucacl_leader_state_t){ .slot = 803UL, .slot_end_ns = test_now+400L*ms };
+  pack_state( &ls );
+  fd_yucacl_ingress_disown( ctx, 803UL, test_now+1L );
+  fd_yucacl_report_slot( ctx, slot_make( 803UL, 1UL, 0UL ), test_now );
+  FD_TEST( REPORT( NOT_OWNED )==3UL && !ctx->report_cnt );
+  ls = (fd_yucacl_leader_state_t){ .slot = 804UL, .slot_end_ns = test_now+400L*ms };
+  pack_state( &ls );
+  fd_yucacl_report_slot( ctx, slot_make( 804UL, 1UL, 0UL ), test_now );
+  advance( FD_YUCACL_REPORT_DELAY_NS );
+  RUN_UNTIL( ( advance( FD_YUCACL_REPORT_RETRY_NS ), r = next_report( b0 ) ) ); /* a stream busy at the step is tried again */
+  FD_TEST( r->slot==804UL && !r->bundles_forwarded && REPORT( SENT )==3UL );
+
+  /* A builder that does not take reports, as its last heartbeat says
+     when the report is due, gets none (it would end the stream) */
+  ls = (fd_yucacl_leader_state_t){ .slot = 805UL, .slot_end_ns = test_now+400L*ms };
+  pack_state( &ls );
+  fd_yucacl_report_slot( ctx, slot_make( 805UL, 1UL, 0UL ), test_now );
+  b0->caps = FD_YUCACL_CAP_FORWARD_TXNS;
+  srv_send( b0, 0, 0U );
+  RUN_UNTIL( sess->caps==FD_YUCACL_CAP_FORWARD_TXNS );
+  advance( FD_YUCACL_REPORT_DELAY_NS );
+  RUN_UNTIL( REPORT( NO_CAPABILITY )==1UL );
+  FD_TEST( !ctx->report_cnt && !next_report( b0 ) );
+
+  /* More slots than FD_YUCACL_REPORT_MAX wait: the oldest goes
+     unsent.  The session that owned them closes before they are due:
+     none is sent to the connection that follows. */
+  b0->caps = FD_YUCACL_CAP_SLOT_REPORT;
+  srv_send( b0, 0, 0U );
+  RUN_UNTIL( sess->caps==FD_YUCACL_CAP_SLOT_REPORT );
+  for( ulong slot=810UL; slot<810UL+FD_YUCACL_REPORT_MAX+1UL; slot++ ) {
+    ls = (fd_yucacl_leader_state_t){ .slot = slot, .slot_end_ns = test_now+400L*ms };
+    pack_state( &ls );
+    fd_yucacl_report_slot( ctx, slot_make( slot, 1UL, 0UL ), test_now );
+  }
+  FD_TEST( ctx->report_cnt==FD_YUCACL_REPORT_MAX && REPORT( QUEUE_FULL )==1UL );
+  FD_TEST( ctx->report[ ctx->report_head ].msg.slot==811UL );
+  srv_reset( b0 );
+  RUN_UNTIL( sess->tcp_sock<0 );
+  connect_session( b0 );
+  prove( b0 );
+  go_live( b0 );
+  RUN_UNTIL( ctx->active_idx==0UL );
+  advance( FD_YUCACL_REPORT_DELAY_NS );
+  RUN_UNTIL( !ctx->report_cnt );
+  FD_TEST( REPORT( NO_SESSION )==FD_YUCACL_REPORT_MAX && REPORT( SENT )==3UL && !next_report( b0 ) );
+
+  /* A report due never waits for a session to step: with the client
+     disabled it is dropped, counted, and is no deadline any more (the
+     tile would step at every turn of its loop) */
+  ls = (fd_yucacl_leader_state_t){ .slot = 830UL, .slot_end_ns = test_now+400L*ms };
+  pack_state( &ls );
+  fd_yucacl_report_slot( ctx, slot_make( 830UL, 1UL, 0UL ), test_now );
+  advance( FD_YUCACL_REPORT_DELAY_NS );
+  FD_TEST( ctx->report_cnt==1UL && fd_yucacl_report_deadline( ctx )<=test_now );
+  ctx->enabled = 0;
+  FD_TEST( !fd_yucacl_client_step( ctx, ~0UL ) );
+  FD_TEST( !ctx->report_cnt && fd_yucacl_report_deadline( ctx )==LONG_MAX && REPORT( NO_SESSION )==FD_YUCACL_REPORT_MAX+1UL );
+  ctx->enabled = 1;
+
+  fd_yucacl_metrics_write( ctx );
+  FD_TEST( FD_MCNT_GET( YUCACL, SLOT_REPORT_SENT )==3UL && FD_MCNT_GET( YUCACL, SLOT_REPORT_NOT_OWNED )==3UL );
+  FD_TEST( FD_MCNT_GET( YUCACL, SLOT_REPORT_NO_CAPABILITY )==1UL && FD_MCNT_GET( YUCACL, SLOT_REPORT_QUEUE_FULL )==1UL );
+  FD_TEST( FD_MCNT_GET( YUCACL, SLOT_REPORT_NO_SESSION )==FD_YUCACL_REPORT_MAX+1UL );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -2391,13 +2853,19 @@ main( int     argc,
   FD_TEST( ctx->active_idx==0UL );
   ulong sent0 = ctx->metrics.bundle_sent[ 0 ]+ctx->metrics.bundle_sent[ 1 ];
   fd_yucacl_bundle_push( ctx, bundle_make( 2UL, 1UL, 200UL         ) );
-  fd_yucacl_bundle_push( ctx, bundle_make( 3UL, 5UL, FD_TXN_MTU_V0 ) );
+  FD_TEST( !ctx->bundle_queue[ ctx->bundle_head ].rx_ns ); /* its age unknown: neither field written */
+  bundle_make( 3UL, 5UL, FD_TXN_MTU_V0 );
+  bundle.rx_ns          = test_now-7500000L; /* the bundle tile received it 7.5 ms ago, 1.2 ms after the Block Engine sent it */
+  bundle.be_rx_delay_us = 1200U;
+  fd_yucacl_bundle_push( ctx, &bundle );
   fd_yucacl_bundle_push( ctx, bundle_make( 4UL, 5UL, FD_TXN_MTU    ) );
   RUN_UNTIL( srv_pending( b0, METHOD_BUNDLES )==3UL );
   uint first = next_bundle( b0, 2UL, 1UL, 200UL );
   uint other = first==bs[ 0 ][ 0 ] ? bs[ 0 ][ 1 ] : bs[ 0 ][ 0 ];
   FD_TEST( first==bs[ 0 ][ 0 ] || first==bs[ 0 ][ 1 ] );
+  FD_TEST( !fbm.msg.forwarded_bundle.be_rx_delay_us && !fbm.msg.forwarded_bundle.hold_us );
   FD_TEST( next_bundle( b0, 3UL, 5UL, FD_TXN_MTU_V0 )==other );
+  FD_TEST( fbm.msg.forwarded_bundle.be_rx_delay_us==1200U && fbm.msg.forwarded_bundle.hold_us==7500U );
   FD_TEST( next_bundle( b0, 4UL, 5UL, FD_TXN_MTU    )==first );
   RUN_FOR( 64UL );
   FD_TEST( !srv_pending( b1, METHOD_BUNDLES ) && !ctx->bundle_cnt );
@@ -2633,6 +3101,8 @@ main( int     argc,
   fd_yucacl_result_t res = fd_yucacl_result_base( 1U, ctx->session[ 0 ].scheduler_gen, 500UL, 3 );
   res.execution_success = 1;
   res.queue_us          = 200;
+  res.not_ready_us      = 70;
+  res.head_us           = 30;
   for( ulong i=0UL; i<3UL; i++ ) {
     res.consumed_cus[ i ] = 1000U+(uint)i;
     res.feepayer_balance[ i ] = 5000000UL+i;
@@ -2655,11 +3125,13 @@ main( int     argc,
   FD_TEST( n==3UL );
   t = tres_find( n, 1U );
   FD_TEST( t->committed && t->residence_us==1500U && t->queue_us==200U && t->txn_cnt==3UL );
+  FD_TEST( t->not_ready_us==70U && t->head_us==30U );
   for( ulong i=0UL; i<3UL; i++ ) {
     FD_TEST( t->txn[ i ].cus_consumed==1000U+i && t->txn[ i ].feepayer_balance_lamports==5000000UL+i );
     FD_TEST( t->txn[ i ].loaded_accounts_data_size==200U+i && t->txn[ i ].execution_success );
   }
   t = tres_find( n, 2U );
+  FD_TEST( !t->not_ready_us && !t->head_us );
   FD_TEST( !t->committed && t->residence_us==1500U && !t->queue_us && t->nc.which_reason==yuca_types_NotCommitted_transaction_error_tag &&
            t->nc.reason.transaction_error.index==0U &&
            t->nc.reason.transaction_error.reason==yuca_types_TransactionErrorReason_INSUFFICIENT_FUNDS_FOR_FEE );
@@ -2927,6 +3399,8 @@ main( int     argc,
   test_ingress();
   test_block_builder();
   test_transport_metrics();
+  test_local_txns();
+  test_slot_report();
 
   for( ulong i=0UL; i<FD_YUCACL_SESSION_MAX; i++ ) {
     if( ctx->session[ i ].tcp_sock<0 ) { srv_reset( &srvs[ i ] ); FD_TEST( !close( srvs[ i ].listen ) ); free( grpc_mem[ i ] ); continue; }

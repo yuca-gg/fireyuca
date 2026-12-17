@@ -9,7 +9,10 @@
    size, so that the batches keep the builder's order (pending bundles
    are FIFO) and an atomic one runs whole or not at all.  None is ever
    deferred: one that does not fit the block stays at the head
-   (fd_pack_yucacl_does_not_fit), so no later batch runs before it.  A batch that is
+   (fd_pack_yucacl_does_not_fit), so no later batch runs before it.
+   Only past a head that waits for an account in use does a later batch
+   run, one that shares no account with those before it
+   (fd_pack_yucacl_peek_overtake).  A batch that is
    not atomic is one transaction and leaves pack without
    FD_TXN_P_FLAGS_BUNDLE, so execle runs it as an ordinary microblock.
    Its expires_at is ignored and its durable nonce not checked: the
@@ -115,24 +118,39 @@ fd_pack_schedule_next_microblock_with_bundle_hint( fd_pack_t *  pack,
 
 int fd_pack_yucacl_head_conflicts( fd_pack_t const * pack );
 
-/* fd_pack_yucacl_next_runnable dry-runs the Yuca batch behind the one at
-   the head of Yuca-only scheduling: FD_PACK_YUCACL_NEXT_RUNNABLE if it
-   could be scheduled now in its place, sharing no account with the
-   head that either of them writes, none with work in flight that
-   fd_pack_try_schedule_bundle refuses, and within the block's cost,
-   microblock, data byte, allocated data and per-account write cost
-   limits; FD_PACK_YUCACL_NEXT_BLOCKED if not; FD_PACK_YUCACL_NEXT_NONE
-   with no Yuca batch behind the head, or the Yuca initializer at the
-   head (what waits behind it is a batch, not a reorder of batches).
-   It changes nothing in pack.  It repeats fd_pack_try_schedule_bundle's
-   checks: a change upstream to those has to be made here too
-   (test_next_runnable covers each check, it does not compare the two). */
+/* fd_pack_yucacl_peek_overtake looks, after a Yuca-only schedule that
+   found the batch at the head conflicting with work in flight
+   (fd_pack_yucacl_head_conflicts), for a later Yuca batch that may run
+   now, ahead of every batch before it.  Such a batch
 
-#define FD_PACK_YUCACL_NEXT_NONE     (0)
-#define FD_PACK_YUCACL_NEXT_RUNNABLE (1)
-#define FD_PACK_YUCACL_NEXT_BLOCKED  (2)
+   - shares no account with a batch before it that either of them
+     writes (compared account by account, not by pack's bitsets, which
+     miss a conflict once their bits run out), so the block is the same
+     whichever of them runs first;
+   - is one fd_pack_try_schedule_bundle takes now: no account in use by
+     work in flight that either writes, and within the block's limits;
+   - leaves the block room for every batch before it (cost, microblocks,
+     data bytes, allocated data): none of them fails for the room it
+     took.  It writes no account of theirs, so their write cost limits
+     are untouched.
 
-int fd_pack_yucacl_next_runnable( fd_pack_t * pack );
+   It looks at the first FD_PACK_YUCACL_OVERTAKE_BATCH_MAX batches behind
+   the head, fewer if those it passed use more than
+   FD_PACK_YUCACL_OVERTAKE_ACCT_MAX accounts between them, and stops at
+   the first bundle that is not a Yuca batch.  Returns the first such
+   batch's leading transaction, with the hint that makes the next
+   Yuca-only schedule take it (as fd_pack_peek_bundle_candidate's), or
+   NULL (*bundle_hint ULONG_MAX) if there is none, or the Yuca
+   initializer is at the head.  It changes nothing in pack.  It repeats
+   fd_pack_try_schedule_bundle's checks: a change upstream to those has
+   to be made here too (test_overtake covers each check, and the tile
+   counts a batch pack then refuses, YucaclOvertake). */
+
+#define FD_PACK_YUCACL_OVERTAKE_BATCH_MAX (8UL)
+#define FD_PACK_YUCACL_OVERTAKE_ACCT_MAX  (512UL) /* at most a full bundle_temp_map's half */
+
+fd_txn_e_t const * fd_pack_yucacl_peek_overtake( fd_pack_t * pack,
+                                                 ulong *     bundle_hint );
 
 int fd_pack_yucacl_does_not_fit( fd_pack_t const * pack,
                                  ulong *           txn_idx );

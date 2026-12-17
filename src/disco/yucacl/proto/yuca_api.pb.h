@@ -39,6 +39,9 @@ typedef struct _yuca_api_SchedulerMessageV0 {
         yuca_types_MultipleAtomicTxnBatchResult multiple_atomic_txn_batch_result;
         yuca_types_AuthProof auth_proof;
         yuca_types_Pong pong;
+        /* 6 and 7 are reserved
+     Only to a builder whose last heartbeat on the session has capability 0x2 */
+        yuca_types_ClientSlotReport client_slot_report;
     } msg;
 } yuca_api_SchedulerMessageV0;
 
@@ -68,12 +71,16 @@ typedef struct _yuca_api_SchedulerResponse {
 } yuca_api_SchedulerResponse;
 
 /* Message sent by the leader's validator on a ForwardBundles stream: first the
- AuthProof that opened its scheduler stream, then bundles only. */
+ AuthProof that opened its scheduler stream, then bundles, and transactions for a
+ builder that takes them. */
 typedef struct _yuca_api_ForwardBundlesMessage {
     pb_size_t which_msg;
     union {
         yuca_types_AuthProof auth_proof;
         yuca_types_ForwardedBundle forwarded_bundle;
+        /* Only to a builder whose last heartbeat on the session has capability 0x1: one
+     that does not know the member ends the stream */
+        yuca_types_ForwardedTransactions forwarded_transactions;
     } msg;
 } yuca_api_ForwardBundlesMessage;
 
@@ -117,6 +124,7 @@ extern "C" {
 #define yuca_api_SchedulerMessageV0_multiple_atomic_txn_batch_result_tag 3
 #define yuca_api_SchedulerMessageV0_auth_proof_tag 4
 #define yuca_api_SchedulerMessageV0_pong_tag     5
+#define yuca_api_SchedulerMessageV0_client_slot_report_tag 8
 #define yuca_api_SchedulerMessage_v0_tag         1
 #define yuca_api_SchedulerResponseV0_heart_beat_tag 1
 #define yuca_api_SchedulerResponseV0_multiple_atomic_txn_batch_tag 2
@@ -124,6 +132,7 @@ extern "C" {
 #define yuca_api_SchedulerResponse_v0_tag        1
 #define yuca_api_ForwardBundlesMessage_auth_proof_tag 1
 #define yuca_api_ForwardBundlesMessage_forwarded_bundle_tag 2
+#define yuca_api_ForwardBundlesMessage_forwarded_transactions_tag 3
 #define yuca_api_ForwardBundlesAck_bundles_received_tag 1
 
 /* Struct field encoding specification for nanopb */
@@ -159,7 +168,8 @@ X(a, STATIC,   ONEOF,    MESSAGE,  (msg,heart_beat,msg.heart_beat),   1) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (msg,leader_state,msg.leader_state),   2) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (msg,multiple_atomic_txn_batch_result,msg.multiple_atomic_txn_batch_result),   3) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (msg,auth_proof,msg.auth_proof),   4) \
-X(a, STATIC,   ONEOF,    MESSAGE,  (msg,pong,msg.pong),   5)
+X(a, STATIC,   ONEOF,    MESSAGE,  (msg,pong,msg.pong),   5) \
+X(a, STATIC,   ONEOF,    MESSAGE,  (msg,client_slot_report,msg.client_slot_report),   8)
 #define yuca_api_SchedulerMessageV0_CALLBACK NULL
 #define yuca_api_SchedulerMessageV0_DEFAULT NULL
 #define yuca_api_SchedulerMessageV0_msg_heart_beat_MSGTYPE yuca_types_ValidatorHeartBeat
@@ -167,6 +177,7 @@ X(a, STATIC,   ONEOF,    MESSAGE,  (msg,pong,msg.pong),   5)
 #define yuca_api_SchedulerMessageV0_msg_multiple_atomic_txn_batch_result_MSGTYPE yuca_types_MultipleAtomicTxnBatchResult
 #define yuca_api_SchedulerMessageV0_msg_auth_proof_MSGTYPE yuca_types_AuthProof
 #define yuca_api_SchedulerMessageV0_msg_pong_MSGTYPE yuca_types_Pong
+#define yuca_api_SchedulerMessageV0_msg_client_slot_report_MSGTYPE yuca_types_ClientSlotReport
 
 #define yuca_api_SchedulerResponse_FIELDLIST(X, a) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (versioned_msg,v0,versioned_msg.v0),   1)
@@ -186,11 +197,13 @@ X(a, STATIC,   ONEOF,    MESSAGE,  (resp,ping,resp.ping),   3)
 
 #define yuca_api_ForwardBundlesMessage_FIELDLIST(X, a) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (msg,auth_proof,msg.auth_proof),   1) \
-X(a, STATIC,   ONEOF,    MESSAGE,  (msg,forwarded_bundle,msg.forwarded_bundle),   2)
+X(a, STATIC,   ONEOF,    MESSAGE,  (msg,forwarded_bundle,msg.forwarded_bundle),   2) \
+X(a, STATIC,   ONEOF,    MESSAGE,  (msg,forwarded_transactions,msg.forwarded_transactions),   3)
 #define yuca_api_ForwardBundlesMessage_CALLBACK NULL
 #define yuca_api_ForwardBundlesMessage_DEFAULT NULL
 #define yuca_api_ForwardBundlesMessage_msg_auth_proof_MSGTYPE yuca_types_AuthProof
 #define yuca_api_ForwardBundlesMessage_msg_forwarded_bundle_MSGTYPE yuca_types_ForwardedBundle
+#define yuca_api_ForwardBundlesMessage_msg_forwarded_transactions_MSGTYPE yuca_types_ForwardedTransactions
 
 #define yuca_api_ForwardBundlesAck_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, UINT64,   bundles_received,   1)
@@ -221,20 +234,20 @@ extern const pb_msgdesc_t yuca_api_ForwardBundlesAck_msg;
 #define yuca_api_ForwardBundlesAck_fields &yuca_api_ForwardBundlesAck_msg
 
 /* Maximum encoded size of messages (where known) */
-#if defined(yuca_types_LeaderState_size) && defined(yuca_types_MultipleAtomicTxnBatchResult_size) && defined(yuca_types_AuthProof_size)
-union yuca_api_SchedulerMessageV0_msg_size_union {char f2[(6 + yuca_types_LeaderState_size)]; char f3[(6 + yuca_types_MultipleAtomicTxnBatchResult_size)]; char f4[(6 + yuca_types_AuthProof_size)]; char f0[13];};
+#if defined(yuca_types_LeaderState_size) && defined(yuca_types_MultipleAtomicTxnBatchResult_size) && defined(yuca_types_AuthProof_size) && defined(yuca_types_ClientSlotReport_size)
+union yuca_api_SchedulerMessageV0_msg_size_union {char f2[(6 + yuca_types_LeaderState_size)]; char f3[(6 + yuca_types_MultipleAtomicTxnBatchResult_size)]; char f4[(6 + yuca_types_AuthProof_size)]; char f8[(6 + yuca_types_ClientSlotReport_size)]; char f0[13];};
 #endif
-#if defined(yuca_types_LeaderState_size) && defined(yuca_types_MultipleAtomicTxnBatchResult_size) && defined(yuca_types_AuthProof_size)
-union yuca_api_SchedulerMessageV0_msg_size_union {char f2[(6 + yuca_types_LeaderState_size)]; char f3[(6 + yuca_types_MultipleAtomicTxnBatchResult_size)]; char f4[(6 + yuca_types_AuthProof_size)]; char f0[13];};
-#endif
-#if defined(yuca_types_MultipleAtomicTxnBatch_size)
-union yuca_api_SchedulerResponseV0_resp_size_union {char f2[(6 + yuca_types_MultipleAtomicTxnBatch_size)]; char f0[15];};
+#if defined(yuca_types_LeaderState_size) && defined(yuca_types_MultipleAtomicTxnBatchResult_size) && defined(yuca_types_AuthProof_size) && defined(yuca_types_ClientSlotReport_size)
+union yuca_api_SchedulerMessageV0_msg_size_union {char f2[(6 + yuca_types_LeaderState_size)]; char f3[(6 + yuca_types_MultipleAtomicTxnBatchResult_size)]; char f4[(6 + yuca_types_AuthProof_size)]; char f8[(6 + yuca_types_ClientSlotReport_size)]; char f0[13];};
 #endif
 #if defined(yuca_types_MultipleAtomicTxnBatch_size)
-union yuca_api_SchedulerResponseV0_resp_size_union {char f2[(6 + yuca_types_MultipleAtomicTxnBatch_size)]; char f0[15];};
+union yuca_api_SchedulerResponseV0_resp_size_union {char f2[(6 + yuca_types_MultipleAtomicTxnBatch_size)]; char f0[26];};
 #endif
-#if defined(yuca_types_AuthProof_size) && defined(yuca_types_ForwardedBundle_size)
-union yuca_api_ForwardBundlesMessage_msg_size_union {char f1[(6 + yuca_types_AuthProof_size)]; char f2[(6 + yuca_types_ForwardedBundle_size)];};
+#if defined(yuca_types_MultipleAtomicTxnBatch_size)
+union yuca_api_SchedulerResponseV0_resp_size_union {char f2[(6 + yuca_types_MultipleAtomicTxnBatch_size)]; char f0[26];};
+#endif
+#if defined(yuca_types_AuthProof_size) && defined(yuca_types_ForwardedBundle_size) && defined(yuca_types_ForwardedTransactions_size)
+union yuca_api_ForwardBundlesMessage_msg_size_union {char f1[(6 + yuca_types_AuthProof_size)]; char f2[(6 + yuca_types_ForwardedBundle_size)]; char f3[(6 + yuca_types_ForwardedTransactions_size)];};
 #endif
 #define YUCA_API_YUCA_API_PB_H_MAX_SIZE          yuca_api_AuthChallengeResponse_size
 #define yuca_api_AuthChallengeRequest_size       0
@@ -244,7 +257,7 @@ union yuca_api_ForwardBundlesMessage_msg_size_union {char f1[(6 + yuca_types_Aut
 #if defined(yuca_types_YucaConfig_size)
 #define yuca_api_ConfigResponse_size             (6 + yuca_types_YucaConfig_size)
 #endif
-#if defined(yuca_types_LeaderState_size) && defined(yuca_types_MultipleAtomicTxnBatchResult_size) && defined(yuca_types_AuthProof_size)
+#if defined(yuca_types_LeaderState_size) && defined(yuca_types_MultipleAtomicTxnBatchResult_size) && defined(yuca_types_AuthProof_size) && defined(yuca_types_ClientSlotReport_size)
 #define yuca_api_SchedulerMessageV0_size         (0 + sizeof(union yuca_api_SchedulerMessageV0_msg_size_union))
 #define yuca_api_SchedulerMessage_size           (6 + sizeof(union yuca_api_SchedulerMessageV0_msg_size_union))
 #endif
@@ -252,7 +265,7 @@ union yuca_api_ForwardBundlesMessage_msg_size_union {char f1[(6 + yuca_types_Aut
 #define yuca_api_SchedulerResponseV0_size        (0 + sizeof(union yuca_api_SchedulerResponseV0_resp_size_union))
 #define yuca_api_SchedulerResponse_size          (6 + sizeof(union yuca_api_SchedulerResponseV0_resp_size_union))
 #endif
-#if defined(yuca_types_AuthProof_size) && defined(yuca_types_ForwardedBundle_size)
+#if defined(yuca_types_AuthProof_size) && defined(yuca_types_ForwardedBundle_size) && defined(yuca_types_ForwardedTransactions_size)
 #define yuca_api_ForwardBundlesMessage_size      (0 + sizeof(union yuca_api_ForwardBundlesMessage_msg_size_union))
 #endif
 
