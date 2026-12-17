@@ -12,6 +12,7 @@
 #include "../topo/fd_dns_resolve.h"
 #include "../keyguard/fd_keyload.h"
 #include "../waker/fd_waker.h"
+#include "../../discof/replay/fd_replay_tile.h"
 #include "../../tango/fseq/fd_fseq.h"
 #include "../../util/pod/fd_pod.h"
 
@@ -208,7 +209,8 @@ yucacl_out( fd_topo_t const *      topo,
    held past the link's depth, which FD_YUCACL_RESULT_HOLD_NS bounds.
    Of dedup_resolv it takes the leader's own transactions (sig 0: no
    bundle member, no builder's) the active builder gets a copy of
-   (fd_yucacl_txn_wanted), and skips the rest unread. */
+   (fd_yucacl_txn_wanted), and skips the rest unread.  Of replay_slot
+   it reads only the next leader messages. */
 
 static inline int
 before_frag( fd_yucacl_tile_t * ctx,
@@ -219,6 +221,7 @@ before_frag( fd_yucacl_tile_t * ctx,
     ctx->txn_in_seq = seq+1UL;
     return sig || !fd_yucacl_txn_wanted( ctx );
   }
+  if( ctx->in_kind[ in_idx ]==FD_YUCACL_IN_KIND_REPLAY ) return sig!=REPLAY_SIG_NEXT_LEADER;
   if( FD_LIKELY( ctx->in_kind[ in_idx ]==FD_YUCACL_IN_KIND_BUNDLE || !FD_YUCACL_SIG_IS_RESULT( sig ) ) ) return 0; /* yucacl_slot: sig 0 */
   if( FD_UNLIKELY( fd_yucacl_order_hold( ctx, in_idx, seq, sig ) ) ) return -1;
   return fd_yucacl_result_hold( ctx, in_idx, seq, FD_YUCACL_RESULT_SIG_GEN( sig ) );
@@ -244,6 +247,15 @@ during_frag( fd_yucacl_tile_t * ctx,
              ulong              ctl ) {
   (void)seq; (void)ctl;
   ctx->result_rx_ok = 0;
+  if( ctx->in_kind[ in_idx ]==FD_YUCACL_IN_KIND_REPLAY ) {
+    if( FD_UNLIKELY( chunk<ctx->replay_in_chunk0 || chunk>ctx->replay_in_wmark || sz!=sizeof(fd_replay_next_leader_t) ) ) {
+      FD_LOG_ERR(( "replay_slot frag chunk %lu sz %lu corrupt, not in range [%lu,%lu]", chunk, sz, ctx->replay_in_chunk0, ctx->replay_in_wmark ));
+    }
+    fd_replay_next_leader_t const * next_leader = fd_chunk_to_laddr_const( ctx->replay_in_mem, chunk );
+    ctx->next_leader_reset_slot = next_leader->slot;
+    ctx->next_leader_slot       = next_leader->next_leader_slot;
+    return;
+  }
   if( ctx->in_kind[ in_idx ]==FD_YUCACL_IN_KIND_TXN || ctx->in_kind[ in_idx ]==FD_YUCACL_IN_KIND_SLOT ) {
     int   is_txn = ctx->in_kind[ in_idx ]==FD_YUCACL_IN_KIND_TXN;
     if( FD_UNLIKELY( chunk<ctx->result_in_chunk0[ in_idx ] || chunk>ctx->result_in_wmark[ in_idx ] ||
@@ -296,6 +308,11 @@ after_frag( fd_yucacl_tile_t *  ctx,
   (void)sz; (void)tsorig; (void)stem;
   if( ctx->in_kind[ in_idx ]==FD_YUCACL_IN_KIND_TXN ) {
     fd_yucacl_txn_push( ctx, (fd_txn_m_t const *)ctx->txn_rx, ctx->txn_rx_sz ); /* the step: fd_yucacl_txn_step_due */
+    return;
+  }
+  if( ctx->in_kind[ in_idx ]==FD_YUCACL_IN_KIND_REPLAY ) {
+    fd_yucacl_txn_next_leader( ctx, ctx->next_leader_reset_slot, ctx->next_leader_slot, fd_yucacl_now( ctx ) );
+    ctx->next_step_deadline = fd_long_min( ctx->next_step_deadline, fd_yucacl_txn_deadline( ctx ) );
     return;
   }
   if( ctx->in_kind[ in_idx ]==FD_YUCACL_IN_KIND_SLOT ) {
@@ -433,7 +450,7 @@ unprivileged_init( fd_topo_t const *      topo,
 
   /* The polled ins, numbered as the stem numbers them: pack_yucacl,
      bundle_yucacl if there is one, the results of execle and motor,
-     dedup_resolv and yucacl_slot */
+     dedup_resolv, yucacl_slot and replay_slot */
   ctx->bundle_in_idx = ULONG_MAX;
   for( ulong i=0UL, polled=0UL; i<tile->in_cnt; i++ ) {
     if( !tile->in_link_poll[ i ] ) continue;
@@ -465,6 +482,13 @@ unprivileged_init( fd_topo_t const *      topo,
     } else if( !strcmp( link->name, "yucacl_slot" ) ) {
       FD_TEST( link->mtu==sizeof(fd_yucacl_slot_t) );
       ctx->in_kind[ polled ]          = FD_YUCACL_IN_KIND_SLOT;
+      ctx->result_in_mcache[ polled ] = NULL;
+    } else if( !strcmp( link->name, "replay_slot" ) ) {
+      FD_TEST( link->mtu>=sizeof(fd_replay_next_leader_t) );
+      ctx->in_kind[ polled ]          = FD_YUCACL_IN_KIND_REPLAY;
+      ctx->replay_in_mem              = mem;
+      ctx->replay_in_chunk0           = ctx->result_in_chunk0[ polled ];
+      ctx->replay_in_wmark            = ctx->result_in_wmark [ polled ];
       ctx->result_in_mcache[ polled ] = NULL;
     } else {
       FD_TEST( !strcmp( link->name, "pack_yucacl" ) );

@@ -219,8 +219,11 @@ fd_pack_bundle_candidate( fd_pack_t const * pack,
       continue;
     }
     int is_ib      = !!(cur->txn->flags & FD_TXN_P_FLAGS_INITIALIZER_BUNDLE);
+    /* Stock never takes a Yuca batch: one for a later slot can wait in
+       pack while pack packs a slot of its own (a slot taken back,
+       fd_pack_tile_yucacl.c) */
     int mode_match = is_ib ? pack->initializer_bundle_yucacl==!!yuca_only
-                           : !yuca_only || cur->txn->source_tpu==FD_TXN_M_TPU_SOURCE_YUCA;
+                           : (cur->txn->source_tpu==FD_TXN_M_TPU_SOURCE_YUCA)==!!yuca_only;
     if( FD_LIKELY( mode_match ) ) return iter;
 
     /* Never return an iterator into the middle of a bundle.  Behind a

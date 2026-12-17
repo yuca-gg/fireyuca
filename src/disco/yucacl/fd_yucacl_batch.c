@@ -173,11 +173,17 @@ fd_yucacl_batch_take( fd_yucacl_session_t *     sess,
     fd_yucacl_batch_answer( sess, b, res, FD_METRICS_ENUM_YUCACL_BATCH_RX_V_STALE_IDX );
     return;
   }
+  if( FD_UNLIKELY( b->max_schedule_slot<=ctx->reclaim_until && ctx->reclaim_until ) ) {
+    /* A slot of a leader window pack took back: it packs it itself */
+    res.scheduling_error = yuca_types_SchedulingError_OUTSIDE_LEADER_SLOT;
+    fd_yucacl_batch_answer( sess, b, res, FD_METRICS_ENUM_YUCACL_BATCH_RX_V_RECLAIMED_IDX );
+    return;
+  }
   if( FD_UNLIKELY( ctx->leader_state.slot!=ULONG_MAX && b->max_schedule_slot==ctx->leader_state.slot && !ctx->leader_owned ) ) {
     /* The slot under way is not its builder's (the builder became
        active during it, or the slot opened with the block pack's): it
        builds from the next one */
-    res.scheduling_error = yuca_types_SchedulingError_CONTAINER_FULL;
+    res.scheduling_error = yuca_types_SchedulingError_OUTSIDE_LEADER_SLOT;
     fd_yucacl_batch_answer( sess, b, res, FD_METRICS_ENUM_YUCACL_BATCH_RX_V_NOT_OWNED_IDX );
     return;
   }

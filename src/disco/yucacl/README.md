@@ -127,10 +127,11 @@ The tile opens what it needs itself; this validator listens on nothing new.
 
 The builder's side lets this validator's IP in on its YucaApi port. The other ports are upstream's (`default.toml`).
 While a builder is active, gossip advertises the builder's TPU and TPU forwards as this validator's, so the cluster
-sends this validator's transactions to the builder, and pack drops what still arrives here that is neither a bundle
-member nor the builder's: on this validator's own TPU, over gossip, from the Block Engine outside a bundle, or sent
-by this validator itself (`pack_yucacl_local_dropped`, by source). A builder that takes them gets a copy of each
-before pack drops it (The leader's own transactions, below).
+sends this validator's transactions to the builder, and pack keeps out of the builder's block what still arrives
+here that is neither a bundle member nor the builder's: on this validator's own TPU, over gossip, from the Block
+Engine outside a bundle, or sent by this validator itself (`pack_yucacl_local_dropped`, by source). Pack holds them
+for a slot it packs itself, and a builder that takes them gets a copy of each (The leader's own transactions,
+below).
 
 ### Check that it works
 
@@ -215,10 +216,15 @@ The validator always produces its block; the cases below differ in who fills it.
   session, so a short disconnect does not move it, then goes back to this validator's own (`yucacl: no active builder
   for 5.0 s; advertising this validator's own TPU`, `yucacl_tpu_grace_expired`). Through those 5 s the cluster still
   sends this validator's transactions to the builder.
-- The builder is active but late. A slot a builder owns holds only what the builder sent in time: pack does not
-  fill it from this validator's own transactions. A slot with no batch by its end counts in
-  `yucacl_healthy_leader_slot` `no_fresh_work`, and a batch that arrives after its slot is answered
-  `OUTSIDE_LEADER_SLOT` (`pack_yucacl_batch_dropped` `outside_slot`).
+- The builder is active but sends nothing. When no batch for a slot the builder owns has come
+  40 ms after the slot opened, pack takes back the rest of that slot and of its leader window and packs them itself,
+  from this validator's own transactions and Block Engine bundles (`yucacl: no builder batch for slot <slot> 40 ms
+  after it opened`, `pack_yucacl_reclaim`, `yucacl_healthy_leader_slot` `reclaimed`). The builder's batches for
+  those slots, pending or late, are answered `OUTSIDE_LEADER_SLOT` and never run (`yucacl_batch_rx` `reclaimed`),
+  and it gets no more `LeaderState` for them. The next leader window is the builder's again.
+- The builder is active but late. A slot with batches still holds only what the builder sent in time, and one whose
+  batches all come after its end counts in `yucacl_healthy_leader_slot` `no_fresh_work`; a batch that arrives after
+  its slot is answered `OUTSIDE_LEADER_SLOT` (`pack_yucacl_batch_dropped` `outside_slot`).
 - A second builder. With two builders, the one whose heartbeat does not say standby builds, the primary if both
   do. When the active one goes away and the other is healthy and not in standby, the other builds from the next
   leader slot (`yucacl_active_switch`). A builder in standby does not take over by itself: its operator activates it.
@@ -278,37 +284,43 @@ A new connection starts with none until its first heartbeat.
 
 ### The leader's own transactions
 
-While a builder owns the block, pack drops every transaction that is neither a bundle member nor the builder's.
+While a builder owns the block, pack schedules no transaction that is neither a bundle member nor the builder's.
+It keeps them, counted in `pack_yucacl_local_dropped` (between the windows too), as stock pack would: they run in
+a slot pack packs itself (after a hand-back, a slot taken back, or with no active builder), and one the builder
+lands leaves pack as it executes. They never cost the builder's batches their place: a batch makes room by evicting
+them, they never evict a batch, and pack's bundle limit counts bundles only.
 Through the builder's leader window, the yucacl tile reads the same transactions from dedup's output, after
 signature verification and deduplication, and sends the active builder a copy of each: up to 32 a
 `ForwardedTransactions` message and at most 16 KiB, each with its source (`TxnSource`) and its age since this
-validator received it, on the ForwardBundles streams, after the bundles. What pack does is unchanged: the
-transaction is still dropped there and counted in `pack_yucacl_local_dropped`, between the windows too.
+validator received it, on the ForwardBundles streams, after the bundles.
 
-The window opens as pack opens a leader slot the builder owns (its first `LeaderState`) and ends with the last slot
-of that leader window, or 400 ms after the end of a slot whose next one never opens. Outside it nothing is read: no
-block of this leader can take a copy then. At its end the copies still waiting are dropped, counted as
-`window_ended`.
+The window opens a slot before the leader window: replay's message naming this validator's next leader slot as
+the next one but one, while the active builder holds the block, opens it for 800 ms (two slots), as Agave's banking
+stage starts holding transactions for its leader slots then. It also opens as pack opens a leader slot the builder
+owns (its first `LeaderState`), and ends with the last slot of that leader window, or 400 ms after the end of a slot
+whose next one never opens. A slot pack opens with the block its own, or takes back, ends it at once. Outside it
+nothing is read: no block of this leader can take a copy then. At its end the copies still waiting are dropped,
+counted as `window_ended`.
 
 The copy is best effort and never slows the validator: dedup does not wait for the yucacl tile, up to 16384
 transactions wait while no stream takes a message (any 16384 of up to 1232 bytes, at least 4928 of 4096 bytes),
 and a newer one evicts the oldest past that: in the window the newest are the ones the builder can still use.
 `yucacl_local_txn` counts each transaction once, by what became of its copy, and `yucacl_txn_send_blocked` what held
 a message back. Simple votes and transactions over 4096 bytes are never sent. With a builder that does not announce
-the bit nothing is sent and the drop in pack is all that happens, as before.
+the bit nothing is sent, and the transactions wait in pack as above.
 
 ### The slot report
 
-About 1 s after each leader slot a builder owned to its end, the client sends that builder a `ClientSlotReport`
-with what the leader counted in the slot: the transactions pack dropped by source, the Block Engine's bundles and
-packets received, the bundles and transactions forwarded or not, the batches by stage reached, where their time
-went, and the leader's time to the first batch scheduled. It also lists up to 32 signatures of the transactions
-pack dropped in the slot, a 1 in 64 sample: those whose first signature's first byte is below 4, the same ones at
-every validator. `yucacl_slot_report` counts the slots by what became of their report.
+About 1 s after each leader slot a builder owned to its end, the client sends that builder a `ClientSlotReport` with
+what the leader counted in the slot: the transactions pack kept out of the block by source, the Block Engine's bundles
+and packets received, the bundles and transactions forwarded or not, the batches by stage reached, where their time
+went, and the leader's time to the first batch scheduled. It also lists up to 32 signatures of the transactions pack
+kept out of the slot, a 1 in 64 sample: those whose first signature's first byte is below 4, the same ones at every
+validator. `yucacl_slot_report` counts the slots by what became of their report.
 
-The local drops and the tile's own counts are those of the slot, from pack opening it to its end. The batches'
-counts and times are those since the leader slot before, as a slot's batches arrive before it opens. The Block
-Engine's counts and the execle tiles' busy time are read from those tiles' metrics, so they lag by up to one
+The local transactions kept and the tile's own counts are those of the slot, from pack opening it to its end. The
+batches' counts and times are those since the leader slot before, as a slot's batches arrive before it opens. The
+Block Engine's counts and the execle tiles' busy time are read from those tiles' metrics, so they lag by up to one
 metrics write of theirs.
 
 ### Bundle age
@@ -338,7 +350,7 @@ back to one.
   replaces the other, during a leader slot builds from the next one: a takeover while pack packs a slot of its own
   waits for its end (`pack_yucacl_takeover_deferred`); a hand-back takes effect at once. After any change of the
   active session the rest of the slot under way goes to no builder: no `LeaderState` (`yucacl_leader_state` with
-  `not_owned`), its batches answered CONTAINER_FULL (`yucacl_batch_rx` with `not_owned`), and pack packs it.
+  `not_owned`), its batches answered OUTSIDE_LEADER_SLOT (`yucacl_batch_rx` with `not_owned`), and pack packs it.
 
 Logs: `yucacl: building with the primary builder <ip:port>, from the next leader slot`, `yucacl: the builder <n>
 builds the block, from the next leader slot pack opens`, `yucacl: the ... no longer builds: ...`, `yucacl: the block
@@ -470,6 +482,7 @@ been checked.
 | `state0=healthy`, `standby0=true`, `active=none`; `yucacl: no active builder`; `yucacl_role` 2 | The builder is in standby: it holds the session and does not build | Its operator activates it. With two builders, one should be active |
 | `state0=healthy`, `standby0=false`, `active=none`; `yucacl: no block builder from the Block Engine: the tip crank cannot run, so no builder takes the block`; `yucacl_block_builder_reported` 0 | With the bundle tile, the Block Engine has not reported a block builder since boot | Check the bundle tile's connection to the Block Engine (`[tiles.bundle] url`, its log lines and `bundle_*` metrics) |
 | `yucacl: both builders say they build; building with the primary`; `yucacl_both_active` grows | Both builders are active at once | Tell the builders' operator; the primary builds meanwhile |
+| `pack_yucacl_reclaim` grows, or `yucacl: no builder batch for slot <slot> 40 ms after it opened` | The builder owned the slot and sent nothing for it in time: pack packed the rest of the leader window itself | As below |
 | `yucacl_healthy_leader_slot` `no_fresh_work` grows, or `yucacl: slot <slot>: no builder transaction` | The builder owned the slot and sent nothing by its end | Compare `yucacl_leader_state_delay_nanos` and the RTT gauges with the builder's own metrics; ask its operator |
 | `yucacl_slot_ingress` `first_after_end` or `pack_yucacl_batch_dropped` `outside_slot` grow | The builder's batches arrive after the slot ended | The same as above |
 | `yucacl_leader_state` `not_owned` grows | Leader slots opened while no builder owned the block, or the active builder changed during them | Expected around a reconnect or a switch; steady growth means the session keeps dropping |
@@ -516,7 +529,7 @@ All `telemetry="false"`. `yucacl_*` are the yucacl tile's, `pack_*` pack's, `mot
 | `yucacl_config_poll` | counter | ok, fail | GetBuilderConfig calls answered, by outcome |
 | `yucacl_config_age_nanos` | gauge | primary, secondary | Time since each builder's last config arrived, in nanoseconds (0 before the first) |
 | `yucacl_msg_malformed` | counter |  | Messages from the builders that did not decode, dropped |
-| `yucacl_leader_state` | counter | sent, replaced, not_leader, expired, no_stream, blocked, not_owned | Leader states from pack, by what became of them or of an attempt to send one to the active builder |
+| `yucacl_leader_state` | counter | sent, replaced, not_leader, expired, no_stream, blocked, not_owned, reclaimed | Leader states from pack, by what became of them or of an attempt to send one to the active builder |
 | `yucacl_leader_state_slot` | gauge |  | The slot of the leader state from pack the tile keeps (the latest, kept past its slot until a send finds it expired), 0 if none |
 | `yucacl_leader_state_slot_end_nanos` | gauge |  | The slot end of the leader state from pack the tile keeps, wallclock nanoseconds, 0 if none |
 | `yucacl_leader_state_delay_nanos` | histogram |  | Pack publishing a leader slot's first leader state to the tile writing it to the active builder's scheduler stream (its socket write follows in the same step), for the slots a builder owns |
@@ -529,18 +542,18 @@ All `telemetry="false"`. `yucacl_*` are the yucacl tile's, `pack_*` pack's, `mot
 | `yucacl_bundle_sent` | counter | stream0, stream1, stream2, stream3 | Jito bundles written to the active builder, by the ForwardBundles stream that carried them |
 | `yucacl_bundle_stream_full` | counter | stream0, stream1, stream2, stream3 | Bundles a ForwardBundles stream of the active builder could not take because its own HTTP/2 send window was too small (the builder is not reading it); counted once per bundle and stream, the bundle tries the next stream |
 | `yucacl_bundle_dropped` | counter | no_session, queue_full, malformed | Jito bundles from the bundle tile not forwarded, by why |
-| `yucacl_local_txn` | counter | forwarded, no_session, no_capability, queue_full, oversize, vote, window_ended | Transactions of this validator's own (neither a bundle member nor the builder's) that dedup passed in a leader window of the active builder, by what became of the copy for the builder; pack drops each of them (`pack_yucacl_local_dropped`, which also counts those outside the window). `no_capability` is counted before the transaction is read, simple votes included |
+| `yucacl_local_txn` | counter | forwarded, no_session, no_capability, queue_full, oversize, vote, window_ended | Transactions of this validator's own (neither a bundle member nor the builder's) that dedup passed in a leader window of the active builder, by what became of the copy for the builder; pack keeps each of them unscheduled (`pack_yucacl_local_dropped`, which also counts those outside the window). `no_capability` is counted before the transaction is read, simple votes included |
 | `yucacl_txn_send_blocked` | counter | stream_window, conn_window, busy | Attempts to write a ForwardedTransactions message that a send window or the connection held back: `stream_window` the stream's own HTTP/2 window (per stream tried), `conn_window` the connection's, less the 32 KiB kept for the session's other messages, `busy` another message still being written |
 | `yucacl_slot_report` | counter | sent, not_owned, no_session, no_capability, queue_full | Leader slots pack closed, by what became of their ClientSlotReport |
 | `yucacl_bundle_stream_active` | gauge | stream0, stream1, stream2, stream3 | 1 while the active session's ForwardBundles stream is open, else 0 (all 0 with no session active) |
-| `yucacl_batch_rx` | counter | published, not_active, stale, malformed, empty, not_atomic, no_room, retired, not_owned | AtomicTxnBatch from the builders, by what became of it |
+| `yucacl_batch_rx` | counter | published, not_active, stale, malformed, empty, not_atomic, no_room, retired, not_owned, reclaimed | AtomicTxnBatch from the builders, by what became of it |
 | `yucacl_batch_message_rx` | counter |  | MultipleAtomicTxnBatch messages from the builders, malformed ones included |
 | `yucacl_txn_published` | counter |  | Transactions of the builders' batches handed to verify |
 | `yucacl_atomic_batch_published` | counter |  | Batches with revert_on_error (atomic) handed to verify |
 | `yucacl_txn_pending` | gauge |  | Transactions of the builders' batches queued for verify |
 | `yucacl_slot_ingress` | counter | no_ingress, first_before_end, first_after_end, unknown_slot_end | Leader slots and slots batches came for, by when the first batch handed on for verify came, counted 1 s after the slot ended |
 | `yucacl_slot_ingress_txn` | counter | before_end, after_end, unknown | Transactions of the batches queued for verify, by when they came against the end of the slot they are for |
-| `yucacl_healthy_leader_slot` | counter | fresh_work, no_fresh_work | Leader slots a builder owned to their end, by whether a batch for the slot came by its end |
+| `yucacl_healthy_leader_slot` | counter | fresh_work, no_fresh_work, reclaimed | Leader slots a builder owned when they opened, by whether a batch for the slot came by its end, or pack took the slot back |
 | `yucacl_slot_last_ingress_lead_nanos` | histogram |  | The last batch for a leader slot whose message arrived by the slot's end, to the slot's end, for the slots a builder owned to their end with such a batch |
 | `yucacl_current_slot_ingress` | gauge | no_ingress, slot_end_unknown, before_end, after_end | One-hot: when the first batch for the current leader slot came, against its end |
 | `yucacl_result_sent` | counter | committed, transaction_error, scheduling_error, deserialization, generic | Batch results sent to the builders, by kind |
@@ -573,9 +586,10 @@ All `telemetry="false"`. `yucacl_*` are the yucacl tile's, `pack_*` pack's, `mot
 | `pack_yucacl_batch_dropped` | counter | outside_slot, insert_refused, duplicate, no_room, preprocess_failed, abandoned, evicted_by_pack, unscheduled, handback, already_processed, retired, does_not_fit | The Yuca builder's batches dropped, by why |
 | `pack_yucacl_pending_batches` | gauge |  | The Yuca builder's batches pending in pack |
 | `pack_yucacl_result_dropped` | counter |  | Batch results pack dropped because its queue to the yucacl tile was full |
-| `pack_yucacl_local_dropped` | counter | other, quic, udp, gossip, block_engine, own_send | Transactions that are neither a bundle member nor the Yuca builder's, dropped because the builder builds the block, by where they came from |
+| `pack_yucacl_local_dropped` | counter | other, quic, udp, gossip, block_engine, own_send | Transactions that are neither a bundle member nor the Yuca builder's, kept out of the block because the builder builds it, by where they came from: pack holds them unscheduled, for a slot it packs itself |
 | `pack_yucacl_block_engine_bundle` | counter | kept, scheduled_after_handback, deleted_at_takeover, evicted_for_batch | Block Engine bundles around the Yuca builder's ownership of the block, by what became of them |
 | `pack_yucacl_crank_builder` | counter | block_engine, block_engine_stale, unavailable | Tip crank checks run for the Yuca builder's batches, by the block builder named |
+| `pack_yucacl_reclaim` | counter | no_batch, window | Leader slots pack packed itself while the Yuca builder held the block, no batch for the window having come 40 ms into its slot: `no_batch` the slot taken back, `window` a later slot of its leader window |
 | `pack_yucacl_takeover_deferred` | counter |  | Leader slots a takeover waited for: the yucacl tile gave the block to a builder while pack packed the slot, which stays pack's to its end |
 | `pack_yucacl_batch_abandoned` | counter | new_batch, slot_end | The Yuca builder's batches given up while pack assembled them, by why |
 | `pack_yucacl_head_blocked` | counter | nothing_in_flight, grace_expired, fit_in_grace | The Yuca builder's batches that blocked the queue because they did not fit the block, by how that ended |

@@ -67,6 +67,16 @@ fd_yucacl_ingress_disown( fd_yucacl_tile_t * ctx,
 }
 
 void
+fd_yucacl_ingress_reclaim( fd_yucacl_tile_t * ctx,
+                           ulong              slot ) {
+  fd_yucacl_ingress_t * in = &ctx->ingress[ slot & (FD_YUCACL_INGRESS_CNT-1UL) ];
+  if( in->slot==slot && !in->ended ) {
+    in->owned     = 0;
+    in->reclaimed = 1;
+  }
+}
+
+void
 fd_yucacl_ingress_batch( fd_yucacl_tile_t * ctx,
                          ulong              slot,
                          long               rx_ns,
@@ -92,6 +102,7 @@ fd_yucacl_ingress_poll( fd_yucacl_tile_t * ctx,
     if( in->slot==ULONG_MAX || in->done ) continue;
     if( !in->ended && in->slot_end_ns && now>=in->slot_end_ns ) {
       in->ended = 1;
+      if( in->reclaimed ) ctx->metrics.healthy_slot[ FD_METRICS_ENUM_YUCACL_HEALTHY_SLOT_V_RECLAIMED_IDX ]++;
       if( in->owned ) {
         int fresh = in->first_rx_ns && in->first_rx_ns<=in->slot_end_ns;
         ctx->metrics.healthy_slot[ fresh ? FD_METRICS_ENUM_YUCACL_HEALTHY_SLOT_V_FRESH_WORK_IDX

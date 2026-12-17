@@ -24,6 +24,7 @@
 
 #define fd_pack_current_block_cost test_block_cost
 #define fd_keyguard_client_sign    test_keyguard_sign
+#define PACK_YUCACL_RECLAIM_NS     ((long)1e15) /* never on the test's clock: t_reclaim_due */
 #include "../pack/fd_pack_tile.c"
 #undef fd_keyguard_client_sign
 #undef fd_pack_current_block_cost
@@ -406,14 +407,17 @@ test_fifo( void ) {
   fd_txn_e_t const * cand = fd_pack_peek_bundle_candidate( pack, 1, &hint );
   FD_TEST( cand && cand->yucacl.seq_id==10U && hint!=ULONG_MAX );
 
-  /* Stock pack sees the same head but never takes a batch: with them
-     pending its bundles wait and its transactions go */
+  /* Stock pack never sees a batch: its own bundle and transaction go,
+     the batches wait */
   int stock = FD_PACK_SCHEDULE_BUNDLE|FD_PACK_SCHEDULE_TXN;
   cand = fd_pack_peek_bundle_candidate( pack, 0, &hint );
-  FD_TEST( cand && cand->yucacl.seq_id==10U );
-  FD_TEST( sched( pack, 0UL, stock, 0 )==1UL && sig_id( out )==900UL );
+  FD_TEST( cand && sig_id( cand )==901UL );
+  FD_TEST( sched( pack, 0UL, stock, 0 )==1UL && sig_id( out )==901UL );
   fd_pack_microblock_complete( pack, 0UL );
-  FD_TEST( sched( pack, 0UL, stock, 0 )==0UL );
+  FD_TEST( sched( pack, 0UL, stock, 1 )==1UL && sig_id( out )==900UL );
+  fd_pack_microblock_complete( pack, 0UL );
+  FD_TEST( sched( pack, 0UL, stock, 1 )==0UL );
+  FD_TEST( fd_pack_avail_txn_cnt( pack )==5UL );
 
   for( uint s=0U; s<5U; s++ ) {
     fd_pack_microblock_complete( pack, 0UL );
@@ -426,10 +430,7 @@ test_fifo( void ) {
   }
   fd_pack_microblock_complete( pack, 0UL );
   FD_TEST( sched( pack, 0UL, CLIENT, 1 )==0UL );
-  FD_TEST( fd_pack_avail_txn_cnt( pack )==1UL );
-
-  /* Then stock pack's bundles go again */
-  FD_TEST( sched( pack, 0UL, stock, 0 )==1UL && sig_id( out )==901UL );
+  FD_TEST( !fd_pack_avail_txn_cnt( pack ) );
 }
 
 static void
@@ -938,10 +939,10 @@ test_keep( void ) {
   FD_TEST( insert_batch( pack, 2U, 0, 1UL, 1, 20UL, w )>=0 );
   FD_TEST( m[ BE_KEPT ]==2UL );
 
-  /* Stock pack would take the head, the older batch; client mode takes
-     both batches and then finds nothing */
+  /* Stock pack would skip the batches; client mode takes both and then
+     finds nothing */
   fd_txn_e_t const * cand = fd_pack_peek_bundle_candidate( pack, 0, &hint );
-  FD_TEST( cand && cand->yucacl.seq_id==1U );
+  FD_TEST( cand && sig_id( cand )==910UL );
   FD_TEST( sched( pack, 0UL, CLIENT, 1 )==1UL && out[ 0 ].yucacl.seq_id==1U );
   fd_pack_microblock_complete( pack, 0UL );
   FD_TEST( sched( pack, 0UL, CLIENT, 1 )==1UL && out[ 0 ].yucacl.seq_id==2U );
@@ -1568,8 +1569,8 @@ t_executed( ulong id,
 static ulong t_dropped( ulong i ) { return tctx->yucacl_dropped[ i ]; }
 
 /* Local traffic while the builder builds the block: local
-   transactions are dropped, votes among them (pack has no vote lane);
-   the Block Engine bundle pending when the
+   transactions, votes among them, are counted by source and kept in
+   pack unscheduled; the Block Engine bundle pending when the
    builder takes the block is deleted, one that comes while it builds is
    kept for later; stock pack takes it all */
 
@@ -1589,7 +1590,7 @@ test_tile_local_traffic( void ) {
   FD_TEST( tctx->yucacl_override && t_be( FD_METRICS_ENUM_YUCACL_BLOCK_ENGINE_BUNDLE_V_DELETED_AT_TAKEOVER_IDX )==1UL );
   t_local( 902UL, "N" );
   t_vote( 0UL );
-  FD_TEST( fd_pack_avail_txn_cnt( tctx->pack )==1UL ); /* 900 */
+  FD_TEST( fd_pack_avail_txn_cnt( tctx->pack )==3UL ); /* 900, 902 and the vote */
   FD_TEST( t_local_dropped()==2UL ); /* 902 and the vote, each counted by its source */
   FD_TEST( t_local_drop( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_QUIC_IDX   )==1UL );
   FD_TEST( t_local_drop( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_GOSSIP_IDX )==1UL );
@@ -1600,7 +1601,7 @@ test_tile_local_traffic( void ) {
   t_local_from( 906UL, "N", FD_TXN_M_TPU_SOURCE_UDP    );
   t_local_from( 907UL, "N", FD_TXN_M_TPU_SOURCE_TXSEND );
   t_local_from( 908UL, "N", 200UL                      );
-  FD_TEST( fd_pack_avail_txn_cnt( tctx->pack )==1UL );
+  FD_TEST( fd_pack_avail_txn_cnt( tctx->pack )==8UL );
   FD_TEST( t_local_drop( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_BLOCK_ENGINE_IDX )==2UL );
   FD_TEST( t_local_drop( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_UDP_IDX          )==1UL );
   FD_TEST( t_local_drop( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_OWN_SEND_IDX     )==1UL );
@@ -1614,18 +1615,23 @@ test_tile_local_traffic( void ) {
   fd_txn_e_t const * mb = t_microblock( 0UL, &cnt );
   FD_TEST( !mb );
   t_be_bundle( 78UL, 903UL, "O" );
-  FD_TEST( fd_pack_avail_txn_cnt( tctx->pack )==2UL && t_be( FD_METRICS_ENUM_YUCACL_BLOCK_ENGINE_BUNDLE_V_KEPT_IDX )==1UL );
+  FD_TEST( fd_pack_avail_txn_cnt( tctx->pack )==9UL && t_be( FD_METRICS_ENUM_YUCACL_BLOCK_ENGINE_BUNDLE_V_KEPT_IDX )==1UL );
   fd_pack_set_initializer_bundles_ready( tctx->pack );
   for( ulong k=0UL; k<4UL; k++ ) t_credit();
   FD_TEST( !t_microblock( 0UL, &cnt ) && !t_microblock( 1UL, &cnt ) );
 
   /* The block back with pack: the pending local work goes, at once,
-     and the kept bundle */
+     the transactions kept while the builder built included, and the
+     kept bundle */
   t_status = 0UL;
-  for( ulong k=0UL; k<4UL; k++ ) { t_credit(); t_execle_done( 0UL ); t_execle_done( 1UL ); }
   ulong got = 0UL;
-  for( ulong i=0UL; i<2UL; i++ ) while( (mb = t_microblock( i, &cnt )) ) got |= 1UL<<(sig_id( mb )-900UL);
-  FD_TEST( got==9UL );
+  for( ulong k=0UL; k<16UL; k++ ) {
+    t_credit();
+    for( ulong i=0UL; i<2UL; i++ ) while( (mb = t_microblock( i, &cnt )) ) for( ulong j=0UL; j<cnt; j++ ) got |= 1UL<<fd_ulong_min( sig_id( mb+j )-900UL, 63UL );
+    t_execle_done( 0UL ); t_execle_done( 1UL );
+  }
+  FD_TEST( ( got & 0x1FDUL )==0x1FDUL ); /* 900, 902 to 908 */
+  FD_TEST( fd_pack_avail_txn_cnt( tctx->pack )==0UL );
   FD_TEST( t_be( FD_METRICS_ENUM_YUCACL_BLOCK_ENGINE_BUNDLE_V_SCHEDULED_AFTER_HANDBACK_IDX )==1UL );
 }
 
@@ -1731,9 +1737,9 @@ test_tile_be_keep( void ) {
 
 /* Pack full, a Block Engine bundle and a batch both half assembled
    (each holds its members' pool elements until it completes), and a
-   local vote in between, which client mode drops before it takes a
-   pool element: the pool's room for use between init and fini is for
-   exactly that */
+   local vote in between, which takes the pool's one element for a
+   transaction between init and fini: the pool's room for use between
+   init and fini is for exactly that */
 
 static void
 test_tile_pool_full( void ) {
@@ -1749,6 +1755,198 @@ test_tile_pool_full( void ) {
   t_be_member( 90UL, 5UL, 4UL, 904UL, "M" );
   FD_TEST( tctx->yucacl_work_cnt==1UL && t_be( BE_KEPT )==1UL );
   FD_TEST( fd_pack_avail_txn_cnt( tctx->pack )<=DEPTH );
+}
+
+/* t_reclaim_due makes the slot under way PACK_YUCACL_RECLAIM_NS old */
+
+static void t_reclaim_due( void ) { tctx->yucacl_became_leader_ns = pack_tile_yucacl_now_ns( tctx )-PACK_YUCACL_RECLAIM_NS; }
+
+static void
+t_slot_end( void ) {
+  t_execle_done( 0UL ); t_execle_done( 1UL );
+  tctx->slot_end_ns = pack_tile_yucacl_now_ns( tctx )-1L;
+  t_credit();
+  FD_TEST( tctx->leader_slot==ULONG_MAX );
+}
+
+#define RC( v ) tctx->yucacl_reclaim[ FD_METRICS_ENUM_YUCACL_RECLAIM_V_##v##_IDX ]
+
+/* No batch for a slot the builder owns by PACK_YUCACL_RECLAIM_NS after
+   it opened: pack takes back the rest of the slot and of its leader
+   window, packs it stock, the local transactions kept while the builder
+   held the block included, says so in its leader state, and answers
+   OUTSIDE_LEADER_SLOT every batch for those slots, pending or late.
+   The next window opens the builder's again. */
+
+static void
+test_tile_reclaim( void ) {
+  tile_new();
+  t_own( 1 );
+  t_local( 900UL, "L" );
+  FD_TEST( t_local_dropped()==1UL && fd_pack_avail_txn_cnt( tctx->pack )==1UL );
+  t_become_leader( 10UL );
+  t_credit();
+  FD_TEST( tctx->yucacl_override && tctx->yucacl_last_leader_state.slot==10UL && tctx->yucacl_last_leader_state.owned );
+  ulong cnt;
+  FD_TEST( !t_microblock( 0UL, &cnt ) && !t_microblock( 1UL, &cnt ) );
+
+  t_reclaim_due();
+  t_credit();
+  FD_TEST( !tctx->yucacl_override && tctx->yucacl_reclaim_until==11UL && tctx->yucacl_min_slot==12UL );
+  FD_TEST( RC( NO_BATCH )==1UL && !RC( WINDOW ) && !tctx->yucacl_takeover_deferred );
+  FD_TEST( tctx->yucacl_last_leader_state.slot==10UL && !tctx->yucacl_last_leader_state.owned && tctx->yucacl_last_leader_state.ownership_gen==1 );
+  for( ulong k=0UL; k<3UL; k++ ) t_credit();
+  fd_txn_e_t const * mb = t_microblock( 0UL, &cnt );
+  FD_TEST( mb && cnt==1UL && sig_id( mb )==900UL );
+
+  /* A late batch for the slot, and one for the window's next: answered
+     OUTSIDE_LEADER_SLOT, never run; one for the next window waits */
+  static char const * w_a[1] = { "A" };
+  t_batch( 1U, 1, 10UL, 1, 1, 10UL, w_a );
+  t_batch( 2U, 1, 11UL, 1, 1, 20UL, w_a );
+  t_batch( 3U, 1, 12UL, 1, 1, 30UL, w_a );
+  for( ulong k=0UL; k<3UL; k++ ) t_credit();
+  fd_yucacl_result_t const * res;
+  ulong outside = 0UL;
+  while( (res = t_result()) ) {
+    FD_TEST( res->seq_id<3U && res->scheduling_error==yuca_types_SchedulingError_OUTSIDE_LEADER_SLOT );
+    outside |= 1UL<<res->seq_id;
+  }
+  FD_TEST( outside==6UL && tctx->yucacl_work_cnt==1UL );
+  t_execle_done( 0UL ); t_execle_done( 1UL );
+  for( ulong k=0UL; k<3UL; k++ ) t_credit();
+  FD_TEST( !t_microblock( 0UL, &cnt ) && !t_microblock( 1UL, &cnt ) );
+
+  /* The window's next slot opens stock, counted; local traffic goes */
+  t_slot_end();
+  t_credit();
+  FD_TEST( !tctx->yucacl_override );
+  t_become_leader( 11UL );
+  FD_TEST( !tctx->yucacl_override && RC( WINDOW )==1UL && RC( NO_BATCH )==1UL );
+  FD_TEST( tctx->yucacl_last_leader_state.slot==11UL && !tctx->yucacl_last_leader_state.owned );
+  t_local( 901UL, "M" );
+  for( ulong k=0UL; k<3UL; k++ ) t_credit();
+  ulong local = 0UL;
+  for( ulong i=0UL; i<2UL; i++ ) while( (mb = t_microblock( i, &cnt )) ) { FD_TEST( mb->txnp->source_tpu!=FD_TXN_M_TPU_SOURCE_YUCA ); local += sig_id( mb )==901UL; }
+  FD_TEST( local==1UL && !tctx->yucacl_takeover_deferred );
+
+  /* The next window: the builder's from its first credit, its batch
+     runs */
+  t_slot_end();
+  t_become_leader( 12UL );
+  FD_TEST( tctx->yucacl_override && !tctx->yucacl_reclaim_until && RC( WINDOW )==1UL );
+  for( ulong k=0UL; k<3UL; k++ ) t_credit();
+  FD_TEST( tctx->yucacl_last_leader_state.slot==12UL && tctx->yucacl_last_leader_state.owned );
+  mb = t_microblock( 0UL, &cnt ); if( !mb ) mb = t_microblock( 1UL, &cnt );
+  FD_TEST( mb && cnt==1UL && mb->yucacl.seq_id==3U && !tctx->yucacl_takeover_deferred );
+
+  pack_tile_yucacl_metrics_write( tctx );
+  FD_TEST( FD_MCNT_GET( PACK, YUCACL_RECLAIM_NO_BATCH )==1UL && FD_MCNT_GET( PACK, YUCACL_RECLAIM_WINDOW )==1UL );
+}
+
+/* A batch for the slot, before it opens or by PACK_YUCACL_RECLAIM_NS,
+   keeps the slot the builder's however long it takes to run; so does a
+   slot pack opened stock */
+
+static void
+test_tile_no_reclaim( void ) {
+  static char const * w_a[1] = { "A" };
+  tile_new();
+  t_own( 1 );
+  t_become_leader( 10UL );
+  t_batch( 1U, 1, 10UL, 1, 1, 10UL, w_a );
+  t_reclaim_due();
+  t_credit();
+  FD_TEST( tctx->yucacl_override && !RC( NO_BATCH ) );
+
+  tile_new();
+  t_own( 1 );
+  t_batch( 1U, 1, 12UL, 1, 1, 10UL, w_a ); /* before the slot opens */
+  t_become_leader( 12UL );
+  t_reclaim_due();
+  t_credit();
+  FD_TEST( tctx->yucacl_override && !RC( NO_BATCH ) );
+
+  tile_new();
+  t_become_leader( 10UL );
+  t_own( 1 ); /* deferred: the slot stays pack's */
+  t_reclaim_due();
+  t_credit();
+  FD_TEST( !tctx->yucacl_override && !RC( NO_BATCH ) && !tctx->yucacl_reclaim_until );
+
+  /* A batch far ahead hides none for the slot */
+  tile_new();
+  t_own( 1 );
+  t_batch( 1U, 1, 12UL,     1, 1, 10UL, w_a );
+  t_batch( 2U, 1, 1UL<<40, 1, 1, 20UL, w_a );
+  t_become_leader( 12UL );
+  t_reclaim_due();
+  t_credit();
+  FD_TEST( tctx->yucacl_override && !RC( NO_BATCH ) );
+
+  /* One of a retired builder's says nothing of the new one */
+  tile_new();
+  t_own( 1 );
+  t_batch( 1U, 1, 12UL, 1, 1, 10UL, w_a );
+  t_own( 2 );
+  t_become_leader( 12UL );
+  t_reclaim_due();
+  t_credit();
+  FD_TEST( !tctx->yucacl_override && RC( NO_BATCH )==1UL );
+}
+
+/* Batches only for later slots, of the window or far ahead, say nothing
+   of the slot: it is taken back, and the one for the window answered
+   OUTSIDE_LEADER_SLOT */
+
+static void
+test_tile_reclaim_later_only( void ) {
+  static char const * w_a[1] = { "A" };
+  tile_new();
+  t_own( 1 );
+  t_batch( 1U, 1, 13UL,    1, 1, 10UL, w_a );
+  t_batch( 2U, 1, 1UL<<40, 1, 1, 20UL, w_a );
+  t_become_leader( 12UL );
+  t_reclaim_due();
+  t_credit();
+  FD_TEST( !tctx->yucacl_override && RC( NO_BATCH )==1UL && tctx->yucacl_reclaim_until==15UL );
+  fd_yucacl_result_t const * res = t_result();
+  FD_TEST( res && res->seq_id==1U && res->scheduling_error==yuca_types_SchedulingError_OUTSIDE_LEADER_SLOT );
+}
+
+/* Local transactions kept in client mode never cost a batch its place:
+   pack full of them, the builder's batch goes in (evicting one), runs
+   first, and nothing local runs until the block is back */
+
+static void
+test_tile_local_pool_full( void ) {
+  tile_new();
+  t_own( 1 );
+  for( ulong k=0UL; k<DEPTH; k++ ) t_local( 5000UL+k, p_acct[ k%8UL ] );
+  FD_TEST( fd_pack_avail_txn_cnt( tctx->pack )==DEPTH && t_local_dropped()==DEPTH );
+  t_become_leader( 10UL );
+  static char const * w2[2] = { "A", "B" };
+  t_batch( 1U, 1, 10UL, 2, 1, 10UL, w2 );
+  FD_TEST( tctx->yucacl_work_cnt==1UL && fd_pack_avail_txn_cnt( tctx->pack )<=DEPTH );
+  FD_TEST( tctx->yucacl_batch[ FD_METRICS_ENUM_YUCACL_BATCH_STAGE_V_ACCEPTED_IDX ]==1UL );
+  t_credit();
+  ulong cnt;
+  fd_txn_e_t const * mb = t_microblock( 0UL, &cnt );
+  FD_TEST( mb && cnt==2UL && mb->yucacl.seq_id==1U );
+  t_execle_done( 0UL );
+  for( ulong k=0UL; k<4UL; k++ ) t_credit();
+  FD_TEST( !t_microblock( 0UL, &cnt ) && !t_microblock( 1UL, &cnt ) );
+  /* A local insert into the full pool never evicts the batch's pending
+     sibling */
+  t_batch( 2U, 1, 10UL, 1, 1, 20UL, w2 );
+  for( ulong k=0UL; k<DEPTH; k++ ) t_local( 9000UL+k, p_acct[ k%8UL ] );
+  FD_TEST( tctx->yucacl_work_cnt==2UL );
+  t_executed( 10UL, 1 ); t_executed( 11UL, 1 );
+  t_execle_done( 0UL ); t_execle_done( 1UL );
+  t_credit(); t_credit();
+  ulong seen = 0UL;
+  for( ulong i=0UL; i<2UL; i++ ) while( (mb = t_microblock( i, &cnt )) ) { FD_TEST( mb->txnp->source_tpu==FD_TXN_M_TPU_SOURCE_YUCA ); seen += mb->yucacl.seq_id==2U; }
+  FD_TEST( seen==1UL );
 }
 
 /* The builder's batches through the tile: in order, every idle execle
@@ -1802,7 +2000,7 @@ test_tile_client_mode( void ) {
   FD_TEST( tctx->yucacl_batch[ FD_METRICS_ENUM_YUCACL_BATCH_STAGE_V_LANDED_IDX   ]==1UL );
   FD_TEST( tctx->yucacl_batch[ FD_METRICS_ENUM_YUCACL_BATCH_STAGE_V_UNLANDED_IDX ]==1UL );
   FD_TEST( !t_result() ); /* execle and motor answer what ran */
-  FD_TEST( fd_pack_avail_txn_cnt( tctx->pack )==0UL );
+  FD_TEST( fd_pack_avail_txn_cnt( tctx->pack )==1UL ); /* the local one waits */
 }
 
 /* The block back with pack in the middle of a slot: the old builder's
@@ -3052,21 +3250,15 @@ static fd_pack_limits_t p_lim[1];
 static int              p_squeezed;
 
 
-/* The local transactions sent while the builder built the block (pack
-   in client mode), by id less P_LOCAL_BASE: pack drops them, so they
-   never run, even later */
+/* The local transactions, ids from P_LOCAL_BASE: pack keeps those
+   sent while the builder built the block for a slot it packs itself, so
+   any runs only in stock mode (p_read) */
 
 #define P_LOCAL_BASE (10000UL)
-#define P_LOCAL_MAX  (1UL<<21)
-
-static uchar p_local_owned[ P_LOCAL_MAX ];
 
 static void
 p_local( char const * writes ) {
-  ulong id = p_local_id++;
-  FD_TEST( id-P_LOCAL_BASE<P_LOCAL_MAX );
-  p_local_owned[ id-P_LOCAL_BASE ] = (uchar)!!tctx->yucacl_override;
-  t_local( id, writes );
+  t_local( p_local_id++, writes );
 }
 
 static ulong p_id( uint seq, ulong j ) { return P_ID_BASE + (ulong)seq*8UL + j; }
@@ -3167,8 +3359,6 @@ p_read( void ) {
           FD_TEST( mb[ j ].txnp->source_tpu!=FD_TXN_M_TPU_SOURCE_YUCA );
           int vote = mb[ j ].txnp->source_tpu==FD_TXN_M_TPU_SOURCE_GOSSIP; /* t_vote's */
           if( FD_UNLIKELY( tctx->yucacl_override ) ) FD_LOG_ERR(( "a local transaction scheduled while the builder builds the block" ));
-          ulong id = sig_id( mb+j );
-          if( FD_UNLIKELY( !vote && id-P_LOCAL_BASE<P_LOCAL_MAX && p_local_owned[ id-P_LOCAL_BASE ] ) ) FD_LOG_ERR(( "local transaction %lu, received while the builder built the block, scheduled", id ));
           p_vote_sched_cnt  += !!vote;
           p_local_sched_cnt += !vote;
         }
@@ -3387,7 +3577,7 @@ test_tile_property( uint  seed,
   fd_rng_t _prng[1];
   fd_rng_t * rng = fd_rng_join( fd_rng_new( _prng, seed, 0UL ) );
   p_batch_cnt = 0U; p_open_cnt = 0UL; p_ran_cnt = 0UL; p_overtake_cnt = 0UL; p_order = 0UL;
-  p_gen = 0; p_next_slot = 100UL; p_local_id = P_LOCAL_BASE; memset( p_local_owned, 0, sizeof(p_local_owned) ); p_vote_id = 0UL;
+  p_gen = 0; p_next_slot = 100UL; p_local_id = P_LOCAL_BASE; p_vote_id = 0UL;
   p_be_cnt = 0UL; p_be_sent = 0UL; p_be_last = 0UL; p_takeovers = 0UL; p_last_override = 0; p_be_sched_cnt = 0UL;
   p_open_slot = ULONG_MAX; p_open_owned = 0; p_squeezed = 0; p_ord = tctx->yucacl_ord;
   p_sched_cnt = 0UL; p_answer_cnt = 0UL; p_retire_cnt = 0UL; p_handback_cnt = 0UL; p_local_sched_cnt = 0UL; p_vote_sched_cnt = 0UL;
@@ -3959,6 +4149,10 @@ main( int     argc,
 
   test_tile_local_traffic();
   test_tile_client_mode();
+  test_tile_reclaim();
+  test_tile_no_reclaim();
+  test_tile_reclaim_later_only();
+  test_tile_local_pool_full();
   test_tile_handback();
   test_tile_results();
   test_tile_crank_builder();

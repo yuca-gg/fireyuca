@@ -23,8 +23,8 @@
      the same either way.  A head that does not fit the
      block holds every batch while cost in flight could make room, then
      is answered with the cost error (pack_tile_yucacl_schedule_done).
-   - The validator's own transactions are dropped (gossip
-     advertises the builder's TPU).  The Block Engine's bundles, which the
+   - The validator's own transactions wait in pack unscheduled (gossip
+     advertises the builder's TPU) for a slot pack packs itself.  The Block Engine's bundles, which the
      bundle tile also tees to the builder, are deleted when the builder
      takes the block (as in jito-solana), and those that come while it
      builds are kept in pack, unscheduled, behind its batches
@@ -38,6 +38,9 @@
      ownership generation) to retire the builder's pending batches: they
      are dropped unanswered, the scheduled ones still land and are
      answered, and only then is the block given back.
+   - A slot the builder owns with no batch for it PACK_YUCACL_RECLAIM_NS
+     after it opened is taken back by pack with the rest of its leader
+     window (pack_tile_yucacl_reclaim).
 
    Without the yucacl tile (yucacl_status NULL) none of this runs. */
 
@@ -591,6 +594,7 @@ pack_tile_yucacl_sync_gen_slow( fd_pack_ctx_t * ctx,
       pack_tile_yucacl_work_remove( ctx, work_idx );
       ctx->yucacl_dropped[ FD_METRICS_ENUM_YUCACL_PACK_DROP_V_HANDBACK_IDX ]++;
     }
+    memset( ctx->yucacl_batch_seen, 0, sizeof(ctx->yucacl_batch_seen) ); /* a retired builder's batches */
     ctx->yucacl_ownership_gen = requested_gen;
   }
 
@@ -697,6 +701,53 @@ pack_tile_yucacl_end_slot( fd_pack_ctx_t * ctx ) {
   pack_tile_yucacl_slot_close( ctx );
 }
 
+/* pack_tile_yucacl_batch_seen: a batch of this generation came for
+   the leader slot under way, before it opened or since.  Kept by slot,
+   not as the highest slot seen: a batch for a later slot, or one far
+   ahead, says nothing of this one. */
+
+static inline int
+pack_tile_yucacl_batch_seen( fd_pack_ctx_t const * ctx ) {
+  return ctx->yucacl_batch_seen[ ctx->leader_slot%PACK_YUCACL_SEEN_CNT ]==ctx->leader_slot;
+}
+
+/* pack_tile_yucacl_set_mode flips pack to client mode (override 1) or
+   stock: an initializer of the other mode is removed, and the pending
+   Block Engine bundles when the builder takes the block */
+
+static inline void
+pack_tile_yucacl_set_mode( fd_pack_ctx_t * ctx,
+                           int             override ) {
+  remove_ib( ctx );
+  if( override ) FD_MCNT_INC( PACK, TXN_EVICTED, fd_pack_delete_non_yucacl_bundles( ctx->pack ) );
+  fd_pack_set_yucacl_owned( ctx->pack, override );
+  ctx->yucacl_override = override;
+}
+
+/* pack_tile_yucacl_reclaim takes back the leader slot the builder
+   owns, under way, and the rest of its leader window (the slots up to
+   leader_slot|3: leader windows are FD_EPOCH_SLOTS_PER_ROTATION aligned
+   slots): the builder sent nothing for it, so it will not fill the
+   next ones either, and once pack packs this slot the builder's next
+   one, built on its own, is lost anyway.  Every batch for those slots,
+   pending, being assembled or to come, is answered
+   OUTSIDE_LEADER_SLOT (yucacl_min_slot) and never runs.  The status
+   word and the generation stay: the builder still holds the block for
+   the windows after this one.  The caller flips pack to stock as a
+   hand-back does, and the leader state goes out at once with owned 0,
+   which the yucacl tile takes as the slot taken back. */
+
+static inline void
+pack_tile_yucacl_reclaim( fd_pack_ctx_t * ctx ) {
+  ctx->yucacl_reclaim_until = ctx->leader_slot | (FD_EPOCH_SLOTS_PER_ROTATION-1UL);
+  ctx->yucacl_min_slot      = fd_ulong_max( ctx->yucacl_min_slot, ctx->yucacl_reclaim_until+1UL );
+  pack_tile_yucacl_evict_pending( ctx, PACK_YUCACL_EVICT_MISSED );
+  ctx->yucacl_leader_state_next_ticks = 0L;
+  ctx->yucacl_reclaim[ FD_METRICS_ENUM_YUCACL_RECLAIM_V_NO_BATCH_IDX ]++;
+  FD_LOG_NOTICE(( "yucacl: no builder batch for slot %lu %ld ms after it opened: pack packs the slots up to %lu itself",
+                  ctx->leader_slot, PACK_YUCACL_RECLAIM_NS/1000000L, ctx->yucacl_reclaim_until ));
+}
+
 /* pack_tile_yucacl_after_credit_begin: the start of each credit, the
    mode it schedules in seen once (an initializer of the other mode is
    removed when it flips, and the pending Block Engine bundles when the
@@ -705,8 +756,12 @@ pack_tile_yucacl_end_slot( fd_pack_ctx_t * ctx ) {
    answer, pack_tile_yucacl_candidate_ready), as many as the credit
    allows.  The builder
    takes the block only between leader slots: a slot pack opened with
-   the block its own stays so to its end, counted once.  Returns 1 in
-   client mode. */
+   the block its own stays so to its end, counted once.  A slot the
+   builder owns with no batch for it by PACK_YUCACL_RECLAIM_NS after it
+   opened is taken back with the rest of its window
+   (pack_tile_yucacl_reclaim): pack packs those slots stock, between
+   them too, and the first slot past them opens in client mode
+   (pack_tile_yucacl_became_leader).  Returns 1 in client mode. */
 
 static inline int
 pack_tile_yucacl_after_credit_begin( fd_pack_ctx_t *     ctx,
@@ -715,6 +770,12 @@ pack_tile_yucacl_after_credit_begin( fd_pack_ctx_t *     ctx,
   pack_tile_yucacl_sync_gen( ctx );
   pack_tile_yucacl_slot_publish( ctx, stem );
   int override = pack_tile_yucacl_override_active( ctx );
+  if( FD_UNLIKELY( override && ctx->yucacl_override && ctx->leader_slot!=ULONG_MAX &&
+                   pack_tile_yucacl_now_ns( ctx )-ctx->yucacl_became_leader_ns>=PACK_YUCACL_RECLAIM_NS &&
+                   !pack_tile_yucacl_batch_seen( ctx ) ) ) {
+    pack_tile_yucacl_reclaim( ctx );
+  }
+  override &= !ctx->yucacl_reclaim_until; /* became_leader ends it past the window */
   if( FD_UNLIKELY( override && !ctx->yucacl_override && ctx->leader_slot!=ULONG_MAX ) ) {
     if( ctx->yucacl_deferred_slot!=ctx->leader_slot ) {
       ctx->yucacl_deferred_slot = ctx->leader_slot;
@@ -722,12 +783,7 @@ pack_tile_yucacl_after_credit_begin( fd_pack_ctx_t *     ctx,
     }
     override = 0;
   }
-  if( FD_UNLIKELY( override!=ctx->yucacl_override ) ) {
-    remove_ib( ctx );
-    if( override ) FD_MCNT_INC( PACK, TXN_EVICTED, fd_pack_delete_non_yucacl_bundles( ctx->pack ) );
-    fd_pack_set_yucacl_owned( ctx->pack, override );
-    ctx->yucacl_override = override;
-  }
+  if( FD_UNLIKELY( override!=ctx->yucacl_override ) ) pack_tile_yucacl_set_mode( ctx, override );
   ulong drain_max = override && pack_tile_yucacl_pending_cnt( ctx ) ? ULONG_MAX : 1UL;
   if( FD_UNLIKELY( pack_tile_yucacl_drain_results( ctx, stem, drain_max ) ) ) *charge_busy = 1;
   return override;
@@ -1053,14 +1109,21 @@ pack_tile_yucacl_schedule_done( fd_pack_ctx_t * ctx,
   pack_tile_yucacl_enqueue_result( ctx, &res );
 }
 
-/* pack_tile_yucacl_drop_local_txn: in client mode a transaction that
-   is neither a bundle member nor the builder's is dropped, counted by
-   its source_tpu (a FD_TXN_M_TPU_SOURCE_*): gossip advertises the
-   builder's TPU, which takes that traffic, and the yucacl tile forwards
-   a copy of what still comes here to a builder that takes it
-   (fd_yucacl_txn.c).  Those already pending stay.  The labels of
-   YucaclLocalDrop are in the order of the sources, so the source is
-   the index. */
+/* pack_tile_yucacl_count_local_txn: in client mode a transaction that
+   is neither a bundle member nor the builder's goes into pack as stock
+   does, and is counted by its source_tpu (a FD_TXN_M_TPU_SOURCE_*):
+   client mode schedules only the builder's batches (YUCA_ONLY drops
+   SCHEDULE_TXN), so it waits for a slot pack packs itself, a hand-back
+   or a slot taken back (pack_tile_yucacl_reclaim).  Gossip advertises
+   the builder's TPU, which takes that traffic, and the yucacl tile
+   forwards a copy of what still comes here to a builder that takes it
+   (fd_yucacl_txn.c).  One the builder lands is deleted from pack when
+   motor reports it.  It cannot cost a batch its place: a batch's
+   insert evicts stock transactions to make room (delete_worst never
+   prefers a bundle to one), a stock insert never evicts a bundle, the
+   bundle cap counts bundles only, and pack's signature map takes the
+   same signature twice.  The labels of YucaclLocalDrop are in the
+   order of the sources, so the source is the index. */
 
 FD_STATIC_ASSERT( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_QUIC_IDX        ==FD_TXN_M_TPU_SOURCE_QUIC,   yucacl_local_drop );
 FD_STATIC_ASSERT( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_UDP_IDX         ==FD_TXN_M_TPU_SOURCE_UDP,    yucacl_local_drop );
@@ -1068,18 +1131,17 @@ FD_STATIC_ASSERT( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_GOSSIP_IDX      ==FD_TXN_M
 FD_STATIC_ASSERT( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_BLOCK_ENGINE_IDX==FD_TXN_M_TPU_SOURCE_BUNDLE, yucacl_local_drop );
 FD_STATIC_ASSERT( FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_OWN_SEND_IDX    ==FD_TXN_M_TPU_SOURCE_TXSEND, yucacl_local_drop );
 
-static inline int
-pack_tile_yucacl_drop_local_txn( fd_pack_ctx_t * ctx,
-                                 uchar           source_tpu,
-                                 uchar const *   sig ) {
-  if( FD_LIKELY( !ctx->yucacl_override ) ) return 0;
+static inline void
+pack_tile_yucacl_count_local_txn( fd_pack_ctx_t * ctx,
+                                  uchar           source_tpu,
+                                  uchar const *   sig ) {
+  if( FD_LIKELY( !ctx->yucacl_override ) ) return;
   ctx->yucacl_local_dropped[ fd_ulong_if( source_tpu<FD_METRICS_ENUM_YUCACL_LOCAL_DROP_CNT, source_tpu, FD_METRICS_ENUM_YUCACL_LOCAL_DROP_V_OTHER_IDX ) ]++;
   if( FD_UNLIKELY( sig[ 0 ]<FD_YUCACL_SIG_SAMPLE_BELOW && !ctx->yucacl_slot_due ) ) { /* due: the slot ended, its frag is complete */
     fd_yucacl_slot_t * slot = ctx->yucacl_slot;
     if( slot->sig_sampled<FD_YUCACL_SLOT_SIG_MAX ) fd_memcpy( slot->sig[ slot->sig_sampled ], sig, 64UL );
     slot->sig_sampled++;
   }
-  return 1;
 }
 
 /* pack_tile_yucacl_preprocess_failed answers a batch a member of which
@@ -1131,6 +1193,8 @@ pack_tile_yucacl_during_frag( fd_pack_ctx_t *    ctx,
   }
   FD_TEST( txnm->yucacl.txn_cnt>0U && txnm->yucacl.txn_cnt<=FD_PACK_MAX_TXN_PER_BUNDLE );
   FD_TEST( txnm->yucacl.batch_idx<txnm->yucacl.txn_cnt );
+  /* The builder works on that slot (pack_tile_yucacl_after_credit_begin) */
+  ctx->yucacl_batch_seen[ txnm->yucacl.max_schedule_slot%PACK_YUCACL_SEEN_CNT ] = txnm->yucacl.max_schedule_slot;
   if( FD_UNLIKELY( txnm->yucacl.preprocess_failed ) ) {
     pack_tile_yucacl_preprocess_failed( ctx, txnm );
     return 0;
@@ -1318,8 +1382,8 @@ pack_tile_yucacl_batch_done( fd_pack_ctx_t * ctx ) {
 }
 
 /* pack_tile_yucacl_resolv_after_frag handles the resolv frags the
-   client mode owns: a batch member, and a local transaction dropped
-   without a cur_spot.
+   client mode owns: a batch member, and a frag dropped without a
+   cur_spot.
    Returns 1 if it consumed the frag (cur_spot then NULL). */
 
 static inline int
@@ -1364,6 +1428,18 @@ pack_tile_yucacl_became_leader( fd_pack_ctx_t * ctx ) {
   ctx->yucacl_in_window         = ( ctx->leader_slot % FD_EPOCH_SLOTS_PER_ROTATION )!=0UL && bl->has_parent &&
                                   bl->parent_slot==ctx->yucacl_last_finished_slot;
   if( FD_LIKELY( !ctx->yucacl_status ) ) return;
+  if( FD_UNLIKELY( ctx->yucacl_reclaim_until ) ) {
+    if( ctx->leader_slot<=ctx->yucacl_reclaim_until ) {
+      ctx->yucacl_reclaim[ FD_METRICS_ENUM_YUCACL_RECLAIM_V_WINDOW_IDX ]++; /* pack stayed stock since */
+    } else {
+      /* Past the window taken back: the slot opens in the mode the
+         status word says, as one between leader slots would have */
+      ctx->yucacl_reclaim_until = 0UL;
+      pack_tile_yucacl_sync_gen( ctx );
+      int override = pack_tile_yucacl_override_active( ctx );
+      if( override!=ctx->yucacl_override ) pack_tile_yucacl_set_mode( ctx, override );
+    }
+  }
   pack_tile_yucacl_slot_open( ctx );
   ctx->yucacl_crank_ok_seq = ULONG_MAX; /* the slot's tip config is the bank's */
   pack_tile_yucacl_evict_pending( ctx, PACK_YUCACL_EVICT_MISSED );
@@ -1413,6 +1489,7 @@ static inline void
 pack_tile_yucacl_metrics_write( fd_pack_ctx_t * ctx ) {
   if( FD_LIKELY( !ctx->yucacl_status ) ) return;
   FD_MCNT_SET      ( PACK, YUCACL_TAKEOVER_DEFERRED,  ctx->yucacl_takeover_deferred );
+  FD_MCNT_ENUM_COPY( PACK, YUCACL_RECLAIM,            ctx->yucacl_reclaim           );
   FD_MCNT_ENUM_COPY( PACK, YUCACL_BATCH_ABANDONED,    ctx->yucacl_abandoned      );
   FD_MCNT_ENUM_COPY( PACK, YUCACL_HEAD_BLOCKED,          ctx->yucacl_head_blocked      );
   FD_MCNT_ENUM_COPY( PACK, YUCACL_SLOT_FIRST_INSERT,  ctx->yucacl_first_insert   );
@@ -1495,6 +1572,7 @@ pack_tile_yucacl_metrics_init( fd_pack_ctx_t * ctx ) {
   ctx->yucacl_in_window          = 0;
   ctx->yucacl_deferred_slot      = ULONG_MAX;
   ctx->yucacl_takeover_deferred  = 0UL;
+  memset( ctx->yucacl_reclaim,        0, sizeof(ctx->yucacl_reclaim)        );
   memset( ctx->yucacl_abandoned,      0, sizeof(ctx->yucacl_abandoned)      );
   memset( ctx->yucacl_head_blocked,      0, sizeof(ctx->yucacl_head_blocked)      );
   ctx->yucacl_dnf_held           = ULONG_MAX;
@@ -1534,6 +1612,8 @@ pack_tile_yucacl_init( fd_pack_ctx_t *        ctx,
   ctx->yucacl_ownership_gen           = 0;
   ctx->yucacl_override                = 0;
   ctx->yucacl_min_slot                = 0UL;
+  ctx->yucacl_reclaim_until           = 0UL;
+  memset( ctx->yucacl_batch_seen, 0, sizeof(ctx->yucacl_batch_seen) );
   ctx->yucacl_ib_associated           = 0;
   ctx->yucacl_identity_mismatch_cnt   = 0UL;
   ctx->yucacl_dnf_idle_ns             = 0L;

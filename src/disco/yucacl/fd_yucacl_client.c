@@ -243,7 +243,11 @@ fd_yucacl_leader_disown( fd_yucacl_tile_t * ctx ) {
    as its first state comes, if pack opened it in client mode in the
    ownership generation this tile is in (one before is the block of a
    builder no longer active: a switch pack had not taken yet); else to
-   none, and its states go nowhere. */
+   none, and its states go nowhere.  A later state of the slot not owned
+   is pack taking the slot back (no batch for it in time,
+   fd_pack_tile_yucacl.c) with the rest of its leader window: no more
+   states go out for it, and the builder's batches for those slots are
+   answered OUTSIDE_LEADER_SLOT (reclaim_until). */
 
 void
 fd_yucacl_client_leader_state( fd_yucacl_tile_t *               ctx,
@@ -259,7 +263,14 @@ fd_yucacl_client_leader_state( fd_yucacl_tile_t *               ctx,
   if( FD_UNLIKELY( ctx->leader_pending && !fd_yucacl_leader_state_eq( &ctx->leader_state, state ) ) ) {
     ctx->metrics.leader_state[ FD_METRICS_ENUM_YUCACL_LEADER_STATE_V_REPLACED_IDX ]++;
   }
-  int new_slot = state->slot!=ctx->leader_state.slot;
+  int new_slot  = state->slot!=ctx->leader_state.slot;
+  int reclaimed = !new_slot && ctx->leader_owned && !state->owned;
+  if( FD_UNLIKELY( reclaimed ) ) {
+    ctx->leader_owned  = 0;
+    ctx->reclaim_until = state->slot | 3UL;
+    fd_yucacl_ingress_reclaim( ctx, state->slot );
+    FD_LOG_NOTICE(( "yucacl: pack took back slot %lu and the rest of its leader window: no builder batch for it in time", state->slot ));
+  }
   if( FD_UNLIKELY( new_slot ) ) {
     fd_histf_sample( ctx->metrics.result_queue_peak, ctx->result_queue_peak );
     ctx->result_queue_peak = 0UL;
@@ -274,7 +285,7 @@ fd_yucacl_client_leader_state( fd_yucacl_tile_t *               ctx,
   ctx->leader_state   = *state;
   ctx->leader_pending = ctx->leader_owned;
   if( FD_UNLIKELY( !ctx->leader_owned ) ) {
-    ctx->metrics.leader_state[ FD_METRICS_ENUM_YUCACL_LEADER_STATE_V_NOT_OWNED_IDX ]++;
+    ctx->metrics.leader_state[ reclaimed ? FD_METRICS_ENUM_YUCACL_LEADER_STATE_V_RECLAIMED_IDX : FD_METRICS_ENUM_YUCACL_LEADER_STATE_V_NOT_OWNED_IDX ]++;
     return;
   }
   if( FD_UNLIKELY( new_slot ) ) fd_yucacl_leader_state_send( ctx, fd_yucacl_now( ctx ) );
@@ -984,7 +995,8 @@ fd_yucacl_refresh_active( fd_yucacl_tile_t * ctx ) {
        active is dropped.
      - The leader's own transactions waiting for prev are dropped and
        the leader window ends (fd_yucacl_txn_flush): next gets those
-       pack drops from the first leader slot it owns on. */
+       pack keeps out of the block from the first leader slot it owns
+       on. */
 
   fd_yucacl_leader_disown( ctx );
   fd_yucacl_txn_flush( ctx );

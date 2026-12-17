@@ -91,16 +91,19 @@
    heartbeat).
 
    The leader's own transactions (fd_yucacl_txn.c).  While the builder
-   builds the block pack drops every transaction that is neither a
-   bundle member nor the builder's.  Through the leader window of a
-   builder, the tile reads dedup's output
+   builds the block pack keeps every transaction that is neither a
+   bundle member nor the builder's out of it.  Through the leader
+   window of a builder, the tile reads dedup's output
    (dedup_resolv, unreliable: dedup never waits for it, and what the
    tile misses is counted as the link's overrun) and forwards a copy of
    each one, simple votes aside, to the active builder as
    ForwardedTransactions on its ForwardBundles streams, up to
    FD_YUCACL_TXN_PER_MSG and FD_YUCACL_TXN_MSG_MAX bytes a message,
-   after the bundles.  The window opens with the first leader state of
-   a slot the active builder owns and ends with the last one's slot
+   after the bundles.  The window opens a slot before the leader
+   window's first slot, as replay's next leader message says it is the
+   next one but one, while the active builder holds the block
+   (fd_yucacl_txn_next_leader), or else with the first leader state
+   of a slot the active builder owns, and ends with the last one's slot
    (fd_yucacl_txn_window); what still waits then is dropped, counted:
    the builder can no longer put it in a block of this leader.  Outside
    it nothing is read.  Needs FD_YUCACL_CAP_FORWARD_TXNS; without it
@@ -208,6 +211,7 @@
 #define FD_YUCACL_TXN_QUEUE_BYTES (FD_YUCACL_TXN_QUEUE_DEPTH*FD_TXN_MTU_V0+FD_YUCACL_TXN_SZ_MAX) /* their payloads: a full queue of up to 1232 bytes each, and the bytes a wrap skips; at least 4928 of 4096 bytes */
 #define FD_YUCACL_TXN_ENC_MAX     (FD_YUCACL_TXN_SZ_MAX+14UL) /* an encoded element: the element and data 3 each of framing, source 2, age_us 6 */
 #define FD_YUCACL_TXN_WINDOW_GAP_NS (400000000L) /* a leader slot not the last of its window keeps the window open this long past its end, for the next one's first leader state */
+#define FD_YUCACL_TXN_EARLY_NS      (800000000L) /* the window opened ahead of the leader window's first slot stays open this long for that slot's first leader state: two slots */
 FD_STATIC_ASSERT( FD_YUCACL_TXN_SZ_MAX ==sizeof(((yuca_types_ForwardedTransaction  *)0)->data.bytes),                                 yucacl_txn_sz  );
 FD_STATIC_ASSERT( FD_YUCACL_TXN_PER_MSG==sizeof(((yuca_types_ForwardedTransactions *)0)->txns)/sizeof(yuca_types_ForwardedTransaction), yucacl_txn_cnt );
 FD_STATIC_ASSERT( FD_YUCACL_TXN_ENC_MAX+4UL<=FD_YUCACL_TXN_MSG_MAX,                                                                   yucacl_txn_msg ); /* the largest always goes, alone */
@@ -404,7 +408,8 @@ struct fd_yucacl_ingress {
   long  last_rx_ns;  /* the last batch's message arrival at or before slot_end_ns, 0 if none */
   long  last_any_rx_ns; /* the last batch's message arrival, 0 if none */
   ulong txn_cnt;
-  uchar owned;       /* a builder owns the slot: from its first leader state, until a change of the active session */
+  uchar owned;       /* a builder owns the slot: from its first leader state, until a change of the active session or pack takes it back */
+  uchar reclaimed;   /* pack took it back while a builder owned it */
   uchar ended;       /* past its end, HealthyLeaderSlot counted if a builder owned it to there */
   uchar done;        /* SlotIngress counted: later batches only count their transactions */
   ushort owner_gen;  /* the scheduler_gen of the session that owned the slot at its last leader state, if owned */
@@ -418,6 +423,7 @@ typedef struct fd_yucacl_ingress fd_yucacl_ingress_t;
 #define FD_YUCACL_IN_KIND_RESULT (2) /* execle_yucacl, poh_yucacl */
 #define FD_YUCACL_IN_KIND_TXN    (3) /* dedup_resolv */
 #define FD_YUCACL_IN_KIND_SLOT   (4) /* yucacl_slot */
+#define FD_YUCACL_IN_KIND_REPLAY (5) /* replay_slot: its next leader messages */
 
 /* fd_yucacl_txn_t is a transaction of the leader's own queued for the
    active builder (fd_yucacl_txn.c), its payload at off (free running)
@@ -543,6 +549,7 @@ struct fd_yucacl_tile {
   int                      leader_pending;  /* leader_state owed to the active session */
   long                     leader_pub_ticks; /* when pack published the first state of leader_state's slot, 0 if unknown */
   int                      leader_unsent;    /* that slot's first state was not written yet (LeaderStateDelayNanos) */
+  ulong                    reclaim_until;    /* the last slot of the leader window pack took back, 0 if none: batches up to it are answered OUTSIDE_LEADER_SLOT */
 
   /* The block engine's builder report (fd_yucacl.h), NULL without the bundle tile: then no wait for it */
   fd_yucacl_fee_t const *  fee;
@@ -584,6 +591,11 @@ struct fd_yucacl_tile {
   ulong                  txn_rx_sz;
   int                    txn_step_due;    /* some were queued since the last step: one step once dedup_resolv is drained */
   long                   txn_window_end;  /* the leader window's end, 0 outside one: nothing is read */
+  fd_wksp_t *            replay_in_mem;   /* replay_slot, NULL without (a test) */
+  ulong                  replay_in_chunk0;
+  ulong                  replay_in_wmark;
+  ulong                  next_leader_reset_slot; /* during_frag's copy of replay's next leader message: its slot, */
+  ulong                  next_leader_slot;       /* and its next leader slot */
   ulong                  txn_head;
   ulong                  txn_cnt;
   ulong                  txn_wpos;        /* where the next payload goes in txn_data, free running */
@@ -738,7 +750,9 @@ fd_yucacl_no_session_log( fd_yucacl_tile_t * ctx,
 /* fd_yucacl_ingress_leader: a leader state named slot, ending at
    slot_end_ns, owned by a builder or not.  fd_yucacl_ingress_disown:
    slot is no builder's from now (one that ended by now was owned to its
-   end).  fd_yucacl_ingress_batch: a batch of txn_cnt transactions for
+   end).  fd_yucacl_ingress_reclaim: pack took slot back before its end
+   (HealthyLeaderSlot counts it Reclaimed).  fd_yucacl_ingress_batch: a
+   batch of txn_cnt transactions for
    slot, its message arrived at rx_ns, was queued for verify.
    fd_yucacl_ingress_poll counts the slots that ended (HealthyLeaderSlot,
    those a builder owned to their end) and those past their retention
@@ -756,6 +770,10 @@ void
 fd_yucacl_ingress_disown( fd_yucacl_tile_t * ctx,
                           ulong              slot,
                           long               now );
+
+void
+fd_yucacl_ingress_reclaim( fd_yucacl_tile_t * ctx,
+                           ulong              slot );
 
 void
 fd_yucacl_ingress_batch( fd_yucacl_tile_t * ctx,
@@ -873,6 +891,14 @@ fd_yucacl_bundle_step( fd_yucacl_session_t * sess,
    for the last slot of its leader window (slot%4==3, as pack counts
    its rotation), FD_YUCACL_TXN_WINDOW_GAP_NS more for the next slot's
    first state; one not owned, or of unknown end, ends it.
+   fd_yucacl_txn_next_leader follows replay's next leader message (the
+   slot replay reset to, and this validator's next leader slot,
+   ULONG_MAX if none): when the next leader slot is at most two past
+   the reset slot (the cluster is in the slot before it, as Agave's
+   banking stage holds its flow) and opens a leader window this tile has
+   no leader state of yet, it opens the window, while the active
+   session holds the block, for FD_YUCACL_TXN_EARLY_NS, which that
+   slot's first leader state then replaces.
    fd_yucacl_txn_window_step ends the window once now is past its end,
    and fd_yucacl_txn_deadline returns that end, LONG_MAX outside one.
    A window that ends drops what still waits, counted (WINDOW_ENDED). */
@@ -885,6 +911,12 @@ fd_yucacl_txn_window( fd_yucacl_tile_t * ctx,
                       ulong              slot,
                       long               slot_end_ns,
                       int                owned );
+
+void
+fd_yucacl_txn_next_leader( fd_yucacl_tile_t * ctx,
+                           ulong              reset_slot,
+                           ulong              next_leader_slot,
+                           long               now );
 
 void
 fd_yucacl_txn_window_step( fd_yucacl_tile_t * ctx,

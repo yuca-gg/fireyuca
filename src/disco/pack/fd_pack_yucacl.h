@@ -46,8 +46,8 @@ FD_FN_PURE ulong fd_pack_insert_bundle_reject_txn_idx( fd_pack_t const * pack );
 /* fd_pack_peek_bundle_candidate returns the first whole bundle the next
    schedule of the mode would consider (with yuca_only, Yuca
    batches and the Yuca initializer; without, any bundle but the
-   Yuca initializer, a Yuca batch too, which only a
-   YUCA_READY schedule takes), deferred ones skipped, or NULL.  A read-only view: *bundle_hint receives an
+   Yuca initializer and the Yuca batches), deferred ones skipped, or
+   NULL.  A read-only view: *bundle_hint receives an
    opaque value with which the next schedule takes this very candidate
    without walking pending bundles again (ULONG_MAX with none).  The
    pointer and hint expire at any change to pack (insert, schedule,

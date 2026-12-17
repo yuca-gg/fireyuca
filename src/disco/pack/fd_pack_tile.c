@@ -1173,7 +1173,7 @@ during_frag( fd_pack_ctx_t * ctx,
       ctx->current_bundle->min_blockhash_height = fd_ulong_min( ctx->current_bundle->min_blockhash_height, block_height_to_use );
     } else {
       ctx->is_bundle = 0;
-      if( FD_UNLIKELY( ctx->yucacl_status && pack_tile_yucacl_drop_local_txn( ctx, source_tpu, fd_txn_m_payload( txnm )+txn->signature_off ) ) ) return;
+      if( FD_UNLIKELY( ctx->yucacl_status ) ) pack_tile_yucacl_count_local_txn( ctx, source_tpu, fd_txn_m_payload( txnm )+txn->signature_off );
       ctx->cur_spot = fd_pack_insert_txn_init( ctx->pack );
     }
 
