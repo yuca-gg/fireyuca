@@ -48,8 +48,8 @@ key set twice (`duplicate key`).
     builders = [ "104.204.141.147:18200" ]
 
     # ForwardBundles streams the session opens for the Jito bundles
-    # forwarded to the active builder, 1 to 4. Default 1.
-    bundle_streams = 1
+    # forwarded to the active builder, 1 to 4. Default 4.
+    bundle_streams = 4
 
 # Optional: the Jito Block Engine. Keep your [tiles.bundle] as you run
 # it today. Without it the builder builds from its own TPU only, with no

@@ -211,5 +211,5 @@ telemetry = true
     # ForwardBundles streams the session opens for the Block Engine
     # bundles forwarded to the active builder, 1 to 4. With one, part of
     # the bundles can wait on its window. AgaveYuca:
-    # --yuca-bundle-streams. Default 1.
+    # --yuca-bundle-streams. Default 4.
     bundle_streams = 4
