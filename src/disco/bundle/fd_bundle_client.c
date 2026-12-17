@@ -635,13 +635,15 @@ fd_bundle_client_visit_pb_bundle_txn(
   return true;
 }
 
-static void
+static ulong
 fd_bundle_client_sample_rx_delay(
     fd_bundle_tile_t *                ctx,
     google_protobuf_Timestamp const * ts
 ) {
   ulong tsorig = (ulong)ts->seconds*(ulong)1e9 + (ulong)ts->nanos;
-  fd_histf_sample( ctx->metrics.msg_rx_delay, fd_ulong_sat_sub( (ulong)ctx->cached_ts, tsorig ) );
+  ulong delay  = fd_ulong_sat_sub( (ulong)ctx->cached_ts, tsorig );
+  fd_histf_sample( ctx->metrics.msg_rx_delay, delay );
+  return delay;
 }
 
 /* Called for each BundleUuid in a SubscribeBundlesResponse. */
@@ -705,7 +707,15 @@ fd_bundle_client_visit_pb_bundle_uuid(
     return false;
   }
 
-  fd_bundle_client_sample_rx_delay( ctx, &bundle.bundle.header.ts );
+  ulong rx_delay = fd_bundle_client_sample_rx_delay( ctx, &bundle.bundle.header.ts );
+
+  /* yucacl: the bundle's transactions, just queued, carry the sample to
+     the tee (fd_bundle_tile_yucacl.h) */
+  for( ulong i=pending_txn_cnt( ctx->pending_txns ); i; i-- ) {
+    fd_bundle_pending_txn_t * txn = pending_txn_peek_index( ctx->pending_txns, i-1UL );
+    if( txn->bundle_seq!=ctx->bundle_seq ) break; /* a packet has none */
+    txn->be_rx_delay_us = (uint)fd_ulong_min( rx_delay/1000UL, UINT_MAX );
+  }
 
   return true;
 }

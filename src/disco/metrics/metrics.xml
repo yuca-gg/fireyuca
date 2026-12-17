@@ -546,6 +546,23 @@ deliberate exception with lint-allow="<rule id>")
     <int value="2" name="Malformed" label="No transactions, too many, an empty or oversized one, or it does not encode" />
 </enum>
 
+<enum name="YucaclLocalTxn" lint-allow="enum">
+    <int value="0" name="Forwarded" label="Written to the active builder" />
+    <int value="1" name="NoSession" label="The builder owns the block and no session can take it, or the active session changed while it waited" />
+    <int value="2" name="NoCapability" label="The active builder did not announce that it takes them (counted before the transaction is read: simple votes included)" />
+    <int value="3" name="QueueFull" label="Evicted by a newer one from the full forward queue (no stream of the builder takes a message)" />
+    <int value="4" name="Oversize" label="Over 1232 bytes, the most a ForwardedTransaction carries" />
+    <int value="5" name="Vote" label="A simple vote: never forwarded" />
+</enum>
+
+<enum name="YucaclSlotReport" lint-allow="enum">
+    <int value="0" name="Sent" label="Written to the builder that owned the slot" />
+    <int value="1" name="NotOwned" label="No builder owned the slot to its end: no report" />
+    <int value="2" name="NoSession" label="The session that owned the slot closed before the report was due" />
+    <int value="3" name="NoCapability" label="The builder did not announce that it takes them" />
+    <int value="4" name="QueueFull" label="Evicted by a newer one: the scheduler stream took none for too long" />
+</enum>
+
 <enum name="YucaclRole" lint-allow="enum">
     <int value="0" name="Down" label="Not healthy (not live, or no config yet on this connection)" />
     <int value="1" name="Active" label="Healthy and the builder the leader builds with" />
@@ -662,6 +679,8 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="BundleSent" enum="YucaclBundleStream" summary="Jito bundles written to the active builder, by the ForwardBundles stream that carried them" lint-allow="summary" />
     <counter name="BundleStreamFull" enum="YucaclBundleStream" summary="Bundles a ForwardBundles stream of the active builder could not take because its own HTTP/2 send window was too small (the builder is not reading it); counted once per bundle and stream, the bundle tries the next stream" lint-allow="action kind summary" />
     <counter name="BundleDropped" enum="YucaclBundleDrop" summary="Jito bundles from the bundle tile not forwarded, by why" />
+    <counter name="LocalTxn" enum="YucaclLocalTxn" summary="Transactions of this validator's own (neither a bundle member nor the builder's) that dedup passed while the builder owned the block, by what became of the copy for the builder; pack drops each of them (pack_yucacl_local_dropped)" lint-allow="action kind summary" />
+    <counter name="SlotReport" enum="YucaclSlotReport" summary="Leader slots pack closed, by what became of their ClientSlotReport" lint-allow="action kind summary" />
     <gauge name="BundleStreamActive" enum="YucaclBundleStream" summary="1 while the active session's ForwardBundles stream is open, else 0 (all 0 with no session active)" lint-allow="occupancy vocab summary" />
     <counter name="BatchRx" enum="YucaclBatchRx" summary="AtomicTxnBatch from the builders, by what became of it" lint-allow="summary" />
     <counter name="BatchMessageRx" summary="MultipleAtomicTxnBatch messages from the builders, malformed ones included" lint-allow="summary" />
@@ -903,7 +922,12 @@ deliberate exception with lint-allow="<rule id>")
 </enum>
 
 <enum name="YucaclLocalDrop" lint-allow="enum">
-    <int value="0" name="Transaction" label="A transaction of the validator's own TPU" />
+    <int value="0" name="Other" label="A source this list does not name" />
+    <int value="1" name="Quic" label="Received on this validator's QUIC TPU" />
+    <int value="2" name="Udp" label="Received on this validator's UDP TPU" />
+    <int value="3" name="Gossip" label="Received over gossip" />
+    <int value="4" name="BlockEngine" label="A Block Engine packet: a transaction it sent outside any bundle" />
+    <int value="5" name="OwnSend" label="Sent by this validator itself" />
 </enum>
 
 <enum name="YucaclBlockEngineBundle" lint-allow="enum">
@@ -941,9 +965,15 @@ deliberate exception with lint-allow="<rule id>")
 </enum>
 
 <enum name="YucaclHeadConflict" lint-allow="enum">
-    <int value="0" name="NextRunnable" label="The batch behind it could have been scheduled in its place" />
-    <int value="1" name="NextBlocked" label="The batch behind it shares an account with it or with work in flight, or does not fit the block" />
+    <int value="0" name="NextRunnable" label="A later batch ran ahead of it" />
+    <int value="1" name="NextBlocked" label="There are batches for this slot behind it and none could run ahead" />
     <int value="2" name="NoNext" label="No batch for this slot behind it, or the head is the tip crank's initializer" />
+</enum>
+
+<enum name="YucaclOvertake" lint-allow="enum">
+    <int value="0" name="Ran" label="A later batch for this slot ran ahead of the head: it shares no account with the batches before it that either writes" />
+    <int value="1" name="None" label="No batch within the lookahead could: each shares an account with a batch before it or with work in flight, does not fit the block with those before it, or is for a later slot" />
+    <int value="2" name="Refused" label="Pack refused the batch the search chose (expected 0: the search and the schedule disagree)" />
 </enum>
 
 <enum name="YucaclAbandon" lint-allow="enum">
@@ -1018,7 +1048,7 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="YucaclBatchDropped" telemetry="false" enum="YucaclPackDrop" summary="The Yuca builder's batches dropped, by why" lint-allow="summary" />
     <gauge name="YucaclPendingBatches" telemetry="false" summary="The Yuca builder's batches pending in pack" lint-allow="plural vocab summary" />
     <counter name="YucaclResultDropped" telemetry="false" summary="Batch results pack dropped because its queue to the yucacl tile was full" />
-    <counter name="YucaclLocalDropped" telemetry="false" enum="YucaclLocalDrop" summary="Transactions dropped because the Yuca builder builds the block" lint-allow="summary" />
+    <counter name="YucaclLocalDropped" telemetry="false" enum="YucaclLocalDrop" summary="Transactions that are neither a bundle member nor the Yuca builder's, dropped because the builder builds the block, by where they came from" lint-allow="summary" />
     <counter name="YucaclBlockEngineBundle" telemetry="false" enum="YucaclBlockEngineBundle" summary="Block Engine bundles around the Yuca builder's ownership of the block, by what became of them" lint-allow="action kind" />
     <counter name="YucaclCrankBuilder" telemetry="false" enum="YucaclCrankBuilder" summary="Tip crank checks run for the Yuca builder's batches, by the block builder named" lint-allow="action kind" />
     <counter name="YucaclTakeoverDeferred" telemetry="false" summary="Leader slots a takeover waited for: the yucacl tile gave the block to a builder while pack packed the slot, which stays pack's to its end" lint-allow="action kind" />
@@ -1028,7 +1058,8 @@ deliberate exception with lint-allow="<rule id>")
         <summary>The arrival of a Yuca batch's message at the yucacl tile to its first outcome in pack (scheduled, or dropped for any reason), in nanoseconds</summary>
     </histogram>
     <counter name="YucaclBatchWaitDurationNanos" telemetry="false" enum="YucaclBatchWait" summary="The time of YucaclRxToFirstOutcomeNanos, summed over the batches, by where it went; the parts add up to its sum" lint-allow="summary" />
-    <counter name="YucaclHeadConflict" telemetry="false" enum="YucaclHeadConflict" summary="Times the Yuca batch at the head started waiting on a conflict with work in flight, by whether the batch behind it could have run instead" lint-allow="action kind summary" />
+    <counter name="YucaclHeadConflict" telemetry="false" enum="YucaclHeadConflict" summary="Times the Yuca batch at the head started waiting on a conflict with work in flight, by what the first search for a batch to run ahead of it found" lint-allow="action kind summary" />
+    <counter name="YucaclOvertake" telemetry="false" enum="YucaclOvertake" summary="Searches for a later Yuca batch to run ahead of a head that waits on a conflict with work in flight, by what came of them" lint-allow="action kind summary" />
     <counter name="YucaclSlotFirstInsert" telemetry="false" enum="YucaclFirstEvent" summary="Leader slots, counted as pack closes them with the yucacl tile, by when pack first took a whole Yuca batch in the slot" lint-allow="action kind" />
     <counter name="YucaclSlotFirstSchedule" telemetry="false" enum="YucaclFirstEvent" summary="Leader slots, counted as pack closes them with the yucacl tile, by when pack first scheduled a Yuca batch in the slot" lint-allow="action kind" />
     <histogram name="YucaclFirstScheduleDelayNanos" telemetry="false" min="100000" max="50000000" lint-allow="summary">

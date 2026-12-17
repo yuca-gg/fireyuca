@@ -54,6 +54,7 @@ fd_yucacl_ingress_leader( fd_yucacl_tile_t * ctx,
   if( FD_UNLIKELY( in->done ) ) return;
   in->slot_end_ns = slot_end_ns;
   in->owned       = (uchar)!!owned;
+  if( owned && ctx->active_idx!=ULONG_MAX ) in->owner_gen = ctx->session[ ctx->active_idx ].scheduler_gen;
 }
 
 void
@@ -77,6 +78,7 @@ fd_yucacl_ingress_batch( fd_yucacl_tile_t * ctx,
                                               FD_METRICS_ENUM_YUCACL_SLOT_END_V_AFTER_END_IDX;
   ctx->metrics.slot_ingress_txn[ when ] += txn_cnt;
   if( when==FD_METRICS_ENUM_YUCACL_SLOT_END_V_BEFORE_END_IDX ) in->last_rx_ns = fd_long_max( in->last_rx_ns, rx_ns );
+  in->last_any_rx_ns = fd_long_max( in->last_any_rx_ns, rx_ns );
   if( FD_UNLIKELY( in->done ) ) return;
   if( !in->first_rx_ns ) in->first_rx_ns = rx_ns;
   in->txn_cnt += txn_cnt;

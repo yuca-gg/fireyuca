@@ -134,7 +134,7 @@ before_credit( fd_yucacl_tile_t *  ctx,
   ulong ready = ctx->epoll_poll ? fd_yucacl_epoll_poll( ctx, stem->now ) : 0UL;
   long  now   = fd_yucacl_now( ctx );
   if( FD_UNLIKELY( now>=ctx->block_poll_deadline ) ) ctx->block_poll_deadline = LONG_MAX; /* after_credit polls, and arms it again */
-  int   due   = now>=ctx->next_step_deadline || fd_yucacl_result_step_due( ctx, stem );
+  int   due   = now>=ctx->next_step_deadline || fd_yucacl_result_step_due( ctx, stem ) || fd_yucacl_txn_step_due( ctx );
   if( FD_LIKELY( !waker && !ready && !due && !ctx->restep_mask ) ) return;
 
   ctx->metrics.step[ waker ? FD_METRICS_ENUM_YUCACL_STEP_TRIGGER_V_WAKER_IDX :
@@ -150,7 +150,7 @@ before_credit( fd_yucacl_tile_t *  ctx,
      results queued: one that drives some leaves them due. */
   int   all    = waker || due;
   ulong active = ctx->active_idx;
-  if( all ) ctx->result_step_due = 0;
+  if( all ) ctx->result_step_due = ctx->txn_step_due = 0;
   ulong busy   = fd_yucacl_client_step( ctx, all ? ~0UL : ( ready | ctx->restep_mask ) );
   if( FD_UNLIKELY( ctx->active_idx!=active ) ) busy = ~0UL; /* the bundles waiting go to the new active session, which this step may not have driven */
   for( ulong i=0UL; i<ctx->session_cnt; i++ ) fd_yucacl_epoll( &ctx->session[ i ], ctx->epoll_fd );
@@ -160,6 +160,7 @@ before_credit( fd_yucacl_tile_t *  ctx,
   ctx->fanout_due  = 1;
   now = fd_yucacl_now( ctx );
   ctx->next_step_deadline = fd_long_min( fd_yucacl_client_next_deadline( ctx, now ), fd_yucacl_bundle_deadline( ctx, now ) );
+  ctx->next_step_deadline = fd_long_min( ctx->next_step_deadline, fd_yucacl_report_deadline( ctx ) );
 }
 
 /* after_credit publishes what the step changed, with the credits for
@@ -203,24 +204,34 @@ yucacl_out( fd_topo_t const *      topo,
    full (fd_yucacl_result_hold).  Safe on every result link, all
    unreliable: pack, execle and motor never wait for the tile; pack stops
    publishing on its credit, and execle and motor would overrun a frag
-   held past the link's depth, which FD_YUCACL_RESULT_HOLD_NS bounds. */
+   held past the link's depth, which FD_YUCACL_RESULT_HOLD_NS bounds.
+   Of dedup_resolv it takes the leader's own transactions (sig 0: no
+   bundle member, no builder's) the active builder gets a copy of
+   (fd_yucacl_txn_wanted), and skips the rest unread. */
 
 static inline int
 before_frag( fd_yucacl_tile_t * ctx,
              ulong              in_idx,
              ulong              seq,
              ulong              sig ) {
-  if( FD_LIKELY( ctx->in_kind[ in_idx ]==FD_YUCACL_IN_KIND_BUNDLE || !FD_YUCACL_SIG_IS_RESULT( sig ) ) ) return 0;
+  if( ctx->in_kind[ in_idx ]==FD_YUCACL_IN_KIND_TXN ) {
+    ctx->txn_in_seq = seq+1UL;
+    return sig || !fd_yucacl_txn_wanted( ctx );
+  }
+  if( FD_LIKELY( ctx->in_kind[ in_idx ]==FD_YUCACL_IN_KIND_BUNDLE || !FD_YUCACL_SIG_IS_RESULT( sig ) ) ) return 0; /* yucacl_slot: sig 0 */
   if( FD_UNLIKELY( fd_yucacl_order_hold( ctx, in_idx, seq, sig ) ) ) return -1;
   return fd_yucacl_result_hold( ctx, in_idx, seq, FD_YUCACL_RESULT_SIG_GEN( sig ) );
 }
 
 /* The polled links: pack_yucacl, its frags leader states and results;
    bundle_yucacl, if there is one, its frags Jito bundles; execle_yucacl
-   and poh_yucacl, their frags results.  All are unreliable: during_frag
+   and poh_yucacl, their frags results; dedup_resolv, its frags the
+   transactions dedup passed; yucacl_slot, its frags pack's counts
+   of a leader slot.  All are unreliable: during_frag
    copies the frag, after_frag takes it unless it was overrun
    meanwhile, and the step forwards it: a leader state or a bundle at
-   once, results once the burst they came in is read. */
+   once, results and transactions once the burst they came in is read,
+   a slot's report when it is due. */
 
 static void
 during_frag( fd_yucacl_tile_t * ctx,
@@ -232,6 +243,22 @@ during_frag( fd_yucacl_tile_t * ctx,
              ulong              ctl ) {
   (void)seq; (void)ctl;
   ctx->result_rx_ok = 0;
+  if( ctx->in_kind[ in_idx ]==FD_YUCACL_IN_KIND_TXN || ctx->in_kind[ in_idx ]==FD_YUCACL_IN_KIND_SLOT ) {
+    int   is_txn = ctx->in_kind[ in_idx ]==FD_YUCACL_IN_KIND_TXN;
+    if( FD_UNLIKELY( chunk<ctx->result_in_chunk0[ in_idx ] || chunk>ctx->result_in_wmark[ in_idx ] ||
+                     ( is_txn ? sz>sizeof(ctx->txn_rx) : sz!=sizeof(fd_yucacl_slot_t) ) ) ) {
+      FD_LOG_ERR(( "%s frag chunk %lu sz %lu corrupt, not in range [%lu,%lu]", is_txn ? "dedup_resolv" : "yucacl_slot",
+                   chunk, sz, ctx->result_in_chunk0[ in_idx ], ctx->result_in_wmark[ in_idx ] ));
+    }
+    void const * src = fd_chunk_to_laddr_const( ctx->result_in_mem[ in_idx ], chunk );
+    if( is_txn ) {
+      fd_memcpy( ctx->txn_rx, src, sz );
+      ctx->txn_rx_sz = sz;
+    } else {
+      fd_memcpy( &ctx->slot_rx, src, sizeof(fd_yucacl_slot_t) );
+    }
+    return;
+  }
   if( ctx->in_kind[ in_idx ]==FD_YUCACL_IN_KIND_RESULT ||
       ( ctx->in_kind[ in_idx ]==FD_YUCACL_IN_KIND_PACK && FD_YUCACL_SIG_IS_RESULT( sig ) ) ) {
     if( FD_UNLIKELY( chunk<ctx->result_in_chunk0[ in_idx ] || chunk>ctx->result_in_wmark[ in_idx ] || sz!=sizeof(fd_yucacl_result_t) ) ) {
@@ -266,6 +293,15 @@ after_frag( fd_yucacl_tile_t *  ctx,
             ulong               tspub,
             fd_stem_context_t * stem ) {
   (void)sz; (void)tsorig; (void)stem;
+  if( ctx->in_kind[ in_idx ]==FD_YUCACL_IN_KIND_TXN ) {
+    fd_yucacl_txn_push( ctx, (fd_txn_m_t const *)ctx->txn_rx, ctx->txn_rx_sz ); /* the step: fd_yucacl_txn_step_due */
+    return;
+  }
+  if( ctx->in_kind[ in_idx ]==FD_YUCACL_IN_KIND_SLOT ) {
+    fd_yucacl_report_slot( ctx, &ctx->slot_rx, fd_yucacl_now( ctx ) );
+    ctx->next_step_deadline = fd_long_min( ctx->next_step_deadline, fd_yucacl_report_deadline( ctx ) );
+    return;
+  }
   if( FD_LIKELY( ctx->in_kind[ in_idx ]!=FD_YUCACL_IN_KIND_BUNDLE ) ) fd_yucacl_order_read( ctx, in_idx, seq, sig, tspub );
   /* Encoding reads txn_cnt members of the result's arrays: one over is
      a producer's bug (checked here, not in during_frag, where an
@@ -395,7 +431,8 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->pack_in_wmark  = fd_dcache_compact_wmark ( ctx->pack_in_mem, pack_in->dcache, pack_in->mtu );
 
   /* The polled ins, numbered as the stem numbers them: pack_yucacl,
-     bundle_yucacl if there is one, and the results of execle and motor */
+     bundle_yucacl if there is one, the results of execle and motor,
+     dedup_resolv and yucacl_slot */
   ctx->bundle_in_idx = ULONG_MAX;
   for( ulong i=0UL, polled=0UL; i<tile->in_cnt; i++ ) {
     if( !tile->in_link_poll[ i ] ) continue;
@@ -419,12 +456,34 @@ unprivileged_init( fd_topo_t const *      topo,
       ctx->bundle_in_chunk0 = fd_dcache_compact_chunk0( ctx->bundle_in_mem, link->dcache );
       ctx->bundle_in_wmark  = fd_dcache_compact_wmark ( ctx->bundle_in_mem, link->dcache, link->mtu );
       ctx->result_in_mcache[ polled ] = NULL;
+    } else if( !strcmp( link->name, "dedup_resolv" ) ) {
+      FD_TEST( link->mtu<=sizeof(ctx->txn_rx) );
+      ctx->in_kind[ polled ]          = FD_YUCACL_IN_KIND_TXN;
+      ctx->txn_in_mcache              = link->mcache;
+      ctx->result_in_mcache[ polled ] = NULL; /* no result link */
+    } else if( !strcmp( link->name, "yucacl_slot" ) ) {
+      FD_TEST( link->mtu==sizeof(fd_yucacl_slot_t) );
+      ctx->in_kind[ polled ]          = FD_YUCACL_IN_KIND_SLOT;
+      ctx->result_in_mcache[ polled ] = NULL;
     } else {
       FD_TEST( !strcmp( link->name, "pack_yucacl" ) );
       ctx->in_kind[ polled ] = FD_YUCACL_IN_KIND_PACK;
     }
     polled++;
     ctx->in_cnt = polled;
+  }
+
+  /* What a slot report takes from the bundle and execle tiles: their
+     metrics, in the workspace every tile joins */
+  ulong bundle_idx = fd_topo_find_tile( topo, "bundle", 0UL );
+  if( FD_LIKELY( bundle_idx!=ULONG_MAX ) ) {
+    FD_TEST( topo->tiles[ bundle_idx ].metrics );
+    ctx->bundle_metrics = fd_metrics_tile( topo->tiles[ bundle_idx ].metrics );
+  }
+  for( ulong i=0UL; i<topo->tile_cnt; i++ ) {
+    if( strcmp( topo->tiles[ i ].name, "execle" ) ) continue;
+    FD_TEST( ctx->execle_cnt<FD_YUCACL_IN_MAX && topo->tiles[ i ].metrics );
+    ctx->execle_metrics[ ctx->execle_cnt++ ] = fd_metrics_tile( topo->tiles[ i ].metrics );
   }
 
   ctx->keyswitch = fd_keyswitch_join( fd_topo_obj_laddr( topo, tile->id_keyswitch_obj_id ) );

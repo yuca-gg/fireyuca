@@ -109,6 +109,90 @@ t_step( void ) {
   return ctx->fanout_due;
 }
 
+/* The links of the leader's own transactions and of pack's slot
+   counts: in 3 dedup_resolv, 4 yucacl_slot, one frag of x_mtu
+   bytes per mcache line */
+
+#define X_DEPTH (64UL)
+#define X_MTU   (FD_TPU_PARSED_MTU)
+
+static uchar            x_mcache_mem[ 2 ][ FD_MCACHE_FOOTPRINT( X_DEPTH, 0UL ) ] __attribute__((aligned(FD_MCACHE_ALIGN)));
+static fd_frag_meta_t * x_mcache    [ 2 ];
+static uchar            x_data      [ 2 ][ (X_DEPTH+1UL)*X_MTU ] __attribute__((aligned(FD_CHUNK_ALIGN)));
+static ulong            x_pub_seq   [ 2 ];
+static ulong            x_read_seq  [ 2 ];
+
+static void
+x_links( void ) {
+  for( ulong j=0UL; j<2UL; j++ ) {
+    ulong i = 3UL+j;
+    x_mcache[ j ] = fd_mcache_join( fd_mcache_new( x_mcache_mem[ j ], X_DEPTH, 0UL, 0UL ) );
+    FD_TEST( x_mcache[ j ] );
+    ctx->in_kind         [ i ] = j ? FD_YUCACL_IN_KIND_SLOT : FD_YUCACL_IN_KIND_TXN;
+    ctx->result_in_mcache[ i ] = NULL;
+    ctx->result_in_mem   [ i ] = (fd_wksp_t *)x_data[ j ];
+    ctx->result_in_chunk0[ i ] = 0UL;
+    ctx->result_in_wmark [ i ] = ( X_DEPTH*X_MTU )>>FD_CHUNK_LG_SZ;
+    x_pub_seq[ j ] = x_read_seq[ j ] = 0UL;
+  }
+  ctx->txn_in_mcache = x_mcache[ 0 ];
+  ctx->txn_in_seq    = 0UL;
+  ctx->in_cnt        = 5UL;
+}
+
+/* x_pub publishes sz bytes at frag on link 3+j with sig.  x_poll is
+   one stem visit to it, as t_poll. */
+
+static void
+x_pub( ulong        j,
+       void const * frag,
+       ulong        sz,
+       ulong        sig ) {
+  ulong chunk = ( ( x_pub_seq[ j ] % X_DEPTH )*X_MTU )>>FD_CHUNK_LG_SZ;
+  fd_memcpy( fd_chunk_to_laddr( x_data[ j ], chunk ), frag, sz );
+  fd_mcache_publish( x_mcache[ j ], X_DEPTH, x_pub_seq[ j ], sig, chunk, sz, 0UL, 0UL, fd_frag_meta_ts_comp( fd_tickcount() ) );
+  x_pub_seq[ j ]++;
+}
+
+static int
+x_poll( ulong j ) {
+  ulong seq = x_read_seq[ j ];
+  fd_frag_meta_t const * m = x_mcache[ j ] + fd_mcache_line_idx( seq, X_DEPTH );
+  if( m->seq!=seq ) return 0;
+  x_read_seq[ j ]++;
+  if( before_frag( ctx, 3UL+j, seq, m->sig ) ) return 0;
+  during_frag( ctx, 3UL+j, seq, m->sig, m->chunk, m->sz, m->ctl );
+  fd_stem_context_t stem[1] = {{0}};
+  after_frag( ctx, 3UL+j, seq, m->sig, m->sz, m->tsorig, m->tspub, stem );
+  return 1;
+}
+
+/* x_txn makes the dedup_resolv frag of a legacy transaction of fee
+   payer id that parses (one instruction of a readonly program), and
+   returns its size */
+
+static uchar x_frag[ FD_TPU_PARSED_MTU ] __attribute__((aligned(alignof(fd_txn_m_t))));
+
+static ulong
+x_txn( ulong id ) {
+  fd_txn_m_t * txnm = (fd_txn_m_t *)x_frag;
+  memset( x_frag, 0, sizeof(x_frag) );
+  uchar * p = fd_txn_m_payload( txnm );
+  *p++ = 1;
+  memset( p, 0x5a, 64UL ); fd_memcpy( p, &id, 8UL ); p += 64;
+  *p++ = 1; *p++ = 0; *p++ = 1;
+  *p++ = 2;
+  memset( p, 0x11, 32UL ); fd_memcpy( p, &id, 8UL ); p += 32;
+  memset( p, 0x22, 32UL ); p += 32;
+  memset( p, 0x33, 32UL ); p += 32;
+  *p++ = 1; *p++ = 1; *p++ = 0; *p++ = 0;
+  txnm->payload_sz = (ushort)( p-fd_txn_m_payload( txnm ) );
+  txnm->source_tpu = FD_TXN_M_TPU_SOURCE_QUIC;
+  txnm->txn_t_sz   = (ushort)fd_txn_parse( fd_txn_m_payload( txnm ), txnm->payload_sz, fd_txn_m_txn_t( txnm ), NULL );
+  FD_TEST( txnm->txn_t_sz );
+  return fd_txn_m_realized_footprint( txnm, 1, 0 );
+}
+
 int
 main( int     argc,
       char ** argv ) {
@@ -506,6 +590,74 @@ main( int     argc,
   close( sp[ 0 ][ 1 ] ); close( sp[ 1 ][ 1 ] ); close( ep );
   ctx->epoll_poll = 0;
   fd_fseq_update( ctx->waker_fseq, 0UL );
+
+  /* dedup's output.  While the block is pack's, pack drops none of the
+     leader's own transactions: the tile reads none, counts none. */
+#define LOCAL( r ) ctx->metrics.local_txn[ FD_METRICS_ENUM_YUCACL_LOCAL_TXN_V_##r##_IDX ]
+  x_links();
+  fd_yucacl_session_t * s0 = &ctx->session[ 0 ];
+  ctx->session_cnt = 0UL; /* the steps below drive no session */
+  ctx->active_idx  = 0UL;
+  s0->live   = 1;
+  s0->stream = (fd_grpc_h2_stream_t *)x_frag; /* open, never written to */
+  s0->caps   = FD_YUCACL_CAP_FORWARD_TXNS;
+  for( ulong i=0UL; i<FD_YUCACL_BUNDLE_STREAM_MAX; i++ ) s0->bundle_stream[ i ] = NULL;
+  fd_fseq_update( ctx->status, 0UL );
+  x_pub( 0UL, x_frag, x_txn( 1UL ), 0UL );
+  FD_TEST( !x_poll( 0UL ) && ctx->txn_in_seq==1UL && !ctx->txn_cnt );
+  for( ulong i=0UL; i<FD_METRICS_ENUM_YUCACL_LOCAL_TXN_CNT; i++ ) FD_TEST( !ctx->metrics.local_txn[ i ] );
+
+  /* The builder owns the block: pack drops them.  No session to send a
+     copy to, or a builder that takes none: counted, the frag not read. */
+  fd_fseq_update( ctx->status, FD_YUCACL_STATUS_OVERRIDE_ACTIVE );
+  s0->live = 0;
+  x_pub( 0UL, x_frag, x_txn( 2UL ), 0UL );
+  FD_TEST( !x_poll( 0UL ) && LOCAL( NO_SESSION )==1UL );
+  s0->live = 1;
+  s0->caps = FD_YUCACL_CAP_SLOT_REPORT;
+  x_pub( 0UL, x_frag, x_txn( 3UL ), 0UL );
+  FD_TEST( !x_poll( 0UL ) && LOCAL( NO_CAPABILITY )==1UL && !ctx->txn_cnt && !ctx->txn_step_due );
+
+  /* A bundle member or a builder's transaction (sig 1) is never one of
+     them: not read, not counted.  The leader's own is queued as dedup
+     published it. */
+  s0->caps = FD_YUCACL_CAP_FORWARD_TXNS;
+  x_pub( 0UL, x_frag, x_txn( 4UL ), 1UL );
+  FD_TEST( !x_poll( 0UL ) && ctx->txn_in_seq==4UL && !ctx->txn_cnt && !ctx->txn_step_due );
+  for( ulong i=0UL; i<FD_METRICS_ENUM_YUCACL_LOCAL_TXN_CNT; i++ ) FD_TEST( ctx->metrics.local_txn[ i ]==( i==1UL || i==2UL ) );
+  ulong frag_sz = x_txn( 5UL );
+  x_pub( 0UL, x_frag, frag_sz, 0UL );
+  FD_TEST( x_poll( 0UL ) && ctx->txn_cnt==1UL && ctx->txn_rx_sz==frag_sz );
+  fd_txn_m_t const * x_txnm = (fd_txn_m_t const *)x_frag;
+  FD_TEST( ctx->txn_queue[ ctx->txn_head ].sz==x_txnm->payload_sz && ctx->txn_queue[ ctx->txn_head ].source==FD_TXN_M_TPU_SOURCE_QUIC );
+  FD_TEST( fd_memeq( ctx->txn_queue[ ctx->txn_head ].payload, fd_txn_m_payload_const( x_txnm ), x_txnm->payload_sz ) );
+
+  /* The step that sends them is due once the burst is read (the link
+     drained) or a whole message waits, not at each frag */
+  FD_TEST( ctx->txn_step_due && fd_yucacl_txn_step_due( ctx ) );
+  x_pub( 0UL, x_frag, x_txn( 6UL ), 0UL );
+  x_pub( 0UL, x_frag, x_txn( 7UL ), 1UL );
+  FD_TEST( !fd_yucacl_txn_step_due( ctx ) );
+  FD_TEST( x_poll( 0UL ) && !fd_yucacl_txn_step_due( ctx ) );
+  FD_TEST( !x_poll( 0UL ) && fd_yucacl_txn_step_due( ctx ) ); /* the skipped frag drained it */
+  for( ulong id=8UL; id<8UL+FD_YUCACL_TXN_PER_MSG-1UL; id++ ) x_pub( 0UL, x_frag, x_txn( id ), 0UL );
+  for( ulong k=0UL; k<FD_YUCACL_TXN_PER_MSG-3UL; k++ ) FD_TEST( x_poll( 0UL ) );
+  FD_TEST( ctx->txn_cnt==FD_YUCACL_TXN_PER_MSG-1UL && !fd_yucacl_txn_step_due( ctx ) );
+  FD_TEST( x_poll( 0UL ) && ctx->txn_cnt==FD_YUCACL_TXN_PER_MSG && fd_yucacl_txn_step_due( ctx ) );
+  ctx->next_step_deadline = LONG_MAX;
+  ctx->restep_mask        = 0UL;
+  ctx->result_step_due    = 0;
+  FD_TEST( t_step() && !ctx->txn_step_due && !fd_yucacl_txn_step_due( ctx ) );
+  ctx->next_step_deadline = LONG_MAX;
+  ctx->restep_mask        = 0UL;
+  FD_TEST( !t_step() );
+
+  /* pack's counts of a leader slot: a slot the tile has no leader state
+     of gets no report */
+  fd_yucacl_slot_t x_slot = { .slot = 77UL, .owned = 1 };
+  x_pub( 1UL, &x_slot, sizeof(fd_yucacl_slot_t), 0UL );
+  FD_TEST( x_poll( 1UL ) && ctx->slot_rx.slot==77UL && !ctx->report_cnt );
+  FD_TEST( ctx->metrics.slot_report[ FD_METRICS_ENUM_YUCACL_SLOT_REPORT_V_NOT_OWNED_IDX ]==1UL );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

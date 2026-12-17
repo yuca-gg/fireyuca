@@ -9,8 +9,11 @@
 #define FD_TILE_TEST
 #include "fd_bundle_tile.c"
 #include "proto/block_engine.pb.h"
+#include "../../third_party/nanopb/pb_decode.h"
 #include "../../third_party/nanopb/pb_encode.h"
 #include <stdlib.h>
+
+FD_IMPORT_BINARY( test_bundle_response, "src/disco/bundle/test_bundle_response.binpb" );
 
 long
 fd_bundle_now( fd_bundle_tile_t const * ctx ) {
@@ -49,6 +52,25 @@ push( ulong sig,
   txn->bundle_txn_cnt = bundle_txn_cnt;
   txn->commission = (uchar)bundle_seq;
   memset( txn->commission_pubkey, (int)bundle_seq, 32UL );
+  txn->be_rx_delay_us   = (uint)( 1000UL+bundle_seq+txn_idx ); /* the client gives a bundle's transactions one value: the first's is teed */
+  txn->first_seen_nanos = (long)( 5000UL+bundle_seq );
+}
+
+/* pb_sub finds the first field tag of s, a submessage, and returns it
+   in sub */
+
+static void
+pb_sub( pb_istream_t * s,
+        uint           tag,
+        pb_istream_t * sub ) {
+  pb_wire_type_t wt;
+  uint32_t       t;
+  bool           eof;
+  for(;;) {
+    FD_TEST( pb_decode_tag( s, &wt, &t, &eof ) );
+    if( t==tag ) { FD_TEST( wt==PB_WT_STRING && pb_make_string_substream( s, sub ) ); return; }
+    FD_TEST( pb_skip_field( s, wt ) );
+  }
 }
 
 /* bundle queues the txn_cnt transactions of a bundle, as the client
@@ -81,6 +103,7 @@ check_bundle( fd_yucacl_bundle_t const * b,
               ulong                      bundle_seq,
               ulong                      txn_cnt ) {
   FD_TEST( b->bundle_id==bundle_seq && b->txn_cnt==txn_cnt && b->commission==(uchar)bundle_seq );
+  FD_TEST( b->be_rx_delay_us==(uint)( 1000UL+bundle_seq ) && b->rx_ns==(long)( 5000UL+bundle_seq ) );
   for( ulong i=0UL; i<32UL; i++ ) FD_TEST( b->commission_pubkey[ i ]==(uchar)bundle_seq );
   for( ulong t=0UL; t<txn_cnt; t++ ) {
     FD_TEST( b->txn[ t ].payload_sz==100UL+t );
@@ -192,6 +215,32 @@ main( int     argc,
     fd_bundle_client_grpc_rx_msg( ctx, pb, os.bytes_written, FD_BUNDLE_CLIENT_REQ_Bundle_GetBlockBuilderFeeInfo );
     FD_TEST( fd_yucacl_fee_read( &fee, pk, &commission, &valid_until ) );
     FD_TEST( fd_memeq( pk, want, 32UL ) && commission==7UL && valid_until==1L+(long)300e9 && fee.seq==2UL );
+  }
+
+  /* The client stamps a bundle's transactions with the delay of the
+     message that carried it, the one it samples into
+     MessageRxDelayNanos: here 2.5 ms after the Block Engine's
+     timestamp.  A packet queued before has none. */
+  pb_istream_t is = pb_istream_from_buffer( test_bundle_response, test_bundle_response_sz );
+  pb_istream_t uuid, bndl, hdr, tsb;
+  pb_sub( &is,   block_engine_SubscribeBundlesResponse_bundles_tag, &uuid );
+  pb_sub( &uuid, bundle_BundleUuid_bundle_tag,                      &bndl );
+  pb_sub( &bndl, bundle_Bundle_header_tag,                          &hdr  );
+  pb_sub( &hdr,  shared_Header_ts_tag,                              &tsb  );
+  google_protobuf_Timestamp ts = google_protobuf_Timestamp_init_zero;
+  FD_TEST( pb_decode( &tsb, &google_protobuf_Timestamp_msg, &ts ) && ts.seconds>0L );
+  FD_TEST( pending_txn_empty( ctx->pending_txns ) );
+  push( 0UL, 0UL, 0UL, 0UL );
+  pending_txn_peek_tail( ctx->pending_txns )->be_rx_delay_us = 0U;
+  ctx->builder_info_avail = 1;
+  ctx->cached_ts          = ts.seconds*(long)1e9+(long)ts.nanos+2500000L;
+  fd_bundle_client_grpc_rx_msg( ctx, test_bundle_response, test_bundle_response_sz, FD_BUNDLE_CLIENT_REQ_Bundle_SubscribeBundles );
+  FD_TEST( pending_txn_cnt( ctx->pending_txns )>1UL && !pending_txn_peek_head( ctx->pending_txns )->be_rx_delay_us );
+  fd_bundle_pending_txn_t const * first = pending_txn_peek_index( ctx->pending_txns, 1UL );
+  FD_TEST( first->sig==1UL && first->bundle_txn_cnt>=1UL );
+  for( ulong i=0UL; i<first->bundle_txn_cnt; i++ ) {
+    fd_bundle_pending_txn_t const * txn = pending_txn_peek_index( ctx->pending_txns, 1UL+i );
+    FD_TEST( txn->sig==1UL && txn->bundle_seq==first->bundle_seq && txn->be_rx_delay_us==2500U );
   }
 
   free( pending_txn_delete( pending_txn_leave( ctx->pending_txns ) ) );

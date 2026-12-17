@@ -107,6 +107,15 @@ typedef struct pack_yucacl_sig_ele pack_yucacl_sig_ele_t;
   fd_yucacl_leader_state_t yucacl_last_leader_state; /* last published, slot ULONG_MAX if none */  \
   long                     yucacl_leader_state_next_ticks;                                         \
                                                                                                    \
+  /* The yucacl_slot link: each leader slot's counts for the yucacl tile (fd_yucacl_slot_t), mem   \
+     NULL without it.  yucacl_slot is the one being built (the sampled signatures since the slot   \
+     opened; the rest filled as the slot ends, then yucacl_slot_due until it is published),        \
+     yucacl_slot_base the cumulative counts its own are taken from */                              \
+  fd_pack_out_ctx_t        yucacl_slot_out;                                                        \
+  fd_yucacl_slot_t         yucacl_slot[1];                                                         \
+  fd_yucacl_slot_t         yucacl_slot_base[1];                                                    \
+  int                      yucacl_slot_due;                                                        \
+                                                                                                   \
   ulong *  yucacl_status;           /* the status word (fd_yucacl.h), NULL without the tile */     \
   ulong *  yucacl_gen;              /* the ownership generation (fd_yucacl.h) */                   \
   ushort   yucacl_ownership_gen;    /* the generation whose batches pack takes */                  \
@@ -184,6 +193,10 @@ typedef struct pack_yucacl_sig_ele pack_yucacl_sig_ele_t;
      ones is timed by what it waits on, pack_tile_yucacl_head_wait */                               \
   ulong yucacl_wait_ns     [ FD_METRICS_ENUM_YUCACL_BATCH_WAIT_CNT    ];                            \
   ulong yucacl_head_conflict[ FD_METRICS_ENUM_YUCACL_HEAD_CONFLICT_CNT ];                           \
+  ulong yucacl_overtake    [ FD_METRICS_ENUM_YUCACL_OVERTAKE_CNT      ];                            \
+  int   yucacl_overtake_due;        /* pack changed since the last search for a batch to run ahead of the head (pack_tile_yucacl_overtake) */ \
+  ulong yucacl_overtake_idle;       /* execle_idle_bitset at that search */                         \
+  int   yucacl_overtake_tried;      /* this credit's last schedule was of such a batch, not of the head */ \
   ulong yucacl_head_idx;            /* the pending head timed, ULONG_MAX if none */                 \
   long  yucacl_head_ns;             /* when it was first seen at the head */                       \
   int   yucacl_head_state;          /* what it waits on, a FD_METRICS_ENUM_YUCACL_BATCH_WAIT_V_*_IDX */ \

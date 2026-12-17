@@ -45,8 +45,10 @@ fd_bundle_tile_yucacl_tee( fd_bundle_tile_t *  ctx,
   }
 
   fd_yucacl_bundle_t * b = fd_chunk_to_laddr( ctx->yucacl_out.mem, ctx->yucacl_out.chunk );
-  b->bundle_id  = head->bundle_seq;
-  b->commission = head->commission;
+  b->bundle_id      = head->bundle_seq;
+  b->commission     = head->commission;
+  b->be_rx_delay_us = head->be_rx_delay_us;
+  b->rx_ns          = head->first_seen_nanos;
   fd_memcpy( b->commission_pubkey, head->commission_pubkey, 32UL );
   ulong pending_cnt = pending_txn_cnt( ctx->pending_txns );
   ulong txn_cnt     = 0UL;

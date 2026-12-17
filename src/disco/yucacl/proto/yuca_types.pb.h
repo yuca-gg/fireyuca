@@ -10,6 +10,16 @@
 #endif
 
 /* Enum definitions */
+/* Where the leader's validator received a transaction */
+typedef enum _yuca_types_TxnSource {
+    yuca_types_TxnSource_SOURCE_OTHER = 0,
+    yuca_types_TxnSource_SOURCE_QUIC = 1,
+    yuca_types_TxnSource_SOURCE_UDP = 2,
+    yuca_types_TxnSource_SOURCE_GOSSIP = 3,
+    yuca_types_TxnSource_SOURCE_BLOCK_ENGINE = 4, /* a Block Engine packet, not a bundle member */
+    yuca_types_TxnSource_SOURCE_SEND = 5 /* the validator's own send path */
+} yuca_types_TxnSource;
+
 typedef enum _yuca_types_DeserializationErrorReason {
     yuca_types_DeserializationErrorReason_EMPTY = 0,
     yuca_types_DeserializationErrorReason_INCONSISTENT_BUNDLE = 1,
@@ -85,6 +95,11 @@ typedef struct _yuca_types_AuthProof {
  after those of the slots before it. Unset, the client may run a batch in
  any of its slots up to max_schedule_slot. */
     bool holds_later_slot_batches;
+    /* Bitmask of what this client can send beyond the base protocol:
+   0x1 ForwardedTransactions on the session's ForwardBundles streams
+   0x2 ClientSlotReport on the scheduler stream
+ The other bits are reserved, sent 0. The builder answers in each BuilderHeartBeat. */
+    uint64_t capabilities;
 } yuca_types_AuthProof;
 
 /* A time-stamped heartbeat message sent by the builder to the validator */
@@ -92,6 +107,10 @@ typedef struct _yuca_types_BuilderHeartBeat {
     uint64_t time_sent_microseconds; /* unix-timestamp */
     /* the builder is a standby: it keeps the session but does not build */
     bool standby;
+    /* Bitmask, the bits of AuthProof.capabilities this builder takes on this session. The
+ client sends a message a bit gates only while the session's last heartbeat has the bit.
+ Unset by a builder that takes none: the client then sends neither. */
+    uint64_t capabilities;
 } yuca_types_BuilderHeartBeat;
 
 /* A time-stamped heartbeat message sent by the validator to the builder */
@@ -146,6 +165,58 @@ typedef struct _yuca_types_LeaderState {
     uint64_t slot_remaining_ns;
 } yuca_types_LeaderState;
 
+typedef PB_BYTES_ARRAY_T(1232) yuca_types_ForwardedTransaction_data_t;
+typedef struct _yuca_types_ForwardedTransaction {
+    yuca_types_ForwardedTransaction_data_t data; /* the serialized transaction, 1 to 1232 bytes */
+    yuca_types_TxnSource source;
+    /* Microseconds from the leader's validator receiving it to this message's write, saturating */
+    uint32_t age_us;
+} yuca_types_ForwardedTransaction;
+
+/* Single, non-atomic transactions the leader's validator received on its own and will not
+ pack while the builder builds its block. Never a bundle member, a transaction of a
+ builder's batch or a simple vote. 1 to 32 a message. The builder may drop any of them
+ and answers none. */
+typedef struct _yuca_types_ForwardedTransactions {
+    pb_size_t txns_count;
+    yuca_types_ForwardedTransaction txns[32];
+} yuca_types_ForwardedTransactions;
+
+/* What the leader's validator counted over one leader slot, sent about 1 s after its end.
+ Every counter is a delta, not cumulative; 0 also means not measured. An array shorter
+ than its size reads 0 for the missing tail. */
+typedef struct _yuca_types_ClientSlotReport {
+    uint64_t slot; /* the leader slot reported */
+    /* [6] by TxnSource value: transactions the leader dropped because the builder builds the block */
+    pb_size_t local_dropped_count;
+    uint32_t local_dropped[6];
+    uint32_t be_bundles_rx; /* Block Engine bundles received */
+    uint32_t be_packets_rx; /* Block Engine transactions received outside any bundle */
+    uint32_t bundles_forwarded; /* bundles written to the builder */
+    pb_size_t bundles_dropped_count;
+    uint32_t bundles_dropped[3]; /* [3] 0 no_session, 1 queue_full, 2 malformed */
+    uint32_t txns_forwarded; /* ForwardedTransaction written to the builder */
+    uint32_t txns_fwd_dropped; /* not written: no room, no session, no capability */
+    /* [6] 0 received, 1 accepted, 2 scheduled, 3 landed, 4 unlanded, 5 kept_past_slot_end */
+    pb_size_t batches_count;
+    uint32_t batches[6];
+    /* [6] 0 pipeline, 1 queued, 2 conflict, 3 execle_busy, 4 does_not_fit, 5 not_ready:
+ the batches' wait before their first outcome, summed */
+    pb_size_t wait_us_count;
+    uint64_t wait_us[6];
+    pb_size_t head_conflict_count;
+    uint32_t head_conflict[3]; /* [3] 0 next_runnable, 1 next_blocked, 2 no_next */
+    /* The slot's last batch arrival, microseconds before the slot's end (negative: after it) */
+    int32_t last_ingress_lead_us;
+    uint32_t first_schedule_delay_us; /* the slot's opening to its first batch scheduled */
+    uint64_t execle_busy_us; /* busy time, summed over the execution tiles */
+    /* Dropped transactions whose first signature's first byte is below 4 (1 in 64), all of
+ them, listed below or not */
+    uint32_t dropped_sampled;
+    pb_size_t dropped_sigs_count;
+    pb_byte_t dropped_sigs[32][64]; /* the first 32 of them, 64 bytes each */
+} yuca_types_ClientSlotReport;
+
 /* An 'atomic transaction batch' is a bundle of transactions that must be processed together */
 typedef struct _yuca_types_AtomicTxnBatch {
     uint32_t seq_id; /* unique for a single leader rotation */
@@ -193,6 +264,13 @@ typedef struct _yuca_types_ForwardedBundle {
     uint64_t bundle_id;
     uint32_t commission;
     char commission_pubkey[64];
+    /* Microseconds from the Block Engine's send timestamp of the message that carried the
+ bundle to the leader's validator receiving it, as the leader measures it: it includes
+ the clock offset between the two. Saturating. 0 when not measured. */
+    uint32_t be_rx_delay_us;
+    /* Microseconds from the leader's validator receiving the bundle to writing this message.
+ Saturating. 0 when not measured. */
+    uint32_t hold_us;
 } yuca_types_ForwardedBundle;
 
 typedef struct _yuca_types_Committed {
@@ -245,6 +323,14 @@ typedef struct _yuca_types_AtomicTxnBatchResult {
  leader_residence_us the batch waited before it could run. 0 from a leader that
  does not measure it. */
     uint32_t leader_queue_us;
+    /* The part of leader_queue_us the batch was at the head of the leader's pending queue and
+ could not be scheduled for a reason not its own: the slot not open, an earlier answer
+ not published yet, the tip crank pending, or no execution tile idle. 0 when not measured. */
+    uint32_t leader_not_ready_us;
+    /* The part of leader_queue_us the batch was at the head and blocked by itself: a conflict
+ with work in flight, or not fitting the block while cost in flight could make room.
+ 0 when not measured. */
+    uint32_t leader_head_us;
 } yuca_types_AtomicTxnBatchResult;
 
 typedef struct _yuca_types_TransactionCommittedResult {
@@ -271,6 +357,10 @@ extern "C" {
 #endif
 
 /* Helper constants for enums */
+#define _yuca_types_TxnSource_MIN yuca_types_TxnSource_SOURCE_OTHER
+#define _yuca_types_TxnSource_MAX yuca_types_TxnSource_SOURCE_SEND
+#define _yuca_types_TxnSource_ARRAYSIZE ((yuca_types_TxnSource)(yuca_types_TxnSource_SOURCE_SEND+1))
+
 #define _yuca_types_DeserializationErrorReason_MIN yuca_types_DeserializationErrorReason_EMPTY
 #define _yuca_types_DeserializationErrorReason_MAX yuca_types_DeserializationErrorReason_FILTER_FAILURE
 #define _yuca_types_DeserializationErrorReason_ARRAYSIZE ((yuca_types_DeserializationErrorReason)(yuca_types_DeserializationErrorReason_FILTER_FAILURE+1))
@@ -288,6 +378,10 @@ extern "C" {
 
 
 
+
+
+
+#define yuca_types_ForwardedTransaction_source_ENUMTYPE yuca_types_TxnSource
 
 
 
@@ -311,17 +405,20 @@ extern "C" {
 
 
 /* Initializer values for message structs */
-#define yuca_types_AuthProof_init_default        {"", "", "", 0}
-#define yuca_types_BuilderHeartBeat_init_default {0, 0}
+#define yuca_types_AuthProof_init_default        {"", "", "", 0, 0}
+#define yuca_types_BuilderHeartBeat_init_default {0, 0, 0}
 #define yuca_types_ValidatorHeartBeat_init_default {0}
 #define yuca_types_Ping_init_default             {0}
 #define yuca_types_Pong_init_default             {0}
 #define yuca_types_Socket_init_default           {"", 0}
 #define yuca_types_LeaderState_init_default      {0, 0, 0, false, 0, false, {0}, false, 0, false, 0}
-#define yuca_types_ForwardedBundle_init_default  {0, {yuca_types_Packet_init_default, yuca_types_Packet_init_default, yuca_types_Packet_init_default, yuca_types_Packet_init_default, yuca_types_Packet_init_default}, 0, 0, ""}
+#define yuca_types_ForwardedBundle_init_default  {0, {yuca_types_Packet_init_default, yuca_types_Packet_init_default, yuca_types_Packet_init_default, yuca_types_Packet_init_default, yuca_types_Packet_init_default}, 0, 0, "", 0, 0}
+#define yuca_types_ForwardedTransaction_init_default {{0, {0}}, _yuca_types_TxnSource_MIN, 0}
+#define yuca_types_ForwardedTransactions_init_default {0, {yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default, yuca_types_ForwardedTransaction_init_default}}
+#define yuca_types_ClientSlotReport_init_default {0, 0, {0, 0, 0, 0, 0, 0}, 0, 0, 0, 0, {0, 0, 0}, 0, 0, 0, {0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0}, 0, {0, 0, 0}, 0, 0, 0, 0, 0, {{0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}}}
 #define yuca_types_AtomicTxnBatch_init_default   {0, 0, {{NULL}, NULL}}
 #define yuca_types_MultipleAtomicTxnBatch_init_default {{{NULL}, NULL}}
-#define yuca_types_AtomicTxnBatchResult_init_default {0, 0, {yuca_types_Committed_init_default}, 0, 0}
+#define yuca_types_AtomicTxnBatchResult_init_default {0, 0, {yuca_types_Committed_init_default}, 0, 0, 0, 0}
 #define yuca_types_MultipleAtomicTxnBatchResult_init_default {{{NULL}, NULL}}
 #define yuca_types_Packet_init_default           {{0, {0}}, false, yuca_types_Meta_init_default}
 #define yuca_types_Meta_init_default             {0, false, yuca_types_PacketFlags_init_default}
@@ -334,17 +431,20 @@ extern "C" {
 #define yuca_types_TransactionError_init_default {0, _yuca_types_TransactionErrorReason_MIN}
 #define yuca_types_TransactionCommittedResult_init_default {0, 0, 0, 0}
 #define yuca_types_YucaConfig_init_default       {false, yuca_types_Socket_init_default, false, yuca_types_Socket_init_default, 0, {yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default, yuca_types_Socket_init_default}}
-#define yuca_types_AuthProof_init_zero           {"", "", "", 0}
-#define yuca_types_BuilderHeartBeat_init_zero    {0, 0}
+#define yuca_types_AuthProof_init_zero           {"", "", "", 0, 0}
+#define yuca_types_BuilderHeartBeat_init_zero    {0, 0, 0}
 #define yuca_types_ValidatorHeartBeat_init_zero  {0}
 #define yuca_types_Ping_init_zero                {0}
 #define yuca_types_Pong_init_zero                {0}
 #define yuca_types_Socket_init_zero              {"", 0}
 #define yuca_types_LeaderState_init_zero         {0, 0, 0, false, 0, false, {0}, false, 0, false, 0}
-#define yuca_types_ForwardedBundle_init_zero     {0, {yuca_types_Packet_init_zero, yuca_types_Packet_init_zero, yuca_types_Packet_init_zero, yuca_types_Packet_init_zero, yuca_types_Packet_init_zero}, 0, 0, ""}
+#define yuca_types_ForwardedBundle_init_zero     {0, {yuca_types_Packet_init_zero, yuca_types_Packet_init_zero, yuca_types_Packet_init_zero, yuca_types_Packet_init_zero, yuca_types_Packet_init_zero}, 0, 0, "", 0, 0}
+#define yuca_types_ForwardedTransaction_init_zero {{0, {0}}, _yuca_types_TxnSource_MIN, 0}
+#define yuca_types_ForwardedTransactions_init_zero {0, {yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero, yuca_types_ForwardedTransaction_init_zero}}
+#define yuca_types_ClientSlotReport_init_zero    {0, 0, {0, 0, 0, 0, 0, 0}, 0, 0, 0, 0, {0, 0, 0}, 0, 0, 0, {0, 0, 0, 0, 0, 0}, 0, {0, 0, 0, 0, 0, 0}, 0, {0, 0, 0}, 0, 0, 0, 0, 0, {{0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}, {0}}}
 #define yuca_types_AtomicTxnBatch_init_zero      {0, 0, {{NULL}, NULL}}
 #define yuca_types_MultipleAtomicTxnBatch_init_zero {{{NULL}, NULL}}
-#define yuca_types_AtomicTxnBatchResult_init_zero {0, 0, {yuca_types_Committed_init_zero}, 0, 0}
+#define yuca_types_AtomicTxnBatchResult_init_zero {0, 0, {yuca_types_Committed_init_zero}, 0, 0, 0, 0}
 #define yuca_types_MultipleAtomicTxnBatchResult_init_zero {{{NULL}, NULL}}
 #define yuca_types_Packet_init_zero              {{0, {0}}, false, yuca_types_Meta_init_zero}
 #define yuca_types_Meta_init_zero                {0, false, yuca_types_PacketFlags_init_zero}
@@ -363,8 +463,10 @@ extern "C" {
 #define yuca_types_AuthProof_validator_pubkey_tag 2
 #define yuca_types_AuthProof_signature_tag       3
 #define yuca_types_AuthProof_holds_later_slot_batches_tag 4
+#define yuca_types_AuthProof_capabilities_tag    5
 #define yuca_types_BuilderHeartBeat_time_sent_microseconds_tag 1
 #define yuca_types_BuilderHeartBeat_standby_tag  2
+#define yuca_types_BuilderHeartBeat_capabilities_tag 3
 #define yuca_types_ValidatorHeartBeat_time_sent_microseconds_tag 1
 #define yuca_types_Ping_id_tag                   1
 #define yuca_types_Pong_id_tag                   1
@@ -377,6 +479,26 @@ extern "C" {
 #define yuca_types_LeaderState_parent_block_id_tag 5
 #define yuca_types_LeaderState_atomic_batches_enabled_tag 6
 #define yuca_types_LeaderState_slot_remaining_ns_tag 8
+#define yuca_types_ForwardedTransaction_data_tag 1
+#define yuca_types_ForwardedTransaction_source_tag 2
+#define yuca_types_ForwardedTransaction_age_us_tag 3
+#define yuca_types_ForwardedTransactions_txns_tag 1
+#define yuca_types_ClientSlotReport_slot_tag     1
+#define yuca_types_ClientSlotReport_local_dropped_tag 2
+#define yuca_types_ClientSlotReport_be_bundles_rx_tag 3
+#define yuca_types_ClientSlotReport_be_packets_rx_tag 4
+#define yuca_types_ClientSlotReport_bundles_forwarded_tag 5
+#define yuca_types_ClientSlotReport_bundles_dropped_tag 6
+#define yuca_types_ClientSlotReport_txns_forwarded_tag 7
+#define yuca_types_ClientSlotReport_txns_fwd_dropped_tag 8
+#define yuca_types_ClientSlotReport_batches_tag  9
+#define yuca_types_ClientSlotReport_wait_us_tag  10
+#define yuca_types_ClientSlotReport_head_conflict_tag 11
+#define yuca_types_ClientSlotReport_last_ingress_lead_us_tag 12
+#define yuca_types_ClientSlotReport_first_schedule_delay_us_tag 13
+#define yuca_types_ClientSlotReport_execle_busy_us_tag 14
+#define yuca_types_ClientSlotReport_dropped_sampled_tag 15
+#define yuca_types_ClientSlotReport_dropped_sigs_tag 16
 #define yuca_types_AtomicTxnBatch_seq_id_tag     1
 #define yuca_types_AtomicTxnBatch_max_schedule_slot_tag 2
 #define yuca_types_AtomicTxnBatch_packets_tag    3
@@ -392,6 +514,8 @@ extern "C" {
 #define yuca_types_ForwardedBundle_bundle_id_tag 2
 #define yuca_types_ForwardedBundle_commission_tag 3
 #define yuca_types_ForwardedBundle_commission_pubkey_tag 4
+#define yuca_types_ForwardedBundle_be_rx_delay_us_tag 5
+#define yuca_types_ForwardedBundle_hold_us_tag   6
 #define yuca_types_Committed_transaction_results_tag 1
 #define yuca_types_DeserializationError_index_tag 1
 #define yuca_types_DeserializationError_reason_tag 2
@@ -407,6 +531,8 @@ extern "C" {
 #define yuca_types_AtomicTxnBatchResult_not_committed_tag 3
 #define yuca_types_AtomicTxnBatchResult_leader_residence_us_tag 4
 #define yuca_types_AtomicTxnBatchResult_leader_queue_us_tag 5
+#define yuca_types_AtomicTxnBatchResult_leader_not_ready_us_tag 6
+#define yuca_types_AtomicTxnBatchResult_leader_head_us_tag 7
 #define yuca_types_TransactionCommittedResult_cus_consumed_tag 1
 #define yuca_types_TransactionCommittedResult_feepayer_balance_lamports_tag 2
 #define yuca_types_TransactionCommittedResult_loaded_accounts_data_size_tag 3
@@ -420,13 +546,15 @@ extern "C" {
 X(a, STATIC,   SINGULAR, STRING,   challenge_to_sign,   1) \
 X(a, STATIC,   SINGULAR, STRING,   validator_pubkey,   2) \
 X(a, STATIC,   SINGULAR, STRING,   signature,         3) \
-X(a, STATIC,   SINGULAR, BOOL,     holds_later_slot_batches,   4)
+X(a, STATIC,   SINGULAR, BOOL,     holds_later_slot_batches,   4) \
+X(a, STATIC,   SINGULAR, UINT64,   capabilities,      5)
 #define yuca_types_AuthProof_CALLBACK NULL
 #define yuca_types_AuthProof_DEFAULT NULL
 
 #define yuca_types_BuilderHeartBeat_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, UINT64,   time_sent_microseconds,   1) \
-X(a, STATIC,   SINGULAR, BOOL,     standby,           2)
+X(a, STATIC,   SINGULAR, BOOL,     standby,           2) \
+X(a, STATIC,   SINGULAR, UINT64,   capabilities,      3)
 #define yuca_types_BuilderHeartBeat_CALLBACK NULL
 #define yuca_types_BuilderHeartBeat_DEFAULT NULL
 
@@ -466,10 +594,45 @@ X(a, STATIC,   OPTIONAL, UINT64,   slot_remaining_ns,   8)
 X(a, STATIC,   REPEATED, MESSAGE,  packets,           1) \
 X(a, STATIC,   SINGULAR, UINT64,   bundle_id,         2) \
 X(a, STATIC,   SINGULAR, UINT32,   commission,        3) \
-X(a, STATIC,   SINGULAR, STRING,   commission_pubkey,   4)
+X(a, STATIC,   SINGULAR, STRING,   commission_pubkey,   4) \
+X(a, STATIC,   SINGULAR, UINT32,   be_rx_delay_us,    5) \
+X(a, STATIC,   SINGULAR, UINT32,   hold_us,           6)
 #define yuca_types_ForwardedBundle_CALLBACK NULL
 #define yuca_types_ForwardedBundle_DEFAULT NULL
 #define yuca_types_ForwardedBundle_packets_MSGTYPE yuca_types_Packet
+
+#define yuca_types_ForwardedTransaction_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, BYTES,    data,              1) \
+X(a, STATIC,   SINGULAR, UENUM,    source,            2) \
+X(a, STATIC,   SINGULAR, UINT32,   age_us,            3)
+#define yuca_types_ForwardedTransaction_CALLBACK NULL
+#define yuca_types_ForwardedTransaction_DEFAULT NULL
+
+#define yuca_types_ForwardedTransactions_FIELDLIST(X, a) \
+X(a, STATIC,   REPEATED, MESSAGE,  txns,              1)
+#define yuca_types_ForwardedTransactions_CALLBACK NULL
+#define yuca_types_ForwardedTransactions_DEFAULT NULL
+#define yuca_types_ForwardedTransactions_txns_MSGTYPE yuca_types_ForwardedTransaction
+
+#define yuca_types_ClientSlotReport_FIELDLIST(X, a) \
+X(a, STATIC,   SINGULAR, UINT64,   slot,              1) \
+X(a, STATIC,   REPEATED, UINT32,   local_dropped,     2) \
+X(a, STATIC,   SINGULAR, UINT32,   be_bundles_rx,     3) \
+X(a, STATIC,   SINGULAR, UINT32,   be_packets_rx,     4) \
+X(a, STATIC,   SINGULAR, UINT32,   bundles_forwarded,   5) \
+X(a, STATIC,   REPEATED, UINT32,   bundles_dropped,   6) \
+X(a, STATIC,   SINGULAR, UINT32,   txns_forwarded,    7) \
+X(a, STATIC,   SINGULAR, UINT32,   txns_fwd_dropped,   8) \
+X(a, STATIC,   REPEATED, UINT32,   batches,           9) \
+X(a, STATIC,   REPEATED, UINT64,   wait_us,          10) \
+X(a, STATIC,   REPEATED, UINT32,   head_conflict,    11) \
+X(a, STATIC,   SINGULAR, SINT32,   last_ingress_lead_us,  12) \
+X(a, STATIC,   SINGULAR, UINT32,   first_schedule_delay_us,  13) \
+X(a, STATIC,   SINGULAR, UINT64,   execle_busy_us,   14) \
+X(a, STATIC,   SINGULAR, UINT32,   dropped_sampled,  15) \
+X(a, STATIC,   REPEATED, FIXED_LENGTH_BYTES, dropped_sigs,     16)
+#define yuca_types_ClientSlotReport_CALLBACK NULL
+#define yuca_types_ClientSlotReport_DEFAULT NULL
 
 #define yuca_types_AtomicTxnBatch_FIELDLIST(X, a) \
 X(a, STATIC,   SINGULAR, UINT32,   seq_id,            1) \
@@ -490,7 +653,9 @@ X(a, STATIC,   SINGULAR, UINT32,   seq_id,            1) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (result,committed,result.committed),   2) \
 X(a, STATIC,   ONEOF,    MESSAGE,  (result,not_committed,result.not_committed),   3) \
 X(a, STATIC,   SINGULAR, UINT32,   leader_residence_us,   4) \
-X(a, STATIC,   SINGULAR, UINT32,   leader_queue_us,   5)
+X(a, STATIC,   SINGULAR, UINT32,   leader_queue_us,   5) \
+X(a, STATIC,   SINGULAR, UINT32,   leader_not_ready_us,   6) \
+X(a, STATIC,   SINGULAR, UINT32,   leader_head_us,    7)
 #define yuca_types_AtomicTxnBatchResult_CALLBACK NULL
 #define yuca_types_AtomicTxnBatchResult_DEFAULT NULL
 #define yuca_types_AtomicTxnBatchResult_result_committed_MSGTYPE yuca_types_Committed
@@ -587,6 +752,9 @@ extern const pb_msgdesc_t yuca_types_Pong_msg;
 extern const pb_msgdesc_t yuca_types_Socket_msg;
 extern const pb_msgdesc_t yuca_types_LeaderState_msg;
 extern const pb_msgdesc_t yuca_types_ForwardedBundle_msg;
+extern const pb_msgdesc_t yuca_types_ForwardedTransaction_msg;
+extern const pb_msgdesc_t yuca_types_ForwardedTransactions_msg;
+extern const pb_msgdesc_t yuca_types_ClientSlotReport_msg;
 extern const pb_msgdesc_t yuca_types_AtomicTxnBatch_msg;
 extern const pb_msgdesc_t yuca_types_MultipleAtomicTxnBatch_msg;
 extern const pb_msgdesc_t yuca_types_AtomicTxnBatchResult_msg;
@@ -612,6 +780,9 @@ extern const pb_msgdesc_t yuca_types_YucaConfig_msg;
 #define yuca_types_Socket_fields &yuca_types_Socket_msg
 #define yuca_types_LeaderState_fields &yuca_types_LeaderState_msg
 #define yuca_types_ForwardedBundle_fields &yuca_types_ForwardedBundle_msg
+#define yuca_types_ForwardedTransaction_fields &yuca_types_ForwardedTransaction_msg
+#define yuca_types_ForwardedTransactions_fields &yuca_types_ForwardedTransactions_msg
+#define yuca_types_ClientSlotReport_fields &yuca_types_ClientSlotReport_msg
 #define yuca_types_AtomicTxnBatch_fields &yuca_types_AtomicTxnBatch_msg
 #define yuca_types_MultipleAtomicTxnBatch_fields &yuca_types_MultipleAtomicTxnBatch_msg
 #define yuca_types_AtomicTxnBatchResult_fields &yuca_types_AtomicTxnBatchResult_msg
@@ -634,11 +805,14 @@ extern const pb_msgdesc_t yuca_types_YucaConfig_msg;
 /* yuca_types_AtomicTxnBatchResult_size depends on runtime parameters */
 /* yuca_types_MultipleAtomicTxnBatchResult_size depends on runtime parameters */
 /* yuca_types_Committed_size depends on runtime parameters */
-#define YUCA_TYPES_YUCA_TYPES_PB_H_MAX_SIZE      yuca_types_ForwardedBundle_size
-#define yuca_types_AuthProof_size                327
-#define yuca_types_BuilderHeartBeat_size         13
+#define YUCA_TYPES_YUCA_TYPES_PB_H_MAX_SIZE      yuca_types_ForwardedTransactions_size
+#define yuca_types_AuthProof_size                338
+#define yuca_types_BuilderHeartBeat_size         24
+#define yuca_types_ClientSlotReport_size         2388
 #define yuca_types_DeserializationError_size     8
-#define yuca_types_ForwardedBundle_size          20687
+#define yuca_types_ForwardedBundle_size          20699
+#define yuca_types_ForwardedTransaction_size     1243
+#define yuca_types_ForwardedTransactions_size    39872
 #define yuca_types_GenericInvalid_size           258
 #define yuca_types_LeaderState_size              81
 #define yuca_types_Meta_size                     17

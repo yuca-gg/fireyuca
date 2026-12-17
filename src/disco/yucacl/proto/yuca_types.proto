@@ -17,6 +17,11 @@ message AuthProof {
   // after those of the slots before it. Unset, the client may run a batch in
   // any of its slots up to max_schedule_slot.
   bool holds_later_slot_batches = 4;
+  // Bitmask of what this client can send beyond the base protocol:
+  //   0x1 ForwardedTransactions on the session's ForwardBundles streams
+  //   0x2 ClientSlotReport on the scheduler stream
+  // The other bits are reserved, sent 0. The builder answers in each BuilderHeartBeat.
+  uint64 capabilities = 5;
 }
 
 // A time-stamped heartbeat message sent by the builder to the validator
@@ -24,6 +29,10 @@ message BuilderHeartBeat {
   uint64 time_sent_microseconds = 1; // unix-timestamp
   // the builder is a standby: it keeps the session but does not build
   bool standby = 2;
+  // Bitmask, the bits of AuthProof.capabilities this builder takes on this session. The
+  // client sends a message a bit gates only while the session's last heartbeat has the bit.
+  // Unset by a builder that takes none: the client then sends neither.
+  uint64 capabilities = 3;
 }
 
 // A time-stamped heartbeat message sent by the validator to the builder
@@ -81,6 +90,67 @@ message ForwardedBundle {
   uint64 bundle_id = 2;
   uint32 commission = 3;
   string commission_pubkey = 4;
+  // Microseconds from the Block Engine's send timestamp of the message that carried the
+  // bundle to the leader's validator receiving it, as the leader measures it: it includes
+  // the clock offset between the two. Saturating. 0 when not measured.
+  uint32 be_rx_delay_us = 5;
+  // Microseconds from the leader's validator receiving the bundle to writing this message.
+  // Saturating. 0 when not measured.
+  uint32 hold_us = 6;
+}
+
+// Where the leader's validator received a transaction
+enum TxnSource {
+  SOURCE_OTHER = 0;
+  SOURCE_QUIC = 1;
+  SOURCE_UDP = 2;
+  SOURCE_GOSSIP = 3;
+  SOURCE_BLOCK_ENGINE = 4; // a Block Engine packet, not a bundle member
+  SOURCE_SEND = 5; // the validator's own send path
+}
+
+message ForwardedTransaction {
+  bytes data = 1; // the serialized transaction, 1 to 1232 bytes
+  TxnSource source = 2;
+  // Microseconds from the leader's validator receiving it to this message's write, saturating
+  uint32 age_us = 3;
+}
+
+// Single, non-atomic transactions the leader's validator received on its own and will not
+// pack while the builder builds its block. Never a bundle member, a transaction of a
+// builder's batch or a simple vote. 1 to 32 a message. The builder may drop any of them
+// and answers none.
+message ForwardedTransactions {
+  repeated ForwardedTransaction txns = 1;
+}
+
+// What the leader's validator counted over one leader slot, sent about 1 s after its end.
+// Every counter is a delta, not cumulative; 0 also means not measured. An array shorter
+// than its size reads 0 for the missing tail.
+message ClientSlotReport {
+  uint64 slot = 1; // the leader slot reported
+  // [6] by TxnSource value: transactions the leader dropped because the builder builds the block
+  repeated uint32 local_dropped = 2;
+  uint32 be_bundles_rx = 3; // Block Engine bundles received
+  uint32 be_packets_rx = 4; // Block Engine transactions received outside any bundle
+  uint32 bundles_forwarded = 5; // bundles written to the builder
+  repeated uint32 bundles_dropped = 6; // [3] 0 no_session, 1 queue_full, 2 malformed
+  uint32 txns_forwarded = 7; // ForwardedTransaction written to the builder
+  uint32 txns_fwd_dropped = 8; // not written: no room, no session, no capability
+  // [6] 0 received, 1 accepted, 2 scheduled, 3 landed, 4 unlanded, 5 kept_past_slot_end
+  repeated uint32 batches = 9;
+  // [6] 0 pipeline, 1 queued, 2 conflict, 3 execle_busy, 4 does_not_fit, 5 not_ready:
+  // the batches' wait before their first outcome, summed
+  repeated uint64 wait_us = 10;
+  repeated uint32 head_conflict = 11; // [3] 0 next_runnable, 1 next_blocked, 2 no_next
+  // The slot's last batch arrival, microseconds before the slot's end (negative: after it)
+  sint32 last_ingress_lead_us = 12;
+  uint32 first_schedule_delay_us = 13; // the slot's opening to its first batch scheduled
+  uint64 execle_busy_us = 14; // busy time, summed over the execution tiles
+  // Dropped transactions whose first signature's first byte is below 4 (1 in 64), all of
+  // them, listed below or not
+  uint32 dropped_sampled = 15;
+  repeated bytes dropped_sigs = 16; // the first 32 of them, 64 bytes each
 }
 
 // An 'atomic transaction batch' is a bundle of transactions that must be processed together
@@ -113,6 +183,14 @@ message AtomicTxnBatchResult {
   // leader_residence_us the batch waited before it could run. 0 from a leader that
   // does not measure it.
   uint32 leader_queue_us = 5;
+  // The part of leader_queue_us the batch was at the head of the leader's pending queue and
+  // could not be scheduled for a reason not its own: the slot not open, an earlier answer
+  // not published yet, the tip crank pending, or no execution tile idle. 0 when not measured.
+  uint32 leader_not_ready_us = 6;
+  // The part of leader_queue_us the batch was at the head and blocked by itself: a conflict
+  // with work in flight, or not fitting the block while cost in flight could make room.
+  // 0 when not measured.
+  uint32 leader_head_us = 7;
 }
 
 // The result of processing multiple atomic transaction batches

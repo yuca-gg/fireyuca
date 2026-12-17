@@ -31,6 +31,7 @@ struct fd_bundle_pending_txn {
   ulong  bundle_txn_cnt;
   uchar  commission;
   uchar  commission_pubkey[ 32 ];
+  uint   be_rx_delay_us; /* yucacl: the MessageRxDelayNanos sample of the bundle's message, saturated */
 };
 
 typedef struct fd_bundle_pending_txn fd_bundle_pending_txn_t;
