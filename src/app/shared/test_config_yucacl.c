@@ -61,23 +61,23 @@ main( int     argc,
 
   fd_config_load( 0, default_config, strlen( default_config ), NULL, NULL, 0UL, NULL, 0UL, NULL, base, 0 );
 
-  /* Off by default, no builder, one bundle stream */
+  /* Off by default, no builder, four bundle streams */
 
   FD_TEST( !base->tiles.yucacl.enabled );
   FD_TEST( !base->tiles.yucacl.builders_cnt );
-  FD_TEST( base->tiles.yucacl.bundle_streams==1U );
+  FD_TEST( base->tiles.yucacl.bundle_streams==4U );
 
   /* The parser: one or two builders, bundle_streams a uint */
 
   FD_TEST( extract( "[tiles.yucacl]\n"
                     "  enabled = true\n"
                     "  builders = [\"10.0.0.1:1000\", \"http://builder.example.com:1001\"]\n"
-                    "  bundle_streams = 4\n" ) );
+                    "  bundle_streams = 2\n" ) );
   FD_TEST( cfg->tiles.yucacl.enabled );
   FD_TEST( cfg->tiles.yucacl.builders_cnt==2UL );
   FD_TEST( !strcmp( cfg->tiles.yucacl.builders[ 0 ], "10.0.0.1:1000"                   ) );
   FD_TEST( !strcmp( cfg->tiles.yucacl.builders[ 1 ], "http://builder.example.com:1001" ) );
-  FD_TEST( cfg->tiles.yucacl.bundle_streams==4U );
+  FD_TEST( cfg->tiles.yucacl.bundle_streams==2U );
   FD_TEST( valid() );
 
   FD_TEST( extract( "[tiles.yucacl]\n  builders = []\n" ) );

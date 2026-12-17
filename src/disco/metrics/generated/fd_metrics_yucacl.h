@@ -137,6 +137,11 @@ enum {
   FD_METRICS_COUNTER_YUCACL_LOCAL_TXN_QUEUE_FULL_OFF,
   FD_METRICS_COUNTER_YUCACL_LOCAL_TXN_OVERSIZE_OFF,
   FD_METRICS_COUNTER_YUCACL_LOCAL_TXN_VOTE_OFF,
+  FD_METRICS_COUNTER_YUCACL_LOCAL_TXN_WINDOW_ENDED_OFF,
+  FD_METRICS_COUNTER_YUCACL_TXN_SEND_BLOCKED_OFF,
+  FD_METRICS_COUNTER_YUCACL_TXN_SEND_BLOCKED_STREAM_WINDOW_OFF = FD_METRICS_COUNTER_YUCACL_TXN_SEND_BLOCKED_OFF,
+  FD_METRICS_COUNTER_YUCACL_TXN_SEND_BLOCKED_CONN_WINDOW_OFF,
+  FD_METRICS_COUNTER_YUCACL_TXN_SEND_BLOCKED_BUSY_OFF,
   FD_METRICS_COUNTER_YUCACL_SLOT_REPORT_OFF,
   FD_METRICS_COUNTER_YUCACL_SLOT_REPORT_SENT_OFF = FD_METRICS_COUNTER_YUCACL_SLOT_REPORT_OFF,
   FD_METRICS_COUNTER_YUCACL_SLOT_REPORT_NOT_OWNED_OFF,
@@ -485,9 +490,15 @@ enum {
 
 #define FD_METRICS_COUNTER_YUCACL_LOCAL_TXN_NAME "yucacl_local_txn"
 #define FD_METRICS_COUNTER_YUCACL_LOCAL_TXN_TYPE (FD_METRICS_TYPE_COUNTER)
-#define FD_METRICS_COUNTER_YUCACL_LOCAL_TXN_DESC "Transactions of this validator's own (neither a bundle member nor the builder's) that dedup passed while the builder owned the block, by what became of the copy for the builder; pack drops each of them (pack_yucacl_local_dropped)"
+#define FD_METRICS_COUNTER_YUCACL_LOCAL_TXN_DESC "Transactions of this validator's own (neither a bundle member nor the builder's) that dedup passed in a leader window of the active builder, by what became of the copy for the builder; pack drops each of them (pack_yucacl_local_dropped, which also counts those outside the window)"
 #define FD_METRICS_COUNTER_YUCACL_LOCAL_TXN_CVT  (FD_METRICS_CONVERTER_NONE)
-#define FD_METRICS_COUNTER_YUCACL_LOCAL_TXN_CNT  (6UL)
+#define FD_METRICS_COUNTER_YUCACL_LOCAL_TXN_CNT  (7UL)
+
+#define FD_METRICS_COUNTER_YUCACL_TXN_SEND_BLOCKED_NAME "yucacl_txn_send_blocked"
+#define FD_METRICS_COUNTER_YUCACL_TXN_SEND_BLOCKED_TYPE (FD_METRICS_TYPE_COUNTER)
+#define FD_METRICS_COUNTER_YUCACL_TXN_SEND_BLOCKED_DESC "Attempts to write a ForwardedTransactions message to the active builder that a send window or the connection held back, by which; the queue waits for the next step"
+#define FD_METRICS_COUNTER_YUCACL_TXN_SEND_BLOCKED_CVT  (FD_METRICS_CONVERTER_NONE)
+#define FD_METRICS_COUNTER_YUCACL_TXN_SEND_BLOCKED_CNT  (3UL)
 
 #define FD_METRICS_COUNTER_YUCACL_SLOT_REPORT_NAME "yucacl_slot_report"
 #define FD_METRICS_COUNTER_YUCACL_SLOT_REPORT_TYPE (FD_METRICS_TYPE_COUNTER)
@@ -708,7 +719,7 @@ enum {
 #define FD_METRICS_HISTOGRAM_YUCACL_BATCH_KERNEL_RX_DELAY_NANOS_MIN  (1000UL)
 #define FD_METRICS_HISTOGRAM_YUCACL_BATCH_KERNEL_RX_DELAY_NANOS_MAX  (100000000UL)
 
-#define FD_METRICS_YUCACL_TOTAL (171UL)
+#define FD_METRICS_YUCACL_TOTAL (175UL)
 extern const fd_metrics_meta_t FD_METRICS_YUCACL[FD_METRICS_YUCACL_TOTAL];
 
 #endif /* HEADER_fd_src_disco_metrics_generated_fd_metrics_yucacl_h */

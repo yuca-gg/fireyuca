@@ -92,16 +92,22 @@
 
    The leader's own transactions (fd_yucacl_txn.c).  While the builder
    builds the block pack drops every transaction that is neither a
-   bundle member nor the builder's.  The tile reads dedup's output
+   bundle member nor the builder's.  Through the leader window of a
+   builder, the tile reads dedup's output
    (dedup_resolv, unreliable: dedup never waits for it, and what the
    tile misses is counted as the link's overrun) and forwards a copy of
    each one, simple votes aside, to the active builder as
    ForwardedTransactions on its ForwardBundles streams, up to
    FD_YUCACL_TXN_PER_MSG and FD_YUCACL_TXN_MSG_MAX bytes a message,
-   after the bundles.  Needs FD_YUCACL_CAP_FORWARD_TXNS; without it
+   after the bundles.  The window opens with the first leader state of
+   a slot the active builder owns and ends with the last one's slot
+   (fd_yucacl_txn_window); what still waits then is dropped, counted:
+   the builder can no longer put it in a block of this leader.  Outside
+   it nothing is read.  Needs FD_YUCACL_CAP_FORWARD_TXNS; without it
    nothing is read past the frag's descriptor and pack's drop is all
-   that happens.  They wait in a queue of FD_YUCACL_TXN_QUEUE_DEPTH
-   while no stream takes a message; a full queue drops its oldest.
+   that happens.  They wait in a queue of FD_YUCACL_TXN_QUEUE_DEPTH, and
+   FD_YUCACL_TXN_QUEUE_BYTES of payload, while no stream takes a
+   message; a full queue drops its oldest.
 
    The slot report (fd_yucacl_report.c).  As a leader slot ends pack
    publishes what it counted in it (yucacl_slot, fd_yucacl_slot_t).
@@ -195,14 +201,18 @@
 #define FD_YUCACL_CAP_FORWARD_TXNS (1UL) /* ForwardedTransactions */
 #define FD_YUCACL_CAP_SLOT_REPORT  (2UL) /* ClientSlotReport */
 
-#define FD_YUCACL_TXN_SZ_MAX      (1232UL)  /* ForwardedTransaction data, at most */
+#define FD_YUCACL_TXN_SZ_MAX      FD_TPU_MTU /* ForwardedTransaction data, at most: a v1 transaction's 4096 bytes */
 #define FD_YUCACL_TXN_PER_MSG     (32UL)    /* ForwardedTransaction in a message, at most */
 #define FD_YUCACL_TXN_MSG_MAX     (16384UL) /* an encoded ForwardedTransactions message, at most: it leaves a stream's window room for bundles */
-#define FD_YUCACL_TXN_QUEUE_DEPTH (1024UL)  /* transactions waiting for a stream with room */
+#define FD_YUCACL_TXN_QUEUE_DEPTH (16384UL) /* transactions waiting for a stream with room */
+#define FD_YUCACL_TXN_QUEUE_BYTES (FD_YUCACL_TXN_QUEUE_DEPTH*FD_TXN_MTU_V0+FD_YUCACL_TXN_SZ_MAX) /* their payloads: a full queue of up to 1232 bytes each, and the bytes a wrap skips; at least 4928 of 4096 bytes */
 #define FD_YUCACL_TXN_ENC_MAX     (FD_YUCACL_TXN_SZ_MAX+14UL) /* an encoded element: the element and data 3 each of framing, source 2, age_us 6 */
+#define FD_YUCACL_TXN_WINDOW_GAP_NS (400000000L) /* a leader slot not the last of its window keeps the window open this long past its end, for the next one's first leader state */
 FD_STATIC_ASSERT( FD_YUCACL_TXN_SZ_MAX ==sizeof(((yuca_types_ForwardedTransaction  *)0)->data.bytes),                                 yucacl_txn_sz  );
 FD_STATIC_ASSERT( FD_YUCACL_TXN_PER_MSG==sizeof(((yuca_types_ForwardedTransactions *)0)->txns)/sizeof(yuca_types_ForwardedTransaction), yucacl_txn_cnt );
-FD_STATIC_ASSERT( FD_YUCACL_TXN_ENC_MAX+4UL<=FD_YUCACL_TXN_MSG_MAX,                                                                   yucacl_txn_msg );
+FD_STATIC_ASSERT( FD_YUCACL_TXN_ENC_MAX+4UL<=FD_YUCACL_TXN_MSG_MAX,                                                                   yucacl_txn_msg ); /* the largest always goes, alone */
+FD_STATIC_ASSERT( !(FD_YUCACL_TXN_QUEUE_DEPTH & (FD_YUCACL_TXN_QUEUE_DEPTH-1UL)),                                                     yucacl_txn_depth );
+FD_STATIC_ASSERT( FD_YUCACL_TXN_SZ_MAX<=FD_YUCACL_TXN_QUEUE_BYTES,                                                                     yucacl_txn_bytes );
 
 #define FD_YUCACL_REPORT_MAX      (8UL)         /* slot reports waiting for their time: two leader windows */
 #define FD_YUCACL_REPORT_DELAY_NS (1000000000L) /* a slot's report goes this long after pack closed it */
@@ -255,7 +265,11 @@ FD_STATIC_ASSERT( FD_YUCACL_SHRED_SOCK_MAX==sizeof(((yuca_types_YucaConfig *)0)-
 #define FD_YUCACL_BUF_MAX (65536UL)
 FD_STATIC_ASSERT( FD_YUCACL_RESULT_MSG_MAX<=FD_YUCACL_BUF_MAX, yucacl_result_msg_fits_buf );
 
-FD_STATIC_ASSERT( yuca_api_ForwardBundlesMessage_size<=FD_YUCACL_BUF_MAX, yucacl_bundle_fits );
+/* A ForwardBundlesMessage: a ForwardedBundle whole, ForwardedTransactions
+   up to FD_YUCACL_TXN_MSG_MAX as fd_yucacl_txn_step encodes them (the
+   nanopb bound of 32 of the largest is not what goes) */
+FD_STATIC_ASSERT( 6UL+yuca_types_ForwardedBundle_size<=FD_YUCACL_BUF_MAX, yucacl_bundle_fits );
+FD_STATIC_ASSERT( FD_YUCACL_TXN_MSG_MAX+5UL<=FD_YUCACL_BUF_MAX,           yucacl_txns_fit   );
 
 /* FD_YUCACL_SESSION_MAX: the primary and the secondary builder */
 
@@ -299,6 +313,7 @@ struct fd_yucacl_metrics {
   ulong bundle_stream_full  [ FD_METRICS_ENUM_YUCACL_BUNDLE_STREAM_CNT ];
   ulong bundle_dropped      [ FD_METRICS_ENUM_YUCACL_BUNDLE_DROP_CNT   ];
   ulong local_txn           [ FD_METRICS_ENUM_YUCACL_LOCAL_TXN_CNT     ];
+  ulong txn_send_blocked    [ FD_METRICS_ENUM_YUCACL_TXN_SEND_BLOCKED_CNT ];
   ulong slot_report         [ FD_METRICS_ENUM_YUCACL_SLOT_REPORT_CNT   ];
   ulong batch_msg_rx;
   ulong batch_rx            [ FD_METRICS_ENUM_YUCACL_BATCH_RX_CNT      ];
@@ -405,13 +420,14 @@ typedef struct fd_yucacl_ingress fd_yucacl_ingress_t;
 #define FD_YUCACL_IN_KIND_SLOT   (4) /* yucacl_slot */
 
 /* fd_yucacl_txn_t is a transaction of the leader's own queued for the
-   active builder (fd_yucacl_txn.c) */
+   active builder (fd_yucacl_txn.c), its payload at off (free running)
+   in the tile's txn_data */
 
 struct fd_yucacl_txn {
+  ulong  off;
   long   rx_ns;   /* when the validator received it, 0 if unknown */
   ushort sz;
   uchar  source;  /* a yuca_types_TxnSource */
-  uchar  payload[ FD_YUCACL_TXN_SZ_MAX ];
 };
 
 typedef struct fd_yucacl_txn fd_yucacl_txn_t;
@@ -567,11 +583,14 @@ struct fd_yucacl_tile {
   uchar                  txn_rx[ FD_TPU_PARSED_MTU ] __attribute__((aligned(alignof(fd_txn_m_t)))); /* during_frag's copy */
   ulong                  txn_rx_sz;
   int                    txn_step_due;    /* some were queued since the last step: one step once dedup_resolv is drained */
+  long                   txn_window_end;  /* the leader window's end, 0 outside one: nothing is read */
   ulong                  txn_head;
   ulong                  txn_cnt;
+  ulong                  txn_wpos;        /* where the next payload goes in txn_data, free running */
   ulong                  txn_next;        /* the stream the next message tries first, round robin */
   fd_yucacl_txn_t        txn_queue[ FD_YUCACL_TXN_QUEUE_DEPTH ];
   uchar                  txn_pb[ FD_YUCACL_TXN_MSG_MAX ];
+  uchar                  txn_data[ FD_YUCACL_TXN_QUEUE_BYTES ]; /* the payloads, each contiguous; never zeroed */
 
   /* The slot reports (fd_yucacl_report.c) */
   fd_yucacl_slot_t       slot_rx;         /* during_frag's copy */
@@ -833,21 +852,46 @@ fd_yucacl_bundle_step( fd_yucacl_session_t * sess,
 
 /* fd_yucacl_txn_wanted returns 1 if a transaction of the leader's own
    that dedup just passed is to be read (before_frag, nothing of the
-   frag read yet): pack drops it and the active builder takes a copy.
-   While pack drops them and no builder can take one, it counts the
-   frag, a vote or not, and returns 0.  fd_yucacl_txn_push takes the
+   frag read yet): it came in a leader window of the active builder,
+   and that builder takes a copy.  In a window no builder can take one
+   of, it counts the frag, a vote or not, and returns 0; outside a
+   window it returns 0.  fd_yucacl_txn_push takes the
    frag (a fd_txn_m_t with its fd_txn_t, sz bytes): a simple vote and
    one over FD_YUCACL_TXN_SZ_MAX bytes are dropped, counted, the rest
    queued, the oldest evicted from a full queue.  fd_yucacl_txn_step
    writes the queue to sess, the active session, in order, while one of
    its ForwardBundles streams takes a message whole; returns 1 if it
-   wrote one.  fd_yucacl_txn_flush drops what waits, counted: the active
-   session changed.  fd_yucacl_txn_step_due returns 1 if the
+   wrote one.  fd_yucacl_txn_flush drops what waits, counted, and ends
+   the window: the active session changed.  fd_yucacl_txn_step_due
+   returns 1 if the
    transactions queued since the last step should go now: dedup_resolv
-   has no frag to read, or a full message waits. */
+   has no frag to read, or a full message waits.
+
+   fd_yucacl_txn_window follows the leader state of slot, ending at
+   slot_end_ns (0 if unknown), owned by the active builder or not: a
+   slot owned opens the window, or keeps it open, to its end, and, but
+   for the last slot of its leader window (slot%4==3, as pack counts
+   its rotation), FD_YUCACL_TXN_WINDOW_GAP_NS more for the next slot's
+   first state; one not owned, or of unknown end, ends it.
+   fd_yucacl_txn_window_step ends the window once now is past its end,
+   and fd_yucacl_txn_deadline returns that end, LONG_MAX outside one.
+   A window that ends drops what still waits, counted (WINDOW_ENDED). */
 
 int
 fd_yucacl_txn_wanted( fd_yucacl_tile_t * ctx );
+
+void
+fd_yucacl_txn_window( fd_yucacl_tile_t * ctx,
+                      ulong              slot,
+                      long               slot_end_ns,
+                      int                owned );
+
+void
+fd_yucacl_txn_window_step( fd_yucacl_tile_t * ctx,
+                           long               now );
+
+FD_FN_PURE long
+fd_yucacl_txn_deadline( fd_yucacl_tile_t const * ctx );
 
 void
 fd_yucacl_txn_push( fd_yucacl_tile_t * ctx,

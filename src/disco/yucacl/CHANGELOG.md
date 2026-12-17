@@ -11,7 +11,7 @@ v26.11.4+fireyuca.2 with the leader telling the builder more about each slot, an
 drops while the builder builds the block, and with pack running a later batch ahead of one that waits on a
 conflict. The protocol grows only by additions a builder asks for: each new message goes only to a builder whose
 heartbeat announces it, so a builder that predates this release needs no change and sees none of it. No config key
-is new. `README.md`, A leader slot, is the operator's side.
+is new; `bundle_streams` defaults to 4. `README.md`, A leader slot, is the operator's side.
 
 ### Scheduling
 
@@ -28,9 +28,12 @@ is new. `README.md`, A leader slot, is the operator's side.
 - `capabilities`, a bit mask, in `AuthProof` (field 5, what the client can send) and `BuilderHeartBeat` (field 3,
   what the builder takes): `0x1` `ForwardedTransactions`, `0x2` `ClientSlotReport`.
 - `ForwardedTransactions` (`ForwardBundlesMessage` member 3): the leader's own transactions, the ones pack drops
-  while the builder owns the block, read from dedup's output and sent to the active builder, up to 32 a message,
-  each with its source and its age. Best effort: dedup never waits, 1024 wait at most, simple votes and
-  transactions over 1232 bytes are not sent. Pack still drops each of them.
+  while the builder owns the block, read from dedup's output through the builder's leader window and sent to the
+  active builder, up to 32 and 16 KiB a message, each of 1 to 4096 bytes, with its source and its age. The window
+  opens with the first `LeaderState` of a slot the builder owns and ends with the last slot of that leader window,
+  or 400 ms past the end of a slot whose next one never opens; outside it nothing is read, and at its end what still
+  waits is dropped. Best effort: dedup never waits, 16384 wait at most (any 16384 of up to 1232 bytes, at least 4928
+  of 4096 bytes) and a newer one evicts the oldest, simple votes are not sent. Pack still drops each of them.
 - `ClientSlotReport` (`SchedulerMessageV0` member 8): about 1 s after each leader slot a builder owned to its end,
   what the leader counted in it, and up to 32 sampled signatures of the transactions pack dropped (first signature
   byte below 4, 1 in 64).
@@ -43,16 +46,23 @@ is new. `README.md`, A leader slot, is the operator's side.
 - `pack_yucacl_local_dropped` is labelled by the transaction's source (`other`, `quic`, `udp`, `gossip`,
   `block_engine`, `own_send`) in place of the single `transaction`: a dashboard that reads the old label needs the
   sum over the new ones.
-- New: `yucacl_local_txn`, the copies for the builder by what became of them, and `yucacl_slot_report`, the slot
-  reports by what became of them.
+- New: `yucacl_local_txn`, the copies for the builder by what became of them, `yucacl_txn_send_blocked`, the
+  messages of them a send window or the connection held back (`stream_window`, `conn_window`, `busy`), and
+  `yucacl_slot_report`, the slot reports by what became of them.
 - New: `pack_yucacl_overtake`, the searches for a batch to run ahead by what came of them. The labels of
   `pack_yucacl_head_conflict` keep their names and now say what the first search of each wait found: `next_runnable`
   counts the waits a batch ran ahead of.
 
 ### Topology
 
-- The yucacl tile reads `dedup_resolv` (unreliable) and a new link from pack, `yucacl_slot`. Run `firedancer
-  configure init all` before the first start on this release, as for any release that changes the links.
+- The yucacl tile reads `dedup_resolv` (unreliable) and a new link from pack, `yucacl_slot`, and its workspace grows
+  by about 20 MiB for the transactions waiting. Run `firedancer configure init all` before the first start on this
+  release, as for any release that changes the links.
+
+### Configuration
+
+- `[tiles.yucacl] bundle_streams` defaults to 4 (was 1), the most the builder takes by default. A config that sets
+  it keeps its value; the range is still 1 to 4.
 
 ## v26.11.4+fireyuca.2 (2026-12-15)
 

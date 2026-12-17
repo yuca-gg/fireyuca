@@ -165,9 +165,9 @@ typedef struct _yuca_types_LeaderState {
     uint64_t slot_remaining_ns;
 } yuca_types_LeaderState;
 
-typedef PB_BYTES_ARRAY_T(1232) yuca_types_ForwardedTransaction_data_t;
+typedef PB_BYTES_ARRAY_T(4096) yuca_types_ForwardedTransaction_data_t;
 typedef struct _yuca_types_ForwardedTransaction {
-    yuca_types_ForwardedTransaction_data_t data; /* the serialized transaction, 1 to 1232 bytes */
+    yuca_types_ForwardedTransaction_data_t data; /* the serialized transaction, 1 to 4096 bytes */
     yuca_types_TxnSource source;
     /* Microseconds from the leader's validator receiving it to this message's write, saturating */
     uint32_t age_us;
@@ -175,7 +175,7 @@ typedef struct _yuca_types_ForwardedTransaction {
 
 /* Single, non-atomic transactions the leader's validator received on its own and will not
  pack while the builder builds its block. Never a bundle member, a transaction of a
- builder's batch or a simple vote. 1 to 32 a message. The builder may drop any of them
+ builder's batch or a simple vote. 1 to 32 a message, at most 16384 bytes encoded. The builder may drop any of them
  and answers none. */
 typedef struct _yuca_types_ForwardedTransactions {
     pb_size_t txns_count;
@@ -196,7 +196,7 @@ typedef struct _yuca_types_ClientSlotReport {
     pb_size_t bundles_dropped_count;
     uint32_t bundles_dropped[3]; /* [3] 0 no_session, 1 queue_full, 2 malformed */
     uint32_t txns_forwarded; /* ForwardedTransaction written to the builder */
-    uint32_t txns_fwd_dropped; /* not written: no room, no session, no capability */
+    uint32_t txns_fwd_dropped; /* not written: no room, no session, no capability, over 4096 bytes, the leader window ended */
     /* [6] 0 received, 1 accepted, 2 scheduled, 3 landed, 4 unlanded, 5 kept_past_slot_end */
     pb_size_t batches_count;
     uint32_t batches[6];
@@ -811,8 +811,8 @@ extern const pb_msgdesc_t yuca_types_YucaConfig_msg;
 #define yuca_types_ClientSlotReport_size         2388
 #define yuca_types_DeserializationError_size     8
 #define yuca_types_ForwardedBundle_size          20699
-#define yuca_types_ForwardedTransaction_size     1243
-#define yuca_types_ForwardedTransactions_size    39872
+#define yuca_types_ForwardedTransaction_size     4107
+#define yuca_types_ForwardedTransactions_size    131520
 #define yuca_types_GenericInvalid_size           258
 #define yuca_types_LeaderState_size              81
 #define yuca_types_Meta_size                     17

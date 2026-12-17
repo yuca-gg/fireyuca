@@ -6,6 +6,13 @@
 #error Regenerate this file with the current version of nanopb generator.
 #endif
 
+
+/* The following messages exceed 64kB in size: yuca_types_ForwardedTransactions */
+
+/* The PB_FIELD_32BIT compilation option must be defined to support messages that exceed 64 kB in size. */
+#ifndef PB_FIELD_32BIT
+#error Enable PB_FIELD_32BIT to support messages exceeding 64kB in size: yuca_types_ForwardedTransactions
+#endif
 PB_BIND(yuca_types_AuthProof, yuca_types_AuthProof, 2)
 
 
@@ -30,7 +37,7 @@ PB_BIND(yuca_types_LeaderState, yuca_types_LeaderState, AUTO)
 PB_BIND(yuca_types_ForwardedBundle, yuca_types_ForwardedBundle, 4)
 
 
-PB_BIND(yuca_types_ForwardedTransaction, yuca_types_ForwardedTransaction, 2)
+PB_BIND(yuca_types_ForwardedTransaction, yuca_types_ForwardedTransaction, 4)
 
 
 PB_BIND(yuca_types_ForwardedTransactions, yuca_types_ForwardedTransactions, 4)

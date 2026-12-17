@@ -1790,7 +1790,7 @@ test_block_builder( void ) {
    as its first FD_TXN_MTU_V0 bytes, enough for the tile, which reads its
    size and its instructions. */
 
-static uchar txnm_buf[ FD_TPU_PARSED_MTU ] __attribute__((aligned(alignof(fd_txn_m_t))));
+static uchar txnm_buf[ FD_TPU_PARSED_MTU+64UL ] __attribute__((aligned(alignof(fd_txn_m_t)))); /* and one over FD_TPU_MTU */
 
 static ulong
 txnm_make( uchar const * payload,
@@ -1832,7 +1832,7 @@ local_txn( ulong id,
            ulong sz,
            ulong source,
            long  rx_ns ) {
-  uchar payload[ FD_TPU_MTU ];
+  uchar payload[ FD_TPU_MTU+1UL ];
   ulong payload_sz = sz ? tx_make_sz( payload, id, fd_ulong_min( sz, FD_TXN_MTU_V0 ) ) : tx_make( payload, id );
   if( sz>FD_TXN_MTU_V0 ) { memset( payload+payload_sz, 0, sz-payload_sz ); payload_sz = sz; }
   ulong frag_sz    = txnm_make( payload, payload_sz, source, rx_ns );
@@ -1867,7 +1867,8 @@ check_txn( yuca_types_ForwardedTransaction const * t,
            yuca_types_TxnSource                    source,
            uint                                    age_us ) {
   uchar payload[ FD_TPU_MTU ];
-  ulong payload_sz = sz ? tx_make_sz( payload, id, sz ) : tx_make( payload, id );
+  ulong payload_sz = sz ? tx_make_sz( payload, id, fd_ulong_min( sz, FD_TXN_MTU_V0 ) ) : tx_make( payload, id );
+  if( sz>FD_TXN_MTU_V0 ) { memset( payload+payload_sz, 0, sz-payload_sz ); payload_sz = sz; }
   FD_TEST( t->data.size==payload_sz && fd_memeq( t->data.bytes, payload, payload_sz ) );
   FD_TEST( t->source==source && t->age_us==age_us );
 }
@@ -1881,7 +1882,7 @@ test_local_txns( void ) {
   b0->caps    = 0UL;
   fd_yucacl_session_t * sess = session_of( b0 );
 
-  /* No session: pack drops nothing, nothing to count */
+  /* No session, no leader window: nothing read, nothing to count */
   FD_TEST( !local_txn( 1UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
   for( ulong i=0UL; i<FD_METRICS_ENUM_YUCACL_LOCAL_TXN_CNT; i++ ) FD_TEST( !ctx->metrics.local_txn[ i ] );
 
@@ -1899,6 +1900,15 @@ test_local_txns( void ) {
     check_proof( b0, &fbm.msg.auth_proof );
   }
   FD_TEST( !sess->caps );
+
+  /* The builder owns the block, but outside its leader window no block
+     of this leader can take a transaction: nothing read, nothing
+     counted.  A leader slot it owns opens the window. */
+  FD_TEST( !local_txn( 1UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
+  for( ulong i=0UL; i<FD_METRICS_ENUM_YUCACL_LOCAL_TXN_CNT; i++ ) FD_TEST( !ctx->metrics.local_txn[ i ] );
+  fd_yucacl_leader_state_t ls = { .slot = 400UL, .slot_end_ns = test_now+(long)1e12 };
+  pack_state( &ls );
+  FD_TEST( fd_yucacl_txn_deadline( ctx )==ls.slot_end_ns+FD_YUCACL_TXN_WINDOW_GAP_NS );
   FD_TEST( !local_txn( 1UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
   FD_TEST( !local_txn( 2UL, 0UL, FD_TXN_M_TPU_SOURCE_UDP,  test_now ) );
   FD_TEST( LOCAL( NO_CAPABILITY )==2UL && !ctx->txn_cnt && !ctx->txn_step_due );
@@ -1912,7 +1922,7 @@ test_local_txns( void ) {
   FD_TEST( !local_txn( 3UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) && LOCAL( NO_CAPABILITY )==3UL );
 
   /* Its heartbeat announces it: each transaction goes once, in order,
-     with its source and its age; a simple vote and one over 1232 bytes
+     with its source and its age; a simple vote and one over 4096 bytes
      never */
   b0->caps = FD_YUCACL_CAP_FORWARD_TXNS;
   srv_send( b0, 0, 0U );
@@ -1922,21 +1932,23 @@ test_local_txns( void ) {
   FD_TEST( fd_yucacl_txn_step_due( ctx ) ); /* no link to drain (a test): at once */
   FD_TEST( local_txn( 11UL, 0UL,    FD_TXN_M_TPU_SOURCE_BUNDLE, test_now-1L       ) ); /* under a microsecond: 0, not written */
   FD_TEST( local_txn( 12UL, 1232UL, FD_TXN_M_TPU_SOURCE_TXSEND, 0L                ) ); /* its arrival unknown */
-  FD_TEST( local_txn( 13UL, 1233UL, FD_TXN_M_TPU_SOURCE_UDP,    test_now          ) );
+  FD_TEST( local_txn( 13UL, 4097UL, FD_TXN_M_TPU_SOURCE_UDP,    test_now          ) );
   FD_TEST( local_txn( 14UL, 0UL,    200UL,                      test_now+1000L    ) ); /* a source the wire has no name for, a clock behind */
+  FD_TEST( local_txn( 15UL, 4096UL, FD_TXN_M_TPU_SOURCE_UDP,    test_now          ) ); /* a v1 transaction's largest */
   ulong vote_sz = txnm_make( sample_vote, sample_vote_sz, FD_TXN_M_TPU_SOURCE_GOSSIP, test_now );
   FD_TEST( fd_yucacl_txn_wanted( ctx ) );
   fd_yucacl_txn_push( ctx, (fd_txn_m_t const *)txnm_buf, vote_sz );
-  FD_TEST( ctx->txn_cnt==4UL && LOCAL( OVERSIZE )==1UL && LOCAL( VOTE )==1UL && !LOCAL( FORWARDED ) );
+  FD_TEST( ctx->txn_cnt==5UL && LOCAL( OVERSIZE )==1UL && LOCAL( VOTE )==1UL && !LOCAL( FORWARDED ) );
   RUN_UNTIL( srv_pending( b0, METHOD_BUNDLES ) );
-  FD_TEST( next_txns( b0 )==4UL );
+  FD_TEST( next_txns( b0 )==5UL );
   yuca_types_ForwardedTransaction const * ft = fbm.msg.forwarded_transactions.txns;
   check_txn( &ft[ 0 ], 10UL, 0UL,    yuca_types_TxnSource_SOURCE_QUIC,         5000U );
   check_txn( &ft[ 1 ], 11UL, 0UL,    yuca_types_TxnSource_SOURCE_BLOCK_ENGINE, 0U    );
   check_txn( &ft[ 2 ], 12UL, 1232UL, yuca_types_TxnSource_SOURCE_SEND,         0U    );
   check_txn( &ft[ 3 ], 14UL, 0UL,    yuca_types_TxnSource_SOURCE_OTHER,        0U    );
+  check_txn( &ft[ 4 ], 15UL, 4096UL, yuca_types_TxnSource_SOURCE_UDP,          0U    );
   RUN_FOR( 64UL );
-  FD_TEST( LOCAL( FORWARDED )==4UL && !ctx->txn_cnt && !srv_pending( b0, METHOD_BUNDLES ) );
+  FD_TEST( LOCAL( FORWARDED )==5UL && !ctx->txn_cnt && !srv_pending( b0, METHOD_BUNDLES ) );
   FD_TEST( LOCAL( NO_CAPABILITY )==3UL && !LOCAL( QUEUE_FULL ) && !LOCAL( NO_SESSION ) );
 
   /* More than a message takes: FD_YUCACL_TXN_PER_MSG of them, then the
@@ -1949,13 +1961,56 @@ test_local_txns( void ) {
   FD_TEST( next_txns( b0 )==8UL );
   for( ulong i=0UL; i<8UL; i++ ) check_txn( &ft[ i ], 132UL+i, 0UL, yuca_types_TxnSource_SOURCE_QUIC, 0U );
   for( ulong id=200UL; id<220UL; id++ ) FD_TEST( local_txn( id, 1232UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
-  RUN_UNTIL( LOCAL( FORWARDED )==64UL );
+  RUN_UNTIL( LOCAL( FORWARDED )==65UL );
   RUN_UNTIL( srv_pending( b0, METHOD_BUNDLES )==2UL );
-  ulong per_msg = ( FD_YUCACL_TXN_MSG_MAX-4UL )/FD_YUCACL_TXN_ENC_MAX;
+  ulong per_msg = ( FD_YUCACL_TXN_MSG_MAX-4UL )/( FD_TXN_MTU_V0+14UL );
   FD_TEST( per_msg==13UL && next_txns( b0 )==per_msg );
   for( ulong i=0UL; i<per_msg; i++ ) check_txn( &ft[ i ], 200UL+i, 1232UL, yuca_types_TxnSource_SOURCE_QUIC, 0U );
   FD_TEST( next_txns( b0 )==20UL-per_msg );
   for( ulong i=0UL; i<20UL-per_msg; i++ ) check_txn( &ft[ i ], 200UL+per_msg+i, 1232UL, yuca_types_TxnSource_SOURCE_QUIC, 0U );
+  for( ulong id=300UL; id<305UL; id++ ) FD_TEST( local_txn( id, 4096UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
+  RUN_UNTIL( LOCAL( FORWARDED )==70UL );
+  RUN_UNTIL( srv_pending( b0, METHOD_BUNDLES )==2UL );
+  per_msg = ( FD_YUCACL_TXN_MSG_MAX-4UL )/FD_YUCACL_TXN_ENC_MAX;
+  FD_TEST( per_msg==3UL && next_txns( b0 )==per_msg );
+  for( ulong i=0UL; i<per_msg; i++ ) check_txn( &ft[ i ], 300UL+i, 4096UL, yuca_types_TxnSource_SOURCE_QUIC, 0U );
+  FD_TEST( next_txns( b0 )==5UL-per_msg );
+  for( ulong i=0UL; i<5UL-per_msg; i++ ) check_txn( &ft[ i ], 300UL+per_msg+i, 4096UL, yuca_types_TxnSource_SOURCE_QUIC, 0U );
+
+  /* A burst of FD_YUCACL_TXN_QUEUE_DEPTH, read before any goes, of the
+     legacy largest: all wait, none is lost, and all go, in order */
+  b0->msg_cnt = b0->msg_read = 0UL;
+  ulong forwarded = LOCAL( FORWARDED );
+  for( ulong id=0UL; id<FD_YUCACL_TXN_QUEUE_DEPTH; id++ ) FD_TEST( local_txn( 100000UL+id, 1232UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
+  FD_TEST( ctx->txn_cnt==FD_YUCACL_TXN_QUEUE_DEPTH && !LOCAL( QUEUE_FULL ) );
+  for( ulong next=0UL; next<FD_YUCACL_TXN_QUEUE_DEPTH; ) {
+    pump();
+    while( next_txns( b0 ) ) {
+      for( ulong i=0UL; i<fbm.msg.forwarded_transactions.txns_count; i++ ) check_txn( &ft[ i ], 100000UL+next++, 1232UL, yuca_types_TxnSource_SOURCE_QUIC, 0U );
+    }
+    b0->msg_cnt = b0->msg_read = 0UL; /* all read */
+  }
+  FD_TEST( LOCAL( FORWARDED )==forwarded+FD_YUCACL_TXN_QUEUE_DEPTH && !ctx->txn_cnt && !LOCAL( QUEUE_FULL ) );
+
+  /* Of the largest, the payloads bound the queue: the oldest go for the
+     newest, the queue holds as many as its bytes do, in order */
+  for( ulong id=0UL; id<8192UL; id++ ) FD_TEST( local_txn( 200000UL+id, 4096UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
+  ulong held_cnt = ctx->txn_cnt;
+  FD_TEST( held_cnt>=4928UL && held_cnt*FD_TPU_MTU<=FD_YUCACL_TXN_QUEUE_BYTES && LOCAL( QUEUE_FULL )==8192UL-held_cnt );
+  for( ulong i=0UL; i<held_cnt; i++ ) {
+    fd_yucacl_txn_t const * t = &ctx->txn_queue[ (ctx->txn_head+i) & (FD_YUCACL_TXN_QUEUE_DEPTH-1UL) ];
+    ulong id; fd_memcpy( &id, ctx->txn_data+t->off%FD_YUCACL_TXN_QUEUE_BYTES+1UL, 8UL ); /* its signature's first bytes */
+    FD_TEST( t->sz==4096UL && t->off%FD_YUCACL_TXN_QUEUE_BYTES+t->sz<=FD_YUCACL_TXN_QUEUE_BYTES && id==200000UL+8192UL-held_cnt+i );
+  }
+  for( ulong i=0UL; ctx->txn_cnt; i++ ) {
+    FD_TEST( i<100000UL );
+    pump();
+    while( next_txns( b0 ) ) {}
+    b0->msg_cnt = b0->msg_read = 0UL;
+  }
+  RUN_FOR( 64UL );
+  while( next_txns( b0 ) ) {}
+  ulong queue_full = LOCAL( QUEUE_FULL );
 
   /* The builder holds its ForwardBundles streams: the windows take what
      they take, the queue the rest, and once it is full each new one
@@ -1963,7 +2018,7 @@ test_local_txns( void ) {
      returns. */
   RUN_FOR( 256UL ); /* the client has read the windows the builder opened */
   b0->hold_bundles = 1;
-  ulong forwarded = LOCAL( FORWARDED );
+  forwarded = LOCAL( FORWARDED );
   for( ulong id=1000UL; id<1000UL+4UL*FD_YUCACL_TXN_QUEUE_DEPTH; id++ ) {
     FD_TEST( local_txn( id, 1232UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
     if( !( id & 31UL ) ) RUN_FOR( 4UL );
@@ -1972,7 +2027,8 @@ test_local_txns( void ) {
   ulong in_flight = LOCAL( FORWARDED )-forwarded;
   FD_TEST( in_flight && in_flight<=2UL*65535UL/1232UL ); /* two stream windows of them, at most */
   FD_TEST( ctx->txn_cnt==FD_YUCACL_TXN_QUEUE_DEPTH );
-  FD_TEST( LOCAL( QUEUE_FULL )==4UL*FD_YUCACL_TXN_QUEUE_DEPTH-in_flight-FD_YUCACL_TXN_QUEUE_DEPTH );
+  FD_TEST( LOCAL( QUEUE_FULL )-queue_full==4UL*FD_YUCACL_TXN_QUEUE_DEPTH-in_flight-FD_YUCACL_TXN_QUEUE_DEPTH );
+  FD_TEST( ctx->metrics.txn_send_blocked[ FD_METRICS_ENUM_YUCACL_TXN_SEND_BLOCKED_V_STREAM_WINDOW_IDX ] ); /* both streams held */
   ulong held = 0UL;
   while( next_txns( b0 ) ) held += fbm.msg.forwarded_transactions.txns_count;
   FD_TEST( held==in_flight );
@@ -2010,6 +2066,8 @@ test_local_txns( void ) {
   prove( b0 );
   go_live( b0 );
   RUN_UNTIL( ctx->active_idx==0UL );
+  ls.slot = 404UL; /* the change of session ended the window: the next leader slot opens one */
+  pack_state( &ls );
   no_cap = LOCAL( NO_CAPABILITY );
   FD_TEST( !local_txn( 40UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) && LOCAL( NO_CAPABILITY )==no_cap+1UL );
   RUN_FOR( 64UL );
@@ -2020,6 +2078,85 @@ test_local_txns( void ) {
   FD_TEST( FD_MCNT_GET( YUCACL, LOCAL_TXN_FORWARDED )==LOCAL( FORWARDED ) && FD_MCNT_GET( YUCACL, LOCAL_TXN_QUEUE_FULL )==LOCAL( QUEUE_FULL ) );
   FD_TEST( FD_MCNT_GET( YUCACL, LOCAL_TXN_NO_CAPABILITY )==LOCAL( NO_CAPABILITY ) && FD_MCNT_GET( YUCACL, LOCAL_TXN_NO_SESSION )==5UL );
   FD_TEST( FD_MCNT_GET( YUCACL, LOCAL_TXN_OVERSIZE )==1UL && FD_MCNT_GET( YUCACL, LOCAL_TXN_VOTE )==1UL );
+  FD_TEST( FD_MCNT_GET( YUCACL, TXN_SEND_BLOCKED_STREAM_WINDOW )==ctx->metrics.txn_send_blocked[ FD_METRICS_ENUM_YUCACL_TXN_SEND_BLOCKED_V_STREAM_WINDOW_IDX ] );
+}
+
+/* The leader window the transactions are read in: from the first
+   leader state of a slot the active builder owns to the end of the last
+   slot of its window (slot%4==3), or FD_YUCACL_TXN_WINDOW_GAP_NS past a
+   slot with no next one; at its end what waits is dropped, counted */
+
+static void
+test_local_txn_window( void ) {
+  srv_t * b0 = &srvs[ 0 ];
+  close_all();
+  client_new( 1UL );
+  b0->standby = 0;
+  b0->caps    = FD_YUCACL_CAP_FORWARD_TXNS;
+  fd_yucacl_session_t * sess = session_of( b0 );
+  connect_session( b0 );
+  prove( b0 );
+  go_live( b0 );
+  RUN_UNTIL( ctx->active_idx==0UL && sess->caps==FD_YUCACL_CAP_FORWARD_TXNS );
+  RUN_UNTIL( sess->bundle_stream[ 0 ] && sess->bundle_stream[ 1 ] );
+  RUN_UNTIL( srv_pending( b0, METHOD_BUNDLES )==2UL );
+  while( srv_next_bundles( b0, &fbm ) ) FD_TEST( fbm.which_msg==yuca_api_ForwardBundlesMessage_auth_proof_tag );
+  for( ulong i=0UL; i<FD_METRICS_ENUM_YUCACL_LOCAL_TXN_CNT; i++ ) FD_TEST( !ctx->metrics.local_txn[ i ] );
+  long const s = 400000000L;
+
+  /* Before the window: nothing read */
+  FD_TEST( !local_txn( 1UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) && fd_yucacl_txn_deadline( ctx )==LONG_MAX );
+
+  /* Its slots: each one's first state moves the end; the gap covers the
+     wait for the next one's, none past the last */
+  fd_yucacl_leader_state_t ls = { .slot = 1000UL, .slot_end_ns = test_now+s };
+  pack_state( &ls );
+  FD_TEST( fd_yucacl_txn_deadline( ctx )==test_now+s+FD_YUCACL_TXN_WINDOW_GAP_NS );
+  FD_TEST( local_txn( 2UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) && ctx->txn_cnt==1UL );
+  ls.slot_end_ns += 1000L; pack_state( &ls ); /* a later state of the slot */
+  FD_TEST( fd_yucacl_txn_deadline( ctx )==ls.slot_end_ns+FD_YUCACL_TXN_WINDOW_GAP_NS );
+  for( ulong slot=1001UL; slot<=1003UL; slot++ ) {
+    advance( s );
+    ls = (fd_yucacl_leader_state_t){ .slot = slot, .slot_end_ns = test_now+s };
+    pack_state( &ls );
+    FD_TEST( local_txn( 2UL+slot-1000UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
+  }
+  FD_TEST( fd_yucacl_txn_deadline( ctx )==ls.slot_end_ns ); /* 1003 ends the window */
+  RUN_UNTIL( LOCAL( FORWARDED )==4UL );
+
+  /* The end: what waits is dropped, counted, and nothing more is read */
+  for( ulong id=10UL; id<14UL; id++ ) FD_TEST( local_txn( id, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
+  advance( s );
+  pump();
+  FD_TEST( !ctx->txn_cnt && LOCAL( WINDOW_ENDED )==4UL && LOCAL( FORWARDED )==4UL && fd_yucacl_txn_deadline( ctx )==LONG_MAX );
+  FD_TEST( !local_txn( 20UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) && LOCAL( WINDOW_ENDED )==4UL );
+  RUN_FOR( 64UL );
+  ulong got = 0UL;
+  while( next_txns( b0 ) ) got += fbm.msg.forwarded_transactions.txns_count;
+  FD_TEST( got==4UL );
+
+  /* A slot with no next one: the window ends the gap past it */
+  ls = (fd_yucacl_leader_state_t){ .slot = 1004UL, .slot_end_ns = test_now+s };
+  pack_state( &ls );
+  advance( s+FD_YUCACL_TXN_WINDOW_GAP_NS-1L );
+  pump();
+  FD_TEST( fd_yucacl_txn_deadline( ctx )==test_now+1L );
+  advance( 1L );
+  pump();
+  FD_TEST( fd_yucacl_txn_deadline( ctx )==LONG_MAX );
+
+  /* A slot the builder does not own (pack opened it with the block its
+     own) ends the window at once */
+  ls = (fd_yucacl_leader_state_t){ .slot = 1008UL, .slot_end_ns = test_now+s };
+  pack_state( &ls );
+  FD_TEST( local_txn( 30UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) && local_txn( 31UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
+  advance( s );
+  ls = (fd_yucacl_leader_state_t){ .slot = 1009UL, .slot_end_ns = test_now+s };
+  fd_yucacl_client_leader_state( ctx, &ls, 0L );
+  FD_TEST( !ctx->txn_cnt && LOCAL( WINDOW_ENDED )==6UL && fd_yucacl_txn_deadline( ctx )==LONG_MAX );
+  FD_TEST( !local_txn( 32UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
+  FD_TEST( !LOCAL( QUEUE_FULL ) && !LOCAL( NO_SESSION ) && !LOCAL( NO_CAPABILITY ) );
+  close_all();
 }
 
 /* The slot report (fd_yucacl_report.c) ************************************/
@@ -2115,6 +2252,7 @@ test_slot_report( void ) {
   ctx->metrics.bundle_sent[ 0 ] += 4UL; ctx->metrics.bundle_sent[ 1 ] += 3UL;
   for( ulong i=0UL; i<3UL; i++ ) ctx->metrics.bundle_dropped[ i ] += 1UL+i;
   LOCAL( FORWARDED ) += 50UL; LOCAL( NO_SESSION ) += 1UL; LOCAL( NO_CAPABILITY ) += 2UL; LOCAL( QUEUE_FULL ) += 4UL; LOCAL( OVERSIZE ) += 8UL;
+  LOCAL( WINDOW_ENDED ) += 16UL;
   LOCAL( VOTE ) += 1000UL;
   fd_yucacl_ingress_batch( ctx, 800UL, test_now+370L*ms, 2UL );
   advance( 401L*ms );
@@ -2133,7 +2271,7 @@ test_slot_report( void ) {
   for( ulong i=0UL; i<6UL; i++ ) FD_TEST( r->local_dropped[ i ]==3UL+i && r->batches[ i ]==30UL+i && r->wait_us[ i ]==300UL+i );
   for( ulong i=0UL; i<3UL; i++ ) FD_TEST( r->head_conflict[ i ]==21UL+i && r->bundles_dropped[ i ]==1UL+i );
   FD_TEST( r->be_bundles_rx==9U && r->be_packets_rx==21U && r->bundles_forwarded==7U );
-  FD_TEST( r->txns_forwarded==50U && r->txns_fwd_dropped==15U );
+  FD_TEST( r->txns_forwarded==50U && r->txns_fwd_dropped==31U );
   FD_TEST( r->last_ingress_lead_us==-2000 && r->first_schedule_delay_us==43U && r->execle_busy_us==350UL );
   FD_TEST( r->dropped_sampled==2U && r->dropped_sigs_count==2 );
   for( ulong i=0UL; i<64UL; i++ ) FD_TEST( r->dropped_sigs[ 0 ][ i ]==3 && r->dropped_sigs[ 1 ][ i ]==4 );
@@ -3400,6 +3538,7 @@ main( int     argc,
   test_block_builder();
   test_transport_metrics();
   test_local_txns();
+  test_local_txn_window();
   test_slot_report();
 
   for( ulong i=0UL; i<FD_YUCACL_SESSION_MAX; i++ ) {

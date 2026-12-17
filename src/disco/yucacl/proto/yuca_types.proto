@@ -110,7 +110,7 @@ enum TxnSource {
 }
 
 message ForwardedTransaction {
-  bytes data = 1; // the serialized transaction, 1 to 1232 bytes
+  bytes data = 1; // the serialized transaction, 1 to 4096 bytes
   TxnSource source = 2;
   // Microseconds from the leader's validator receiving it to this message's write, saturating
   uint32 age_us = 3;
@@ -118,7 +118,7 @@ message ForwardedTransaction {
 
 // Single, non-atomic transactions the leader's validator received on its own and will not
 // pack while the builder builds its block. Never a bundle member, a transaction of a
-// builder's batch or a simple vote. 1 to 32 a message. The builder may drop any of them
+// builder's batch or a simple vote. 1 to 32 a message, at most 16384 bytes encoded. The builder may drop any of them
 // and answers none.
 message ForwardedTransactions {
   repeated ForwardedTransaction txns = 1;
@@ -136,7 +136,7 @@ message ClientSlotReport {
   uint32 bundles_forwarded = 5; // bundles written to the builder
   repeated uint32 bundles_dropped = 6; // [3] 0 no_session, 1 queue_full, 2 malformed
   uint32 txns_forwarded = 7; // ForwardedTransaction written to the builder
-  uint32 txns_fwd_dropped = 8; // not written: no room, no session, no capability
+  uint32 txns_fwd_dropped = 8; // not written: no room, no session, no capability, over 4096 bytes, the leader window ended
   // [6] 0 received, 1 accepted, 2 scheduled, 3 landed, 4 unlanded, 5 kept_past_slot_end
   repeated uint32 batches = 9;
   // [6] 0 pipeline, 1 queued, 2 conflict, 3 execle_busy, 4 does_not_fit, 5 not_ready:
