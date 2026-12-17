@@ -48,9 +48,9 @@ checksum file. Pick the build for the CPU:
 `lscpu` names the CPU. A build run on a CPU older than the one it is for uses instructions the CPU lacks.
 
 ```sh
-gh release download 'v26.11.4+fireyuca.2' -R yuca-gg/fireyuca \
-    -p firedancer-linux-amd64-zen4 -p 'fireyuca_26.11.4+fireyuca.2_checksums.txt'
-sha256sum -c --ignore-missing 'fireyuca_26.11.4+fireyuca.2_checksums.txt'
+gh release download 'v26.11.4+fireyuca.3' -R yuca-gg/fireyuca \
+    -p firedancer-linux-amd64-zen4 -p 'fireyuca_26.11.4+fireyuca.3_checksums.txt'
+sha256sum -c --ignore-missing 'fireyuca_26.11.4+fireyuca.3_checksums.txt'
 install -m 0755 firedancer-linux-amd64-zen4 /usr/local/bin/firedancer
 firedancer version
 ```
@@ -127,8 +127,10 @@ The tile opens what it needs itself; this validator listens on nothing new.
 
 The builder's side lets this validator's IP in on its YucaApi port. The other ports are upstream's (`default.toml`).
 While a builder is active, gossip advertises the builder's TPU and TPU forwards as this validator's, so the cluster
-sends this validator's transactions to the builder, and pack drops what still arrives on this validator's own TPU
-(`pack_yucacl_local_dropped`).
+sends this validator's transactions to the builder, and pack drops what still arrives here that is neither a bundle
+member nor the builder's: on this validator's own TPU, over gossip, from the Block Engine outside a bundle, or sent
+by this validator itself (`pack_yucacl_local_dropped`, by source). A builder that takes them gets a copy of each
+before pack drops it (The leader's own transactions, below).
 
 ### Check that it works
 
@@ -231,16 +233,28 @@ TPU back to this validator at once, with no grace.
 2. The yucacl tile sends it as a `LeaderState` (tick 0, `slot_remaining_ns` at most 2 s) to the session the slot
    belongs to (below).
 3. The builder's batches go yucacl → `yucacl_verify` → verify:0 → dedup → resolv:0 → pack, which in client mode
-   schedules only them, in order, an atomic batch whole in one microblock, after its tip crank (with the bundle
-   tile) → execle → motor.
+   schedules only them, in the builder's order among the batches that share an account (below), an atomic batch
+   whole in one microblock, after its tip crank (with the bundle tile) → execle → motor.
 4. Each batch is answered once: by the yucacl tile (refused on arrival), pack (refused, evicted, slot over, or it does
    not fit the block with nothing in flight to make room: the cost error), execle (failed) or motor (committed, once
    its entry went to shred, on `poh_yucacl`). Motor reports each Yuca transaction on `executed_txn` so pack retires the
    batch. The yucacl tile sends the results to the builder once it read every result ready, up to 64 a message, each
    with two times on the leader's clock: `leader_residence_us`, from the batch's arrival to its result being encoded,
    and `leader_queue_us`, from its arrival to pack's first decision on it (scheduled, or answered without running; 0
-   for the yucacl tile's own refusals). Pack runs no batch before every batch that came before it ran or was answered,
-   its answer published: one that does not fit holds the queue meanwhile.
+   for the yucacl tile's own refusals). Two more say where the batch waited once it was first in pack's queue:
+   `leader_not_ready_us`, on the leader (the answers before it not published yet, its slot not open, the tip crank
+   pending, or no execle idle), and `leader_head_us`, on the block (a conflict with work in flight, or it did not
+   fit yet). Each is 0 for a batch that never waited there, and none of the three passes 65,535. Pack runs no batch
+   before every batch that came before it ran or was answered, its answer published: one that does not fit holds
+   the queue meanwhile. The one exception: while the first batch waits for an account that work in flight uses, a later
+   batch for the same slot runs ahead if it shares no account with any batch before it that either of them writes (two
+   that only read an account do not conflict). The block is then the same as in the builder's order, and so is each
+   result: the batches that share an account keep their order, and the batch that ran ahead leaves room in the block
+   for every batch it passed. Pack looks at the 8 batches behind the first, fewer once those it passes, the first
+   included, use more than 512 accounts, and never past a batch for a later slot. A batch that ran ahead never waited
+   as first in the queue, so its `leader_not_ready_us` and `leader_head_us` are 0; the batch it passed goes on counting
+   its wait in `leader_head_us`. `pack_yucacl_overtake` counts the searches, `pack_yucacl_head_conflict` what the first
+   one of each wait found.
    A batch for a later slot at most a leader window (4 slots) ahead waits for it, past the end of the current one, and
    holds the batches that came after it meanwhile; the client says so in each session's `AuthProof`
    (`holds_later_slot_batches`), so the builder may send a slot's batches before its `LeaderState`.
@@ -249,6 +263,53 @@ TPU back to this validator at once, with no grace.
 
 While a builder is active, gossip advertises its TPU as this validator's, the shred tiles also send this validator's
 shreds to its shred receivers, and the Block Engine's bundles, with the bundle tile, are teed to it.
+
+### Capabilities
+
+Each side says what it takes beyond the base protocol in a bit mask, `capabilities`: the client in the `AuthProof`
+that opens each stream, the builder in every `BuilderHeartBeat`. The client sends a message a bit names only to a
+session whose last heartbeat had that bit, so a builder that predates a message never sees it and needs no change.
+A new connection starts with none until its first heartbeat.
+
+| Bit | Message | What |
+|---|---|---|
+| `0x1` | `ForwardedTransactions`, on the ForwardBundles streams | The leader's own transactions, below |
+| `0x2` | `ClientSlotReport`, on the scheduler stream | The slot report, below |
+
+### The leader's own transactions
+
+While a builder owns the block, pack drops every transaction that is neither a bundle member nor the builder's.
+The yucacl tile reads the same transactions from dedup's output, after signature verification and deduplication,
+and sends the active builder a copy of each: up to 32 a `ForwardedTransactions` message, each with its source
+(`TxnSource`) and its age since this validator received it, on the ForwardBundles streams, after the bundles. What
+pack does is unchanged: the transaction is still dropped there and counted in `pack_yucacl_local_dropped`.
+
+The copy is best effort and never slows the validator: dedup does not wait for the yucacl tile, up to 1024
+transactions wait while no stream takes a message, and a newer one evicts the oldest past that.
+`yucacl_local_txn` counts each transaction once, by what became of its copy. Simple votes and transactions over
+1232 bytes are never sent. With a builder that does not announce the bit nothing is sent and the drop in pack is
+all that happens, as before.
+
+### The slot report
+
+About 1 s after each leader slot a builder owned to its end, the client sends that builder a `ClientSlotReport`
+with what the leader counted in the slot: the transactions pack dropped by source, the Block Engine's bundles and
+packets received, the bundles and transactions forwarded or not, the batches by stage reached, where their time
+went, and the leader's time to the first batch scheduled. It also lists up to 32 signatures of the transactions
+pack dropped in the slot, a 1 in 64 sample: those whose first signature's first byte is below 4, the same ones at
+every validator. `yucacl_slot_report` counts the slots by what became of their report.
+
+The local drops and the tile's own counts are those of the slot, from pack opening it to its end. The batches'
+counts and times are those since the leader slot before, as a slot's batches arrive before it opens. The Block
+Engine's counts and the execle tiles' busy time are read from those tiles' metrics, so they lag by up to one
+metrics write of theirs.
+
+### Bundle age
+
+Each `ForwardedBundle` carries two times of the bundle at this validator: `be_rx_delay_us`, the Block Engine's
+timestamp of the message that carried it to this validator receiving it (the sample of
+`bundle_message_rx_delay_nanos`; it includes the offset between the two clocks), and `hold_us`, from this validator
+receiving it to the message being written for the builder. 0 is not measured.
 
 Upstream's pre-rotation bundles (pack keeps the 16 best tipping bundles that arrive past the end of this validator's
 leader window for its next one, and runs them when no other bundle is ready) stay out of the builder's block: a Yuca
@@ -408,6 +469,8 @@ been checked.
 | `yucacl: disconnected from ...: a result owed to the builder was dropped`; `yucacl_result_dropped` `queue_full` | The builder is not reading its stream, and 2048 results wait | The session reconnects by itself; ask the builder's operator |
 | `yucacl_tpu_grace_expired` grows; `yucacl: no active builder for 5.0 s; advertising this validator's own TPU` | No builder was active for 5 s | The cause is whichever line above explains the missing builder |
 | `yucacl_bundle_dropped` or `yucacl_bundle_stream_full` grow | Block Engine bundles did not reach the builder: no session, 256 waiting already, or the builder not reading its ForwardBundles streams | More `bundle_streams` help only if the builder allows them |
+| `yucacl_local_txn` `no_capability` grows and `forwarded` stays 0 | The active builder does not take this validator's own transactions | Expected with a builder that predates them; pack's drop is all that happens |
+| `yucacl_local_txn` `queue_full` grows | The builder is not reading its ForwardBundles streams fast enough for the copies | The validator is not slowed; ask the builder's operator. The bundles share those streams (`yucacl_bundle_stream_full`) |
 
 ## Metrics
 
@@ -458,6 +521,8 @@ All `telemetry="false"`. `yucacl_*` are the yucacl tile's, `pack_*` pack's, `mot
 | `yucacl_bundle_sent` | counter | stream0, stream1, stream2, stream3 | Jito bundles written to the active builder, by the ForwardBundles stream that carried them |
 | `yucacl_bundle_stream_full` | counter | stream0, stream1, stream2, stream3 | Bundles a ForwardBundles stream of the active builder could not take because its own HTTP/2 send window was too small (the builder is not reading it); counted once per bundle and stream, the bundle tries the next stream |
 | `yucacl_bundle_dropped` | counter | no_session, queue_full, malformed | Jito bundles from the bundle tile not forwarded, by why |
+| `yucacl_local_txn` | counter | forwarded, no_session, no_capability, queue_full, oversize, vote | Transactions of this validator's own (neither a bundle member nor the builder's) that dedup passed while the builder owned the block, by what became of the copy for the builder; pack drops each of them (`pack_yucacl_local_dropped`). `no_capability` is counted before the transaction is read, simple votes included |
+| `yucacl_slot_report` | counter | sent, not_owned, no_session, no_capability, queue_full | Leader slots pack closed, by what became of their ClientSlotReport |
 | `yucacl_bundle_stream_active` | gauge | stream0, stream1, stream2, stream3 | 1 while the active session's ForwardBundles stream is open, else 0 (all 0 with no session active) |
 | `yucacl_batch_rx` | counter | published, not_active, stale, malformed, empty, not_atomic, no_room, retired, not_owned | AtomicTxnBatch from the builders, by what became of it |
 | `yucacl_batch_message_rx` | counter |  | MultipleAtomicTxnBatch messages from the builders, malformed ones included |
@@ -499,7 +564,7 @@ All `telemetry="false"`. `yucacl_*` are the yucacl tile's, `pack_*` pack's, `mot
 | `pack_yucacl_batch_dropped` | counter | outside_slot, insert_refused, duplicate, no_room, preprocess_failed, abandoned, evicted_by_pack, unscheduled, handback, already_processed, retired, does_not_fit | The Yuca builder's batches dropped, by why |
 | `pack_yucacl_pending_batches` | gauge |  | The Yuca builder's batches pending in pack |
 | `pack_yucacl_result_dropped` | counter |  | Batch results pack dropped because its queue to the yucacl tile was full |
-| `pack_yucacl_local_dropped` | counter | transaction | Transactions dropped because the Yuca builder builds the block |
+| `pack_yucacl_local_dropped` | counter | other, quic, udp, gossip, block_engine, own_send | Transactions that are neither a bundle member nor the Yuca builder's, dropped because the builder builds the block, by where they came from |
 | `pack_yucacl_block_engine_bundle` | counter | kept, scheduled_after_handback, deleted_at_takeover, evicted_for_batch | Block Engine bundles around the Yuca builder's ownership of the block, by what became of them |
 | `pack_yucacl_crank_builder` | counter | block_engine, block_engine_stale, unavailable | Tip crank checks run for the Yuca builder's batches, by the block builder named |
 | `pack_yucacl_takeover_deferred` | counter |  | Leader slots a takeover waited for: the yucacl tile gave the block to a builder while pack packed the slot, which stays pack's to its end |
@@ -507,7 +572,8 @@ All `telemetry="false"`. `yucacl_*` are the yucacl tile's, `pack_*` pack's, `mot
 | `pack_yucacl_head_blocked` | counter | nothing_in_flight, grace_expired, fit_in_grace | The Yuca builder's batches that blocked the queue because they did not fit the block, by how that ended |
 | `pack_yucacl_rx_to_first_outcome_nanos` | histogram |  | The arrival of a Yuca batch's message at the yucacl tile to its first outcome in pack (scheduled, or dropped for any reason), in nanoseconds |
 | `pack_yucacl_batch_wait_duration_nanos` | counter | pipeline, queued, conflict, execle_busy, does_not_fit, not_ready | The time of YucaclRxToFirstOutcomeNanos, summed over the batches, by where it went; the parts add up to its sum |
-| `pack_yucacl_head_conflict` | counter | next_runnable, next_blocked, no_next | Times the Yuca batch at the head started waiting on a conflict with work in flight, by whether the batch behind it could have run instead |
+| `pack_yucacl_head_conflict` | counter | next_runnable, next_blocked, no_next | Times the Yuca batch at the head started waiting on a conflict with work in flight, by what the first search for a batch to run ahead of it found: one ran, there were batches for this slot behind it and none could, or there was none |
+| `pack_yucacl_overtake` | counter | ran, none, refused | Searches for a later Yuca batch to run ahead of a head that waits on a conflict with work in flight, by what came of them: a batch ran ahead, none could, or pack refused the one found (never expected) |
 | `pack_yucacl_slot_first_insert` | counter | none, before_end, after_end | Leader slots, counted as pack closes them with the yucacl tile, by when pack first took a whole Yuca batch in the slot |
 | `pack_yucacl_slot_first_schedule` | counter | none, before_end, after_end | Leader slots, counted as pack closes them with the yucacl tile, by when pack first scheduled a Yuca batch in the slot |
 | `pack_yucacl_first_schedule_delay_nanos` | histogram |  | Pack opening a leader slot to scheduling its first Yuca batch, for the slots that schedule one, in nanoseconds |
