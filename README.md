@@ -69,8 +69,11 @@ no tips.
 
 ## Config
 
-The config additions, every key with its default, are in
-[`setup.md`](setup.md#3-add-the-client-to-the-config). The builder:
+The config additions are in
+[`setup.md`](setup.md#3-add-the-client-to-the-config): `enabled` and
+`builders`. The third key, `bundle_streams` (1 to 4, default 4), is the
+ForwardBundles streams the session opens for the Block Engine bundles
+forwarded to the active builder; leave it out. The builder:
 
 ```toml
 builders = [ "104.204.141.147:18200" ]
@@ -172,9 +175,15 @@ builder:
 - Gossip keeps the builder's TPU for 5 s after it goes away, so a
   short disconnect does not move it, then advertises your own again
   (`yucacl: no active builder for 5.0 s; advertising this validator's own TPU`).
-- The builder is active but late: a slot the builder owns holds only
-  what the builder sent in time. Your validator does not fill it from
-  its own transactions.
+- The builder is active but sends nothing: when no batch for a slot it
+  owns has come 40 ms after the slot opened, your validator takes back
+  the rest of that slot and of its 4-slot leader window, and packs them
+  itself, its own transactions included (`yucacl: no builder batch for
+  slot <slot> 40 ms after it opened`). The next window is the builder's
+  again.
+- The builder is active but late: a slot with batches holds only what
+  the builder sent in time. Your own transactions wait in your
+  validator for a slot it packs itself.
 
 ## Hot spare
 

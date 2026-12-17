@@ -35,10 +35,6 @@ already sets one of these keys, change it there instead: boot refuses a
 key set twice (`duplicate key`).
 
 ```toml
-[layout]
-    # Run the tiles involved in block production. Default true. The client needs it.
-    enable_block_production = true
-
 [tiles.yucacl]
     # Run the yucacl tile. Default false.
     enabled = true
@@ -46,10 +42,6 @@ key set twice (`duplicate key`).
     # The builder: host:port, plaintext gRPC, resolved once at boot.
     # Default [].
     builders = [ "104.204.141.147:18200" ]
-
-    # ForwardBundles streams the session opens for the Jito bundles
-    # forwarded to the active builder, 1 to 4. Default 4.
-    bundle_streams = 4
 
 # Optional: the Jito Block Engine. Keep your [tiles.bundle] as you run
 # it today. Without it the builder builds from its own TPU only, with no
@@ -72,6 +64,9 @@ key set twice (`duplicate key`).
 
 If your config still sets `[consensus] alpenglow`, remove it: this
 release runs Alpenglow only and ignores the key with a warning.
+
+The client also needs `[layout] enable_block_production`, which is on
+by default: if your config sets it to `false`, remove that line.
 
 If you set `[layout] affinity` by hand, add one CPU for the `yucacl`
 tile ([Config](README.md#config)).

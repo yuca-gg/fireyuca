@@ -5,6 +5,10 @@ Download the current release, `v26.11.4+fireyuca.3`, from its page:
 Releases are tagged `v<Firedancer>+fireyuca.<N>`: the Firedancer release
 the client is built on, then the client's release on it.
 
+`v26.11.4+fireyuca.3` was rebuilt on 2026-12-17. If you downloaded it
+before then, download it again and check it against the new checksums
+file.
+
 Pick the binary for your CPU:
 
 | Asset | Pick it on | Runs on |
