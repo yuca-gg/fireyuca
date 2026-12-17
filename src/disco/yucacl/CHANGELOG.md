@@ -7,11 +7,12 @@ client's release on it: its section is `## v<Firedancer>+fireyuca.N (date)`.
 
 ## v26.11.4+fireyuca.3 (2026-12-17)
 
-v26.11.4+fireyuca.2 with the leader telling the builder more about each slot, and sending it the transactions pack
-drops while the builder builds the block, and with pack running a later batch ahead of one that waits on a
-conflict. The protocol grows only by additions a builder asks for: each new message goes only to a builder whose
-heartbeat announces it, so a builder that predates this release needs no change and sees none of it. No config key
-is new; `bundle_streams` defaults to 4. `README.md`, A leader slot, is the operator's side.
+v26.11.4+fireyuca.2 with the leader telling the builder more about each slot and sending it this validator's own
+transactions, pack taking back a leader window the builder sends nothing for, the leader's own transactions kept
+in pack instead of dropped, and pack running a later batch ahead of one that waits on a conflict. The protocol
+grows only by additions a builder asks for: each new message goes only to a builder whose heartbeat announces it,
+so a builder that predates this release needs no change and sees none of it. No config key is new;
+`bundle_streams` defaults to 4. `README.md`, A leader slot, is the operator's side.
 
 ### Scheduling
 
@@ -22,6 +23,19 @@ is new; `bundle_streams` defaults to 4. `README.md`, A leader slot, is the opera
   accounts), once per change, not per loop iteration. As before, a batch that does not fit the block, is not ready, or
   is for a later slot holds every batch behind it. The builder needs no change: what it relies on, a batch answered
   before a later one that conflicts with it runs, still holds.
+- A leader window the builder sends nothing for is no longer an empty block. When no batch for a slot the builder
+  owns has come 40 ms after the slot opened, pack takes back the rest of the slot and of its leader
+  window and packs them itself, as with no builder. The builder's batches for those slots, pending or late, are
+  answered `OUTSIDE_LEADER_SLOT` and never run, and the yucacl tile sends no more `LeaderState` for them. The status
+  word stays: the next leader window is the builder's again, from its first slot.
+- The leader's own transactions (neither a bundle member nor the builder's) that arrive while the builder owns the
+  block are kept in pack, unscheduled, instead of dropped: a slot pack packs itself, after a hand-back or a slot
+  taken back, runs them. They cannot hold back a batch: a batch's insert evicts them for room (never the reverse),
+  the bundle limit counts bundles only, and client mode schedules no transaction of them.
+- Stock pack never schedules a Yuca batch: one for a later slot that waits in pack while pack packs a slot itself no
+  longer sits at the head of its bundles.
+- A batch for a leader slot that is not its builder's (the builder became active, or replaced the other, during it)
+  is answered `OUTSIDE_LEADER_SLOT` instead of `CONTAINER_FULL`, as AgaveYuca answers it.
 
 ### Protocol
 
@@ -30,13 +44,15 @@ is new; `bundle_streams` defaults to 4. `README.md`, A leader slot, is the opera
 - `ForwardedTransactions` (`ForwardBundlesMessage` member 3): the leader's own transactions, the ones pack drops
   while the builder owns the block, read from dedup's output through the builder's leader window and sent to the
   active builder, up to 32 and 16 KiB a message, each of 1 to 4096 bytes, with its source and its age. The window
-  opens with the first `LeaderState` of a slot the builder owns and ends with the last slot of that leader window,
-  or 400 ms past the end of a slot whose next one never opens; outside it nothing is read, and at its end what still
-  waits is dropped. Best effort: dedup never waits, 16384 wait at most (any 16384 of up to 1232 bytes, at least 4928
-  of 4096 bytes) and a newer one evicts the oldest, simple votes are not sent. Pack still drops each of them.
+  opens a slot before the leader window (replay names the next leader slot as the next one but one, while the
+  builder holds the block: for 800 ms, as Agave's banking stage holds its flow then), or else with the first
+  `LeaderState` of a slot the builder owns, and ends with the last slot of that leader window, or 400 ms past the
+  end of a slot whose next one never opens; outside it nothing is read, and at its end what still waits is
+  dropped. Best effort: dedup never waits, 16384 wait at most (any 16384 of up to 1232 bytes, at least 4928 of 4096
+  bytes) and a newer one evicts the oldest, simple votes are not sent. Pack keeps each of them, unscheduled.
 - `ClientSlotReport` (`SchedulerMessageV0` member 8): about 1 s after each leader slot a builder owned to its end,
-  what the leader counted in it, and up to 32 sampled signatures of the transactions pack dropped (first signature
-  byte below 4, 1 in 64).
+  what the leader counted in it, and up to 32 sampled signatures of the transactions pack kept out of the block
+  (first signature byte below 4, 1 in 64). `local_dropped` keeps its name and counts those.
 - `AtomicTxnBatchResult` fields 6 `leader_not_ready_us` and 7 `leader_head_us`: where the batch waited at the head
   of pack's queue, on the leader or on the block.
 - `ForwardedBundle` fields 5 `be_rx_delay_us` and 6 `hold_us`: the bundle's age at this validator.
@@ -49,15 +65,18 @@ is new; `bundle_streams` defaults to 4. `README.md`, A leader slot, is the opera
 - New: `yucacl_local_txn`, the copies for the builder by what became of them, `yucacl_txn_send_blocked`, the
   messages of them a send window or the connection held back (`stream_window`, `conn_window`, `busy`), and
   `yucacl_slot_report`, the slot reports by what became of them.
+- New: `pack_yucacl_reclaim` (`no_batch`, `window`), the leader slots pack took back from a builder that sent
+  nothing, and a `reclaimed` label on `yucacl_leader_state`, `yucacl_batch_rx` and `yucacl_healthy_leader_slot`.
+  `pack_yucacl_local_dropped` keeps its name and now counts the transactions kept out of the builder's block.
 - New: `pack_yucacl_overtake`, the searches for a batch to run ahead by what came of them. The labels of
   `pack_yucacl_head_conflict` keep their names and now say what the first search of each wait found: `next_runnable`
   counts the waits a batch ran ahead of.
 
 ### Topology
 
-- The yucacl tile reads `dedup_resolv` (unreliable) and a new link from pack, `yucacl_slot`, and its workspace grows
-  by about 20 MiB for the transactions waiting. Run `firedancer configure init all` before the first start on this
-  release, as for any release that changes the links.
+- The yucacl tile reads `dedup_resolv` and `replay_slot` (both unreliable) and a new link from pack, `yucacl_slot`,
+  and its workspace grows by about 20 MiB for the transactions waiting. Run `firedancer configure init all` before the
+  first start on this release, as for any release that changes the links.
 
 ### Configuration
 

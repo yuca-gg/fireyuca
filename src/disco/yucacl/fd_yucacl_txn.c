@@ -1,6 +1,6 @@
 /* fd_yucacl_txn.c forwards the leader's own transactions, which pack
-   drops while the builder builds the block, to the active builder
-   through its leader window (see fd_yucacl_private.h): reading them
+   keeps out of the block while the builder builds it, to the active
+   builder through its leader window (see fd_yucacl_private.h): reading them
    from dedup's output, queueing them, and writing the queue as
    ForwardedTransactions messages while a ForwardBundles stream takes
    one whole. */
@@ -20,9 +20,9 @@ FD_STATIC_ASSERT( yuca_types_TxnSource_SOURCE_SEND        ==FD_TXN_M_TPU_SOURCE_
 
 int
 fd_yucacl_txn_wanted( fd_yucacl_tile_t * ctx ) {
-  /* Pack drops them while the builder owns the block, between its
-     leader windows too, but outside a window no block of this leader
-     can take one: only those of the window are read */
+  /* Pack keeps them out of the block while the builder owns it,
+     between its leader windows too, but outside a window no block of
+     this leader can take one: only those of the window are read */
   if( FD_LIKELY( !ctx->txn_window_end ) ) return 0;
   fd_yucacl_session_t const * sess = ctx->active_idx!=ULONG_MAX ? &ctx->session[ ctx->active_idx ] : NULL;
   if( FD_UNLIKELY( !sess || !sess->live || !sess->stream ) ) {
@@ -57,6 +57,19 @@ fd_yucacl_txn_window( fd_yucacl_tile_t * ctx,
     return;
   }
   ctx->txn_window_end = fd_long_sat_add( slot_end_ns, fd_long_if( slot%4UL==3UL, 0L, FD_YUCACL_TXN_WINDOW_GAP_NS ) );
+}
+
+void
+fd_yucacl_txn_next_leader( fd_yucacl_tile_t * ctx,
+                           ulong              reset_slot,
+                           ulong              next_leader_slot,
+                           long               now ) {
+  if( FD_LIKELY( next_leader_slot==ULONG_MAX || next_leader_slot<=reset_slot || next_leader_slot-reset_slot>2UL ) ) return;
+  /* The leader states follow a window under way, or one pack took back */
+  if( FD_LIKELY( ctx->leader_state.slot!=ULONG_MAX && ctx->leader_state.slot/4UL>=next_leader_slot/4UL ) ) return;
+  if( FD_UNLIKELY( !ctx->status || ctx->active_idx==ULONG_MAX ||
+                   fd_yucacl_status_query( ctx->status )!=FD_YUCACL_STATUS_OVERRIDE_ACTIVE ) ) return;
+  ctx->txn_window_end = fd_long_max( ctx->txn_window_end, fd_long_sat_add( now, FD_YUCACL_TXN_EARLY_NS ) );
 }
 
 void

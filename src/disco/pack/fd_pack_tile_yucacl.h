@@ -25,6 +25,23 @@
 
 #define PACK_YUCACL_REBATE_GRACE_NS ((long)1e6)
 
+/* A leader slot the builder owns, with no batch for it come by this
+   long after it opened, is taken back with the rest of its leader
+   window (pack_tile_yucacl_after_credit_begin).  Twice
+   the longest first batch delay measured (about 20 ms).  A test sets
+   it past its own clock. */
+
+#ifndef PACK_YUCACL_RECLAIM_NS
+#define PACK_YUCACL_RECLAIM_NS ((long)40e6)
+#endif
+
+/* PACK_YUCACL_SEEN_CNT: the slots the latest batches came for, by slot
+   modulo it, cover those a batch waits in pack for
+   (FD_YUCACL_HOLD_SLOTS_AHEAD past the slot under way) */
+
+#define PACK_YUCACL_SEEN_CNT (8UL)
+FD_STATIC_ASSERT( PACK_YUCACL_SEEN_CNT>FD_YUCACL_HOLD_SLOTS_AHEAD, yucacl_seen );
+
 /* pack_yucacl is unreliable: pack keeps its own credit on it for the
    results, from the yucacl tile's fseq of it, short of this many frags
    for the leader states, which take no credit. */
@@ -123,6 +140,11 @@ typedef struct pack_yucacl_sig_ele pack_yucacl_sig_ele_t;
   ulong    yucacl_deferred_slot;    /* the last slot a takeover waited for, ULONG_MAX if none */   \
   ulong    yucacl_takeover_deferred;                                                               \
   ulong    yucacl_min_slot;         /* batches for a slot before this are over */                  \
+  ulong    yucacl_reclaim_until;    /* the last slot of the leader window pack took back, 0 if none \
+                                       (one ends at a slot%4==3): its slots are packed stock */     \
+  ulong    yucacl_batch_seen[ PACK_YUCACL_SEEN_CNT ]; /* by slot modulo, the slot the latest batch  \
+                                       of this generation for one came for, 0 if none */            \
+  ulong    yucacl_reclaim[ FD_METRICS_ENUM_YUCACL_RECLAIM_CNT ];                                    \
   int      yucacl_ib_associated;    /* crank->last_sig is the Yuca initializer of ... */           \
   ulong    yucacl_ib_slot;          /* ... this slot ... */                                        \
   ushort   yucacl_ib_ownership_gen; /* ... and this generation */                                  \

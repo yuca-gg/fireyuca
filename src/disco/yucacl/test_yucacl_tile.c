@@ -109,35 +109,38 @@ t_step( void ) {
   return ctx->fanout_due;
 }
 
-/* The links of the leader's own transactions and of pack's slot
-   counts: in 3 dedup_resolv, 4 yucacl_slot, one frag of x_mtu
-   bytes per mcache line */
+/* The links of the leader's own transactions, of pack's slot counts
+   and of replay's messages: in 3 dedup_resolv, 4 yucacl_slot, 5
+   replay_slot, one frag of x_mtu bytes per mcache line */
 
 #define X_DEPTH (64UL)
 #define X_MTU   (FD_TPU_PARSED_MTU)
 
-static uchar            x_mcache_mem[ 2 ][ FD_MCACHE_FOOTPRINT( X_DEPTH, 0UL ) ] __attribute__((aligned(FD_MCACHE_ALIGN)));
-static fd_frag_meta_t * x_mcache    [ 2 ];
-static uchar            x_data      [ 2 ][ (X_DEPTH+1UL)*X_MTU ] __attribute__((aligned(FD_CHUNK_ALIGN)));
-static ulong            x_pub_seq   [ 2 ];
-static ulong            x_read_seq  [ 2 ];
+static uchar            x_mcache_mem[ 3 ][ FD_MCACHE_FOOTPRINT( X_DEPTH, 0UL ) ] __attribute__((aligned(FD_MCACHE_ALIGN)));
+static fd_frag_meta_t * x_mcache    [ 3 ];
+static uchar            x_data      [ 3 ][ (X_DEPTH+1UL)*X_MTU ] __attribute__((aligned(FD_CHUNK_ALIGN)));
+static ulong            x_pub_seq   [ 3 ];
+static ulong            x_read_seq  [ 3 ];
 
 static void
 x_links( void ) {
-  for( ulong j=0UL; j<2UL; j++ ) {
+  for( ulong j=0UL; j<3UL; j++ ) {
     ulong i = 3UL+j;
     x_mcache[ j ] = fd_mcache_join( fd_mcache_new( x_mcache_mem[ j ], X_DEPTH, 0UL, 0UL ) );
     FD_TEST( x_mcache[ j ] );
-    ctx->in_kind         [ i ] = j ? FD_YUCACL_IN_KIND_SLOT : FD_YUCACL_IN_KIND_TXN;
+    ctx->in_kind         [ i ] = j==2UL ? FD_YUCACL_IN_KIND_REPLAY : j ? FD_YUCACL_IN_KIND_SLOT : FD_YUCACL_IN_KIND_TXN;
     ctx->result_in_mcache[ i ] = NULL;
     ctx->result_in_mem   [ i ] = (fd_wksp_t *)x_data[ j ];
     ctx->result_in_chunk0[ i ] = 0UL;
     ctx->result_in_wmark [ i ] = ( X_DEPTH*X_MTU )>>FD_CHUNK_LG_SZ;
     x_pub_seq[ j ] = x_read_seq[ j ] = 0UL;
   }
-  ctx->txn_in_mcache = x_mcache[ 0 ];
-  ctx->txn_in_seq    = 0UL;
-  ctx->in_cnt        = 5UL;
+  ctx->txn_in_mcache    = x_mcache[ 0 ];
+  ctx->txn_in_seq       = 0UL;
+  ctx->replay_in_mem    = ctx->result_in_mem   [ 5 ];
+  ctx->replay_in_chunk0 = ctx->result_in_chunk0[ 5 ];
+  ctx->replay_in_wmark  = ctx->result_in_wmark [ 5 ];
+  ctx->in_cnt           = 6UL;
 }
 
 /* x_pub publishes sz bytes at frag on link 3+j with sig.  x_poll is
@@ -679,6 +682,30 @@ main( int     argc,
   x_pub( 1UL, &x_slot, sizeof(fd_yucacl_slot_t), 0UL );
   FD_TEST( x_poll( 1UL ) && ctx->slot_rx.slot==77UL && !ctx->report_cnt );
   FD_TEST( ctx->metrics.slot_report[ FD_METRICS_ENUM_YUCACL_SLOT_REPORT_V_NOT_OWNED_IDX ]==1UL );
+
+  /* replay's messages: only the next leader one is read, and the one
+     naming the next leader slot the next one but one opens the window
+     a slot early while the builder holds the block (not while it gives
+     it back); a transaction then is queued for the builder */
+  ctx->leader_state.slot = 403UL;
+  FD_TEST( fd_yucacl_status_query( ctx->status )==(FD_YUCACL_STATUS_OVERRIDE_ACTIVE|FD_YUCACL_STATUS_RELEASING) );
+  fd_replay_next_leader_t nl = { .slot = 402UL, .next_leader_slot = 404UL };
+  x_pub( 2UL, &nl, sizeof(nl), REPLAY_SIG_SLOT_COMPLETED );
+  FD_TEST( !x_poll( 2UL ) && !ctx->txn_window_end );
+  x_pub( 2UL, &nl, sizeof(nl), REPLAY_SIG_NEXT_LEADER );
+  FD_TEST( x_poll( 2UL ) && ctx->next_leader_reset_slot==402UL && ctx->next_leader_slot==404UL && !ctx->txn_window_end );
+  fd_fseq_update( ctx->status, FD_YUCACL_STATUS_OVERRIDE_ACTIVE );
+  nl.slot = 401UL;
+  x_pub( 2UL, &nl, sizeof(nl), REPLAY_SIG_NEXT_LEADER );
+  FD_TEST( x_poll( 2UL ) && !ctx->txn_window_end ); /* three slots ahead */
+  nl.slot = 402UL;
+  x_pub( 2UL, &nl, sizeof(nl), REPLAY_SIG_NEXT_LEADER );
+  long t_nl = fd_yucacl_now( ctx );
+  FD_TEST( x_poll( 2UL ) );
+  FD_TEST( ctx->txn_window_end>=t_nl+FD_YUCACL_TXN_EARLY_NS && ctx->txn_window_end<=fd_yucacl_now( ctx )+FD_YUCACL_TXN_EARLY_NS );
+  FD_TEST( ctx->next_step_deadline<=ctx->txn_window_end );
+  x_pub( 0UL, x_frag, x_txn( 60UL ), 0UL );
+  FD_TEST( x_poll( 0UL ) && ctx->txn_cnt==1UL );
 
   FD_LOG_NOTICE(( "pass" ));
   fd_halt();

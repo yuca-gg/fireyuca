@@ -512,6 +512,7 @@ ls_cnt( int idx ) {
 #define LS_NO_STREAM  FD_METRICS_ENUM_YUCACL_LEADER_STATE_V_NO_STREAM_IDX
 #define LS_BLOCKED    FD_METRICS_ENUM_YUCACL_LEADER_STATE_V_BLOCKED_IDX
 #define LS_NOT_OWNED  FD_METRICS_ENUM_YUCACL_LEADER_STATE_V_NOT_OWNED_IDX
+#define LS_RECLAIMED  FD_METRICS_ENUM_YUCACL_LEADER_STATE_V_RECLAIMED_IDX
 
 /* pack_state: pack publishes ls, its slot opened in client mode in the
    ownership generation the tile is in */
@@ -2159,6 +2160,155 @@ test_local_txn_window( void ) {
   close_all();
 }
 
+/* The window opened early: replay's next leader message naming the
+   next leader slot the next one but one (the cluster in the slot before
+   it) opens it while the active builder holds the block, for
+   FD_YUCACL_TXN_EARLY_NS, until the leader window's first state; not
+   farther ahead, not without the block, not again in a window under
+   way or one pack took back */
+
+static void
+test_local_txn_early( void ) {
+  srv_t * b0 = &srvs[ 0 ];
+  close_all();
+  client_new( 1UL );
+  b0->standby = 0;
+  b0->caps    = FD_YUCACL_CAP_FORWARD_TXNS;
+  fd_yucacl_session_t * sess = session_of( b0 );
+  connect_session( b0 );
+  prove( b0 );
+  go_live( b0 );
+  RUN_UNTIL( ctx->active_idx==0UL && sess->caps==FD_YUCACL_CAP_FORWARD_TXNS );
+  RUN_UNTIL( sess->bundle_stream[ 0 ] && sess->bundle_stream[ 1 ] );
+  RUN_UNTIL( srv_pending( b0, METHOD_BUNDLES )==2UL );
+  while( srv_next_bundles( b0, &fbm ) ) FD_TEST( fbm.which_msg==yuca_api_ForwardBundlesMessage_auth_proof_tag );
+  long const s = 400000000L;
+  static ulong status;
+  ctx->status = &status;
+
+  /* Without the block: nothing */
+  status = 0UL;
+  fd_yucacl_txn_next_leader( ctx, 998UL, 1000UL, test_now );
+  FD_TEST( !ctx->txn_window_end );
+  status = FD_YUCACL_STATUS_OVERRIDE_ACTIVE;
+
+  /* Farther ahead, or none: nothing */
+  fd_yucacl_txn_next_leader( ctx, 997UL, 1000UL, test_now );
+  fd_yucacl_txn_next_leader( ctx, 998UL, ULONG_MAX, test_now );
+  FD_TEST( !ctx->txn_window_end );
+  FD_TEST( !local_txn( 1UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
+
+  /* A slot before the window: a transaction then is forwarded */
+  fd_yucacl_txn_next_leader( ctx, 998UL, 1000UL, test_now );
+  FD_TEST( fd_yucacl_txn_deadline( ctx )==test_now+FD_YUCACL_TXN_EARLY_NS );
+  FD_TEST( local_txn( 2UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
+  RUN_UNTIL( LOCAL( FORWARDED )==1UL );
+  ulong got = 0UL;
+  RUN_FOR( 64UL );
+  while( next_txns( b0 ) ) got += fbm.msg.forwarded_transactions.txns_count;
+  FD_TEST( got==1UL );
+  advance( s );
+  fd_yucacl_txn_next_leader( ctx, 999UL, 1000UL, test_now ); /* the next message: the end moves */
+  FD_TEST( fd_yucacl_txn_deadline( ctx )==test_now+FD_YUCACL_TXN_EARLY_NS );
+
+  /* The first slot's state takes over; replay's messages in the window
+     change nothing */
+  fd_yucacl_leader_state_t ls = { .slot = 1000UL, .slot_end_ns = test_now+s };
+  pack_state( &ls );
+  FD_TEST( fd_yucacl_txn_deadline( ctx )==test_now+s+FD_YUCACL_TXN_WINDOW_GAP_NS );
+  fd_yucacl_txn_next_leader( ctx, 999UL, 1001UL, test_now );
+  FD_TEST( fd_yucacl_txn_deadline( ctx )==test_now+s+FD_YUCACL_TXN_WINDOW_GAP_NS );
+
+  /* No leader state comes: the window ends on its own */
+  ctx->txn_window_end = 0L;
+  fd_yucacl_txn_next_leader( ctx, 1002UL, 1004UL, test_now );
+  FD_TEST( local_txn( 3UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
+  advance( FD_YUCACL_TXN_EARLY_NS );
+  pump();
+  FD_TEST( !ctx->txn_cnt && fd_yucacl_txn_deadline( ctx )==LONG_MAX );
+
+  /* A first state not owned closes it at once */
+  fd_yucacl_txn_next_leader( ctx, 1006UL, 1008UL, test_now );
+  FD_TEST( local_txn( 4UL, 0UL, FD_TXN_M_TPU_SOURCE_QUIC, test_now ) );
+  ls = (fd_yucacl_leader_state_t){ .slot = 1008UL, .slot_end_ns = test_now+s };
+  fd_yucacl_client_leader_state( ctx, &ls, 0L );
+  FD_TEST( !ctx->txn_cnt && fd_yucacl_txn_deadline( ctx )==LONG_MAX );
+  close_all();
+}
+
+/* Pack takes back a slot the builder owned (no batch for it in time):
+   a later state of the slot not owned.  No more leader states go out
+   for it or the rest of its window, the builder's batches for those
+   slots are answered OUTSIDE_LEADER_SLOT, those for the next window
+   go to verify, and the slot counts as Reclaimed at its end. */
+
+static void
+test_reclaim( void ) {
+  srv_t * b0 = &srvs[ 0 ];
+  close_all();
+  client_new( 1UL );
+  fanout_new();
+  block_new();
+  b0->standby = 0;
+  connect_session( b0 );
+  prove( b0 );
+  go_live( b0 );
+  RUN_UNTIL( ctx->active_idx==0UL );
+  FD_TEST( tile_credit( 0 ) && !tile_credit( 1 ) && blk_status==FD_YUCACL_STATUS_OVERRIDE_ACTIVE );
+
+  yuca_types_LeaderState got;
+  long const s = 400000000L;
+  fd_yucacl_leader_state_t ls = { .slot = 701UL, .slot_end_ns = test_now+s };
+  pack_state( &ls );
+  RUN_UNTIL( srv_leader_states( b0, &got )==1UL );
+  FD_TEST( got.slot==701UL && ls_cnt( LS_SENT )==1UL );
+
+  ls.owned = 0;
+  fd_yucacl_client_leader_state( ctx, &ls, 0L );
+  FD_TEST( !ctx->leader_owned && ctx->reclaim_until==703UL && ls_cnt( LS_RECLAIMED )==1UL && !ls_cnt( LS_NOT_OWNED ) );
+  fd_yucacl_client_leader_state( ctx, &ls, 0L );
+  FD_TEST( ls_cnt( LS_RECLAIMED )==1UL && ls_cnt( LS_NOT_OWNED )==1UL );
+
+  tbatch_t * tbb = tb_add( 1U, 701UL, 1 ); tb_txn( tbb, 100UL );
+  tbb = tb_add( 2U, 703UL, 1 ); tb_txn( tbb, 101UL );
+  tbb = tb_add( 3U, 704UL, 1 ); tb_txn( tbb, 102UL );
+  srv_batches( b0 );
+  RUN_UNTIL( BATCH_RX( RECLAIMED )==2UL && ctx->pending_cnt==1UL );
+  ulong n, outside = 0UL;
+  RUN_UNTIL( (n = srv_results( b0 )) );
+  for( ulong i=0UL; i<n; i++ ) {
+    FD_TEST( !tres[ i ].committed && tres[ i ].nc.reason.scheduling_error==yuca_types_SchedulingError_OUTSIDE_LEADER_SLOT );
+    outside |= 1UL<<tres[ i ].seq_id;
+  }
+  while( outside!=6UL ) {
+    RUN_UNTIL( (n = srv_results( b0 )) );
+    for( ulong i=0UL; i<n; i++ ) outside |= 1UL<<tres[ i ].seq_id;
+  }
+  FD_TEST( tile_credit( 1 )==0 );
+  check_verify( verify_next(), 0UL, 3U, 704UL, ctx->ownership_gen, 0, 1, 1, 102UL );
+
+  /* The window's next slot, opened stock: no leader state */
+  advance( s );
+  fd_yucacl_leader_state_t ls2 = { .slot = 702UL, .slot_end_ns = test_now+s, .ownership_gen = ctx->ownership_gen };
+  fd_yucacl_client_leader_state( ctx, &ls2, 0L );
+  RUN_FOR( 64UL );
+  FD_TEST( !srv_leader_states( b0, &got ) && ls_cnt( LS_SENT )==1UL );
+
+  /* 701 counted Reclaimed at its end, not as a slot the builder owned */
+  ulong * healthy = ctx->metrics.healthy_slot;
+  fd_yucacl_ingress_poll( ctx, test_now );
+  FD_TEST( healthy[ FD_METRICS_ENUM_YUCACL_HEALTHY_SLOT_V_RECLAIMED_IDX ]==1UL );
+  FD_TEST( !healthy[ FD_METRICS_ENUM_YUCACL_HEALTHY_SLOT_V_FRESH_WORK_IDX ] && !healthy[ FD_METRICS_ENUM_YUCACL_HEALTHY_SLOT_V_NO_FRESH_WORK_IDX ] );
+
+  /* The next window is the builder's */
+  advance( s );
+  ls = (fd_yucacl_leader_state_t){ .slot = 704UL, .slot_end_ns = test_now+s };
+  pack_state( &ls );
+  RUN_UNTIL( srv_leader_states( b0, &got )==1UL );
+  FD_TEST( got.slot==704UL && ctx->leader_owned );
+  close_all();
+}
+
 /* The slot report (fd_yucacl_report.c) ************************************/
 
 #define REPORT( r ) ctx->metrics.slot_report[ FD_METRICS_ENUM_YUCACL_SLOT_REPORT_V_##r##_IDX ]
@@ -3310,7 +3460,7 @@ main( int     argc,
   FD_TEST( !blk_status && ctx->metrics.release==1UL );
 
   /* The other builder turns active in the middle of slot 500: the slot
-     is no builder's, so its batch for 500 is refused (CONTAINER_FULL),
+     is no builder's, so its batch for 500 is refused (OUTSIDE_LEADER_SLOT),
      it builds from the next slot */
   heartbeat( b1, 0, 1UL );
   FD_TEST( !ctx->leader_owned && ctx->leader_state.slot==500UL );
@@ -3318,7 +3468,7 @@ main( int     argc,
   srv_batches( b1 );
   RUN_UNTIL( (n = srv_results( b1 )) );
   FD_TEST( n==1UL && tres[ 0 ].seq_id==1999U && !tres[ 0 ].committed &&
-           tres[ 0 ].nc.reason.scheduling_error==yuca_types_SchedulingError_CONTAINER_FULL );
+           tres[ 0 ].nc.reason.scheduling_error==yuca_types_SchedulingError_OUTSIDE_LEADER_SLOT );
   FD_TEST( BATCH_RX( NOT_OWNED )==1UL && !ctx->pending_cnt );
 
   /* It waits for gossip to take its TPU, queueing meanwhile its batches
@@ -3539,6 +3689,8 @@ main( int     argc,
   test_transport_metrics();
   test_local_txns();
   test_local_txn_window();
+  test_local_txn_early();
+  test_reclaim();
   test_slot_report();
 
   for( ulong i=0UL; i<FD_YUCACL_SESSION_MAX; i++ ) {
