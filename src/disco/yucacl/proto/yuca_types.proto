@@ -129,8 +129,8 @@ message ForwardedTransactions {
 // than its size reads 0 for the missing tail.
 message ClientSlotReport {
   uint64 slot = 1; // the leader slot reported
-  // [6] by TxnSource value: transactions the leader dropped because the builder builds the block
-  repeated uint32 local_dropped = 2;
+  // [6] by TxnSource value: transactions the leader kept out of the block because the builder builds it
+  repeated uint32 local_held = 2;
   uint32 be_bundles_rx = 3; // Block Engine bundles received
   uint32 be_packets_rx = 4; // Block Engine transactions received outside any bundle
   uint32 bundles_forwarded = 5; // bundles written to the builder
@@ -151,6 +151,13 @@ message ClientSlotReport {
   // them, listed below or not
   uint32 dropped_sampled = 15;
   repeated bytes dropped_sigs = 16; // the first 32 of them, 64 bytes each
+  // Block Engine packets outside any bundle the leader kept out of the block, received outside
+  // its leader window with its next leader slot unknown or over 20 slots ahead (its forward
+  // window closed: none of them reached the builder), whose first signature's first byte is
+  // below 4 (1 in 64): all of them since the last report that carried them. Carried by the
+  // report of the next slot the builder owns, normally the first of a leader window
+  uint32 held_outside_sampled = 17;
+  repeated bytes held_outside_sigs = 18; // the first 32 of them, 64 bytes each
 }
 
 // An 'atomic transaction batch' is a bundle of transactions that must be processed together

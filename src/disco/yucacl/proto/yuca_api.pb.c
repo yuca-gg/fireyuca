@@ -18,10 +18,10 @@ PB_BIND(yuca_api_ConfigRequest, yuca_api_ConfigRequest, AUTO)
 PB_BIND(yuca_api_ConfigResponse, yuca_api_ConfigResponse, AUTO)
 
 
-PB_BIND(yuca_api_SchedulerMessage, yuca_api_SchedulerMessage, AUTO)
+PB_BIND(yuca_api_SchedulerMessage, yuca_api_SchedulerMessage, 4)
 
 
-PB_BIND(yuca_api_SchedulerMessageV0, yuca_api_SchedulerMessageV0, AUTO)
+PB_BIND(yuca_api_SchedulerMessageV0, yuca_api_SchedulerMessageV0, 4)
 
 
 PB_BIND(yuca_api_SchedulerResponse, yuca_api_SchedulerResponse, AUTO)

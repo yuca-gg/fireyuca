@@ -1081,6 +1081,12 @@ during_frag( fd_pack_ctx_t * ctx,
       memcpy( ctx->executed_txn_sig, fd_txn_get_signatures( TXN(txn_executed->txn), txn_executed->txn->payload ), FD_TXN_SIGNATURE_SZ );
       return;
     }
+    if( FD_UNLIKELY( sig==REPLAY_SIG_NEXT_LEADER && ctx->yucacl_status ) ) {
+      if( FD_UNLIKELY( chunk<ctx->in[ in_idx ].chunk0 || chunk>ctx->in[ in_idx ].wmark || sz!=sizeof(fd_replay_next_leader_t) ) )
+        FD_LOG_ERR(( "chunk %lu %lu corrupt, not in range [%lu,%lu]", chunk, sz, ctx->in[ in_idx ].chunk0, ctx->in[ in_idx ].wmark ));
+      pack_tile_yucacl_next_leader( ctx, fd_type_pun_const( dcache_entry ) );
+      return;
+    }
     if( FD_LIKELY( sig!=REPLAY_SIG_BECAME_LEADER ) ) return;
 
     /* There was a leader transition.  Handle it. */

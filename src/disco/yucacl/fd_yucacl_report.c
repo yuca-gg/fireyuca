@@ -7,6 +7,9 @@
 #include "../metrics/fd_metrics.h"
 
 FD_STATIC_ASSERT( FD_METRICS_ENUM_YUCACL_BUNDLE_DROP_CNT==3UL, yucacl_report_bundle_drop );
+FD_STATIC_ASSERT( sizeof(((yuca_types_ClientSlotReport *)0)->dropped_sigs     )==sizeof(((fd_yucacl_slot_t *)0)->sig             ), yucacl_report_sigs );
+FD_STATIC_ASSERT( sizeof(((yuca_types_ClientSlotReport *)0)->held_outside_sigs)==sizeof(((fd_yucacl_slot_t *)0)->held_outside_sig), yucacl_report_sigs );
+FD_STATIC_ASSERT( 12UL+yuca_types_ClientSlotReport_size+5UL<=FD_YUCACL_BUF_MAX, yucacl_report_fits ); /* in a SchedulerMessage, with the gRPC header */
 
 #define SLOT_REPORT( v ) FD_METRICS_ENUM_YUCACL_SLOT_REPORT_V_##v##_IDX
 
@@ -74,11 +77,11 @@ fd_yucacl_report_slot( fd_yucacl_tile_t *       ctx,
   yuca_types_ClientSlotReport * msg = &report->msg;
   *msg = (yuca_types_ClientSlotReport)yuca_types_ClientSlotReport_init_zero;
   msg->slot                = slot->slot;
-  msg->local_dropped_count = 6;
+  msg->local_held_count    = 6;
   msg->batches_count       = 6;
   msg->wait_us_count       = 6;
   for( ulong i=0UL; i<6UL; i++ ) {
-    msg->local_dropped[ i ] = fd_yucacl_report_u32( slot->local_dropped[ i ] );
+    msg->local_held   [ i ] = fd_yucacl_report_u32( slot->local_held   [ i ] );
     msg->batches      [ i ] = fd_yucacl_report_u32( slot->batch        [ i ] );
     msg->wait_us      [ i ] = slot->wait_ns[ i ]/1000UL;
   }
@@ -98,6 +101,9 @@ fd_yucacl_report_slot( fd_yucacl_tile_t *       ctx,
   msg->dropped_sampled         = fd_yucacl_report_u32( slot->sig_sampled );
   msg->dropped_sigs_count      = (pb_size_t)fd_ulong_min( slot->sig_sampled, FD_YUCACL_SLOT_SIG_MAX );
   fd_memcpy( msg->dropped_sigs, slot->sig, 64UL*msg->dropped_sigs_count );
+  msg->held_outside_sampled    = fd_yucacl_report_u32( slot->held_outside_sampled );
+  msg->held_outside_sigs_count = (pb_size_t)fd_ulong_min( slot->held_outside_sampled, FD_YUCACL_SLOT_SIG_MAX );
+  fd_memcpy( msg->held_outside_sigs, slot->held_outside_sig, 64UL*msg->held_outside_sigs_count );
 }
 
 void

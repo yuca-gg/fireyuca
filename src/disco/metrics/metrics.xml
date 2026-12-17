@@ -689,7 +689,7 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="BundleSent" enum="YucaclBundleStream" summary="Jito bundles written to the active builder, by the ForwardBundles stream that carried them" lint-allow="summary" />
     <counter name="BundleStreamFull" enum="YucaclBundleStream" summary="Bundles a ForwardBundles stream of the active builder could not take because its own HTTP/2 send window was too small (the builder is not reading it); counted once per bundle and stream, the bundle tries the next stream" lint-allow="action kind summary" />
     <counter name="BundleDropped" enum="YucaclBundleDrop" summary="Jito bundles from the bundle tile not forwarded, by why" />
-    <counter name="LocalTxn" enum="YucaclLocalTxn" summary="Transactions of this validator's own (neither a bundle member nor the builder's) that dedup passed in a leader window of the active builder, by what became of the copy for the builder; pack keeps each of them unscheduled (pack_yucacl_local_dropped, which also counts those outside the window)" lint-allow="action kind summary" />
+    <counter name="LocalTxn" enum="YucaclLocalTxn" summary="Transactions of this validator's own (neither a bundle member nor the builder's) that dedup passed in a leader window of the active builder, by what became of the copy for the builder; pack keeps each of them unscheduled (pack_yucacl_local_held, which also counts those outside the window)" lint-allow="action kind summary" />
     <counter name="TxnSendBlocked" enum="YucaclTxnSendBlocked" summary="Attempts to write a ForwardedTransactions message to the active builder that a send window or the connection held back, by which; the queue waits for the next step" lint-allow="action kind summary" />
     <counter name="SlotReport" enum="YucaclSlotReport" summary="Leader slots pack closed, by what became of their ClientSlotReport" lint-allow="action kind summary" />
     <gauge name="BundleStreamActive" enum="YucaclBundleStream" summary="1 while the active session's ForwardBundles stream is open, else 0 (all 0 with no session active)" lint-allow="occupancy vocab summary" />
@@ -932,13 +932,25 @@ deliberate exception with lint-allow="<rule id>")
     <int value="11" name="DoesNotFit" label="At the head, it did not fit the block with nothing in flight to make room (answered with the cost error)" />
 </enum>
 
-<enum name="YucaclLocalDrop" lint-allow="enum">
-    <int value="0" name="Other" label="A source this list does not name" />
-    <int value="1" name="Quic" label="Received on this validator's QUIC TPU" />
-    <int value="2" name="Udp" label="Received on this validator's UDP TPU" />
-    <int value="3" name="Gossip" label="Received over gossip" />
-    <int value="4" name="BlockEngine" label="A Block Engine packet: a transaction it sent outside any bundle" />
-    <int value="5" name="OwnSend" label="Sent by this validator itself" />
+<enum name="YucaclLocalHeld" lint-allow="enum">
+    <int value="0" name="OtherBefore" label="Of a source this list does not name, arriving up to 20 slots before this validator's next leader window" />
+    <int value="1" name="OtherInWindow" label="Of a source this list does not name, arriving in this validator's leader window" />
+    <int value="2" name="OtherAfter" label="Of a source this list does not name, arriving after this validator's leader window, more than 20 slots before the next or with none known" />
+    <int value="3" name="QuicBefore" label="Received on this validator's QUIC TPU, arriving up to 20 slots before this validator's next leader window" />
+    <int value="4" name="QuicInWindow" label="Received on this validator's QUIC TPU, arriving in this validator's leader window" />
+    <int value="5" name="QuicAfter" label="Received on this validator's QUIC TPU, arriving after this validator's leader window, more than 20 slots before the next or with none known" />
+    <int value="6" name="UdpBefore" label="Received on this validator's UDP TPU, arriving up to 20 slots before this validator's next leader window" />
+    <int value="7" name="UdpInWindow" label="Received on this validator's UDP TPU, arriving in this validator's leader window" />
+    <int value="8" name="UdpAfter" label="Received on this validator's UDP TPU, arriving after this validator's leader window, more than 20 slots before the next or with none known" />
+    <int value="9" name="GossipBefore" label="Received over gossip, arriving up to 20 slots before this validator's next leader window" />
+    <int value="10" name="GossipInWindow" label="Received over gossip, arriving in this validator's leader window" />
+    <int value="11" name="GossipAfter" label="Received over gossip, arriving after this validator's leader window, more than 20 slots before the next or with none known" />
+    <int value="12" name="BlockEngineBefore" label="A Block Engine packet (a transaction it sent outside any bundle), arriving up to 20 slots before this validator's next leader window" />
+    <int value="13" name="BlockEngineInWindow" label="A Block Engine packet (a transaction it sent outside any bundle), arriving in this validator's leader window" />
+    <int value="14" name="BlockEngineAfter" label="A Block Engine packet (a transaction it sent outside any bundle), arriving after this validator's leader window, more than 20 slots before the next or with none known" />
+    <int value="15" name="OwnSendBefore" label="Sent by this validator itself, arriving up to 20 slots before this validator's next leader window" />
+    <int value="16" name="OwnSendInWindow" label="Sent by this validator itself, arriving in this validator's leader window" />
+    <int value="17" name="OwnSendAfter" label="Sent by this validator itself, arriving after this validator's leader window, more than 20 slots before the next or with none known" />
 </enum>
 
 <enum name="YucaclBlockEngineBundle" lint-allow="enum">
@@ -1064,7 +1076,10 @@ deliberate exception with lint-allow="<rule id>")
     <counter name="YucaclBatchDropped" telemetry="false" enum="YucaclPackDrop" summary="The Yuca builder's batches dropped, by why" lint-allow="summary" />
     <gauge name="YucaclPendingBatches" telemetry="false" summary="The Yuca builder's batches pending in pack" lint-allow="plural vocab summary" />
     <counter name="YucaclResultDropped" telemetry="false" summary="Batch results pack dropped because its queue to the yucacl tile was full" />
-    <counter name="YucaclLocalDropped" telemetry="false" enum="YucaclLocalDrop" summary="Transactions that are neither a bundle member nor the Yuca builder's, kept out of the block because the builder builds it, by where they came from: pack holds them unscheduled, for a slot it packs itself" lint-allow="summary" />
+    <counter name="YucaclLocalHeld" telemetry="false" enum="YucaclLocalHeld" summary="Transactions that are neither a bundle member nor the Yuca builder's, kept out of the block because the builder builds it, by where they came from and when, against this validator's leader windows by replay's slot: pack holds them unscheduled, for a slot it packs itself" lint-allow="summary" />
+    <histogram name="YucaclLocalLeadNanos" telemetry="false" min="10000000" max="4000000000" lint-allow="histogram summary">
+        <summary>For each QUIC transaction and Block Engine packet of YucaclLocalHeld outside the leader window, the time from its arrival to the next leader window's first slot, from replay's next leader slot in 200 ms slots, at most 20 slots; none while no next leader slot is known, in nanoseconds</summary>
+    </histogram>
     <counter name="YucaclBlockEngineBundle" telemetry="false" enum="YucaclBlockEngineBundle" summary="Block Engine bundles around the Yuca builder's ownership of the block, by what became of them" lint-allow="action kind" />
     <counter name="YucaclCrankBuilder" telemetry="false" enum="YucaclCrankBuilder" summary="Tip crank checks run for the Yuca builder's batches, by the block builder named" lint-allow="action kind" />
     <counter name="YucaclTakeoverDeferred" telemetry="false" summary="Leader slots a takeover waited for: the yucacl tile gave the block to a builder while pack packed the slot, which stays pack's to its end" lint-allow="action kind" />

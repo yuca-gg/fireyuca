@@ -493,7 +493,7 @@ enum {
 
 #define FD_METRICS_COUNTER_YUCACL_LOCAL_TXN_NAME "yucacl_local_txn"
 #define FD_METRICS_COUNTER_YUCACL_LOCAL_TXN_TYPE (FD_METRICS_TYPE_COUNTER)
-#define FD_METRICS_COUNTER_YUCACL_LOCAL_TXN_DESC "Transactions of this validator's own (neither a bundle member nor the builder's) that dedup passed in a leader window of the active builder, by what became of the copy for the builder; pack keeps each of them unscheduled (pack_yucacl_local_dropped, which also counts those outside the window)"
+#define FD_METRICS_COUNTER_YUCACL_LOCAL_TXN_DESC "Transactions of this validator's own (neither a bundle member nor the builder's) that dedup passed in a leader window of the active builder, by what became of the copy for the builder; pack keeps each of them unscheduled (pack_yucacl_local_held, which also counts those outside the window)"
 #define FD_METRICS_COUNTER_YUCACL_LOCAL_TXN_CVT  (FD_METRICS_CONVERTER_NONE)
 #define FD_METRICS_COUNTER_YUCACL_LOCAL_TXN_CNT  (7UL)
 
