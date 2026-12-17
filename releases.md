@@ -5,9 +5,10 @@ Download the current release, `v26.11.4+fireyuca.3`, from its page:
 Releases are tagged `v<Firedancer>+fireyuca.<N>`: the Firedancer release
 the client is built on, then the client's release on it.
 
-`v26.11.4+fireyuca.3` was rebuilt on 2026-12-17. If you downloaded it
-before then, download it again and check it against the new checksums
-file.
+`v26.11.4+fireyuca.3` was rebuilt on 2026-12-17, last from commit
+`bae9621`. If you downloaded it earlier, check it against the new
+checksums file and download it again if `sha256sum` does not print
+`OK`.
 
 Pick the binary for your CPU:
 
