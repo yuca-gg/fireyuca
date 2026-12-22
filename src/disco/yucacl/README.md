@@ -2,7 +2,7 @@
 
 FireYuca is Firedancer with the yucacl tile. The tile runs this validator's leader slots as a client of the Yuca
 block builder, over the YucaApi v1 protocol: while a builder is active it schedules the block, and this validator
-executes what it sends. Product branch `v26.11.4+fireyuca`, releases `v26.11.4+fireyuca.N`, in
+executes what it sends. Product branch `v26.11.5+fireyuca`, releases `v26.11.5+fireyuca.N`, in
 `https://github.com/yuca-gg/fireyuca`; what changed is in `CHANGELOG.md`.
 
 Upstream v26.11 is full Firedancer and Alpenglow only: there is no Frankendancer build, no Tower, no poh tile and no
@@ -48,14 +48,14 @@ checksum file. Pick the build for the CPU:
 `lscpu` names the CPU. A build run on a CPU older than the one it is for uses instructions the CPU lacks.
 
 ```sh
-gh release download 'v26.11.4+fireyuca.3' -R yuca-gg/fireyuca \
-    -p firedancer-linux-amd64-zen4 -p 'fireyuca_26.11.4+fireyuca.3_checksums.txt'
-sha256sum -c --ignore-missing 'fireyuca_26.11.4+fireyuca.3_checksums.txt'
+gh release download 'v26.11.5+fireyuca.1' -R yuca-gg/fireyuca \
+    -p firedancer-linux-amd64-zen4 -p 'fireyuca_26.11.5+fireyuca.1_checksums.txt'
+sha256sum -c --ignore-missing 'fireyuca_26.11.5+fireyuca.1_checksums.txt'
 install -m 0755 firedancer-linux-amd64-zen4 /usr/local/bin/firedancer
 firedancer version
 ```
 
-`firedancer version` prints `26.11.4` and the commit the binary was built from. To build from source instead, check
+`firedancer version` prints `26.11.5` and the commit the binary was built from. To build from source instead, check
 the tag out and follow the book (`./deps.sh`, then `make -j`).
 
 ### Configure

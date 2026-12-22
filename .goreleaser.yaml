@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://goreleaser.com/static/schema.json
 #
-# The release build of a product tag (v26.11.4+fireyuca.N).  goreleaser
+# The release build of a product tag (v26.11.5+fireyuca.N).  goreleaser
 # cannot build Make, so the build runs in before.hooks, the builds entry
 # is skipped and the binaries are attached by path.  Three binaries,
 # each the full Firedancer validator with the yucacl tile: one for

@@ -5,6 +5,21 @@ FireYuca: Firedancer with the yucacl tile (`src/disco/yucacl/`), the leader as a
 Every release is a version `v<Firedancer>+fireyuca.N`, the upstream Firedancer release it is built on and the
 client's release on it: its section is `## v<Firedancer>+fireyuca.N (date)`.
 
+## v26.11.5+fireyuca.1 (2026-12-22)
+
+The client of v26.11.4+fireyuca.3 on upstream Firedancer v26.11.5 (7494543f23). The client, its configuration and its
+protocol are unchanged, and the builder needs no new version. The config needs no change, and the tiles and the huge
+and gigantic pages are those of v26.11.4+fireyuca.3.
+
+### Upstream
+
+- Handle additional socket errors in the IP echo server and HTTP server.
+- Optimize pruning of inactive stake delegations.
+
+### Gates
+
+- Not built for this entry: the release binaries. Not run on a validator, nor against a builder.
+
 ## v26.11.4+fireyuca.3 (2026-12-17)
 
 v26.11.4+fireyuca.2 with the leader telling the builder more about each slot and sending it this validator's own
